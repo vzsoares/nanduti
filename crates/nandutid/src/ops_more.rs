@@ -2511,13 +2511,15 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             let st = d.store();
             let mut q = st.conn.prepare(
                 "SELECT i.id, i.session_id, COALESCE(s.name, ''), i.sender_name, i.body, i.sent_at, \
-                 i.delivered_at, i.dropped_at, i.submitted_at \
+                 i.delivered_at, i.dropped_at, i.submitted_at, i.unsubmitted_at \
                  FROM session_inbox i LEFT JOIN sessions s ON s.id = i.session_id \
                  ORDER BY i.id DESC LIMIT ?1",
             )?;
             let rows = q
                 .query_map([a.limit.clamp(1, 500)], |r| {
-                    let state = if r.get::<_, i64>(7)? != 0 {
+                    let state = if r.get::<_, i64>(9)? != 0 {
+                        "unsubmitted"
+                    } else if r.get::<_, i64>(7)? != 0 {
                         "dropped"
                     } else if r.get::<_, i64>(8)? != 0 || r.get::<_, i64>(6)? != 0 {
                         "delivered"

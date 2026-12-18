@@ -429,7 +429,7 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
                     let state = r["state"].as_str().unwrap_or("");
                     let color = match state {
                         "queued" => Color::Yellow,
-                        "dropped" => Color::Red,
+                        "dropped" | "unsubmitted" => Color::Red,
                         _ => Color::DarkGray,
                     };
                     ListItem::new(Line::from(vec![
