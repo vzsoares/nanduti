@@ -319,7 +319,9 @@ mod tests {
     #[test]
     fn other_program_finds_a_named_binary_but_not_the_excepted_one() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let named = dir.path().join("nanduti-probe-mgr");
+        // Unique per run: a concurrent run of this test elsewhere spawns its own probe.
+        let name = format!("nanduti-probe-{}", std::process::id());
+        let named = dir.path().join(&name);
         // Not coreutils: uutils (Ubuntu 26.04) is multicall and exits under an unknown name.
         std::fs::copy("/bin/bash", &named).expect("copy bash");
         let mut child = std::process::Command::new(&named)
@@ -330,9 +332,9 @@ mod tests {
         let pid = i32::try_from(child.id()).expect("pid");
         let found = (0..50).find_map(|_| {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            other_program("nanduti-probe-mgr", std::path::Path::new("/nonexistent"))
+            other_program(&name, std::path::Path::new("/nonexistent"))
         });
-        let excepted = other_program("nanduti-probe-mgr", &named);
+        let excepted = other_program(&name, &named);
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(found, Some(pid));
