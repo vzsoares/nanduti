@@ -467,7 +467,8 @@ fn import_reads_a_copy_and_leaves_the_source_alone() {
         st.conn
             .execute(
                 "INSERT INTO sessions (id, name, tool, cwd, group_name, status, created_at, last_status_at, archived) \
-                 VALUES ('0ld1', 'from-upstream', 'claude', '/tmp', '', 'dead', 1, 1, 1)",
+                 VALUES ('0ld1', 'from-upstream', 'claude', '/tmp', '', 'dead', 1, 1, 1), \
+                        ('0ld2', 'gone', 'claude', '/tmp', '', 'working', 1, 1, 0)",
                 [],
             )
             .expect("seed");
@@ -481,7 +482,8 @@ fn import_reads_a_copy_and_leaves_the_source_alone() {
     }
     let before = std::fs::read(&src).expect("read");
     let out = e.ok(&["import-state", src.to_str().expect("utf8")]);
-    assert!(out.contains("sessions: 1"), "{out}");
+    assert!(out.contains("sessions: 2"), "{out}");
+    assert_eq!(e.session("0ld2")["status"], "dead", "no pane, so not working");
     assert_eq!(e.session("0ld1")["name"], "from-upstream");
     let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
     let (kind, pid): (String, i64) = db

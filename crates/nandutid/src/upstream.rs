@@ -120,6 +120,12 @@ pub fn import_rpc(d: &Arc<Daemon>, p: &Value) -> RpcResult {
             .map_err(|e| RpcError::new(format!("watch {}: {e}", a.hooks_dir)))?;
     }
     let _ = d.refresh_panes();
+    // Imported rows carry agent-manager's last status; only a later hook
+    // write would correct it, and delivery waits on it.
+    let rows = d.store().sessions(false).unwrap_or_default();
+    for s in rows {
+        d.reconcile(&s);
+    }
     d.emit(json!({ "event": "sessions" }));
     let total: usize = added.values().sum();
     let text = added
