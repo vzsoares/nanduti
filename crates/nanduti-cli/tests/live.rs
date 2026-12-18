@@ -1,9 +1,11 @@
 //! End-to-end tests against a real daemon and tmux server, each on its own
 //! socket dir and state dir, with a fake `claude` from `tests/fixtures`.
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,11 +79,53 @@ impl Env {
         self.cmd(args).output().expect("run nanduti")
     }
 
+    /// Runs nanduti from inside `caller`'s pane (the fake agent's `$ ` hook),
+    /// so the daemon finds the caller by process ancestry.
     fn run_as(&self, caller: &str, args: &[&str]) -> Output {
-        self.cmd(args)
-            .env("AGENT_MANAGER_SESSION_ID", caller)
-            .output()
-            .expect("run nanduti")
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let marker = format!(" #run{}", N.fetch_add(1, Ordering::Relaxed));
+        let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut cmd = format!(
+            "$ env NANDUTI_HOME={} NANDUTI_TMUX_SOCKET=ntest TMUX_TMPDIR={} {}",
+            q(&self.home().display().to_string()),
+            q(&self.dir.path().join("tmux").display().to_string()),
+            q(env!("CARGO_BIN_EXE_nanduti"))
+        );
+        for a in args {
+            cmd.push(' ');
+            cmd.push_str(&q(a));
+        }
+        cmd.push_str(&marker);
+        // Keys typed before the agent puts its tty in cbreak mode are flushed.
+        let ready = ["idle", "finished", "working", "submitted", "waiting"];
+        assert_ne!(
+            self.wait_status(caller, &ready, Duration::from_secs(20)),
+            "starting",
+            "{caller} never started"
+        );
+        let pane = format!("am_{caller}:^.0");
+        assert!(
+            self.tmux(&["send-keys", "-t", &pane, "-l", &cmd]).status.success(),
+            "no pane for {caller}"
+        );
+        self.tmux(&["send-keys", "-t", &pane, "Enter"]);
+        let start = Instant::now();
+        loop {
+            if let Some(v) = self
+                .typed()
+                .into_iter()
+                .find(|v| v["ran"].as_str().is_some_and(|r| r.ends_with(&marker)))
+            {
+                let code = i32::try_from(v["code"].as_i64().unwrap_or(1)).unwrap_or(1);
+                return Output {
+                    status: ExitStatus::from_raw(code << 8),
+                    stdout: v["stdout"].as_str().unwrap_or("").as_bytes().to_vec(),
+                    stderr: v["stderr"].as_str().unwrap_or("").as_bytes().to_vec(),
+                };
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{caller} never ran {args:?}");
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -532,6 +576,16 @@ fn cli_contract_texts_and_exit_codes() {
     let o = e.run(&["create-group", "nope/x"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("parent group \"nope\" does not exist; create it first"));
     let id = e.spawn("w", "");
+    let o = e
+        .cmd(&["send", &id, "hi"])
+        .env("AGENT_MANAGER_SESSION_ID", &id)
+        .output()
+        .expect("send");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("was inherited by a process outside one"),
+        "an inherited session id outside its pane was trusted: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     let moved = e.ok(&["move", &id, "work/api"]);
     assert!(
         moved.starts_with(&format!("moved w (id {id}) running claude in work/api at ")),

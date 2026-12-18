@@ -584,7 +584,45 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
     }
 }
 
+/// The connecting process, from the kernel rather than the client's word.
+#[cfg(target_os = "macos")]
+fn peer_pid(conn: &UnixStream) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>()).ok()?;
+    // SAFETY: pid and len are valid out-params for LOCAL_PEERPID on an open socket.
+    let r = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+        )
+    };
+    (r == 0 && pid > 0).then_some(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_pid(conn: &UnixStream) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>()).ok()?;
+    // SAFETY: cred and len are valid out-params for SO_PEERCRED on an open socket.
+    let r = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    (r == 0 && cred.pid > 0).then_some(cred.pid)
+}
+
 fn serve(d: &Arc<Daemon>, conn: UnixStream) {
+    let peer = peer_pid(&conn);
     let Ok(write) = conn.try_clone() else { return };
     let mut write = write;
     let reader = BufReader::new(conn);
@@ -593,7 +631,7 @@ fn serve(d: &Arc<Daemon>, conn: UnixStream) {
         if line.trim().is_empty() {
             continue;
         }
-        let req: Request = match serde_json::from_str(&line) {
+        let mut req: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
                 let _ = write.write_all(reply_line(&Err(RpcError::new(format!("bad request: {e}")))).as_bytes());
@@ -603,6 +641,11 @@ fn serve(d: &Arc<Daemon>, conn: UnixStream) {
         if req.method == "subscribe" {
             subscribe(d, write);
             return;
+        }
+        // A client that names no pid (the TUI) asks for no caller; a peer pid
+        // we cannot see (another PID namespace) leaves it to the env fallback.
+        if req.caller.pid.is_some() {
+            req.caller.pid = peer.filter(|p| nanduti_core::sysstat::ppid(*p) > 0);
         }
         let res = dispatch(d, &req);
         if write.write_all(reply_line(&res).as_bytes()).is_err() {

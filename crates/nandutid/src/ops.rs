@@ -118,10 +118,13 @@ impl Ctx {
     }
 }
 
-/// Ancestry to a pane, then the conversation owner, then the env, then the
-/// pane named by `$TMUX_PANE`. No process is started.
+/// Upstream's order: ancestry to a pane, then the conversation owner. When
+/// the peer's ancestry was visible those two decide, so an inherited
+/// `AGENT_MANAGER_SESSION_ID` outside a pane is not trusted; only then the
+/// env and the pane named by `$TMUX_PANE`. No process is started.
 fn resolve_caller(d: &Daemon, req: &Request) -> Option<String> {
     let c = &req.caller;
+    let seen = c.pid.is_some_and(|p| p > 1);
     if let Some(pid) = c.pid.filter(|p| *p > 1) {
         let by_pid: HashMap<i32, String> = d.panes().into_iter().map(|(id, p)| (p.pid, id)).collect();
         for p in sysstat::ancestry(pid) {
@@ -134,6 +137,9 @@ fn resolve_caller(d: &Daemon, req: &Request) -> Option<String> {
         && let Ok(Some(id)) = d.store().session_by_conversation(conv)
     {
         return Some(id);
+    }
+    if seen {
+        return None;
     }
     if let Some(id) = c.session_id.clone() {
         return Some(id);

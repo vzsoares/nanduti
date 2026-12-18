@@ -1822,12 +1822,27 @@ pub fn review_base(d: &Daemon, id: &str, repo: &Path) -> RpcResult<String> {
         .unwrap_or_default())
 }
 
+fn scope_of(mode: &str) -> RpcResult<&str> {
+    let m = if mode == "last_commit" { "commit" } else { mode };
+    if ["uncommitted", "branch", "commit", "staged"].contains(&m) {
+        Ok(m)
+    } else {
+        Err(RpcError::new(format!(
+            "unknown scope {} (uncommitted, branch, commit, staged)",
+            go_quote(mode)
+        )))
+    }
+}
+
 fn review(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let a: ReviewArgs = args(p)?;
-    let me = ctx.require(d)?;
-    if a.repo.is_empty() && a.base.is_empty() && a.mode.is_empty() {
-        return Err(RpcError::new("set repo, base or mode"));
+    if a.repo.is_empty() && a.base.is_empty() {
+        if a.mode.is_empty() {
+            return Err(RpcError::new("set repo, base or mode"));
+        }
+        scope_of(&a.mode)?;
     }
+    let me = ctx.require(d)?;
     let mut done: Vec<String> = Vec::new();
     let fail = |e: RpcError, done: &[String]| {
         if done.is_empty() {
@@ -1874,20 +1889,7 @@ fn review(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         }
     }
     if !a.mode.is_empty() {
-        let mode = if a.mode == "last_commit" {
-            "commit"
-        } else {
-            a.mode.as_str()
-        };
-        if !["uncommitted", "branch", "commit", "staged"].contains(&mode) {
-            return Err(fail(
-                RpcError::new(format!(
-                    "unknown scope {} (uncommitted, branch, commit, staged)",
-                    go_quote(&a.mode)
-                )),
-                &done,
-            ));
-        }
+        let mode = scope_of(&a.mode).map_err(|e| fail(e, &done))?;
         d.store().conn.execute(
             "INSERT INTO review_scopes (session_id, scope) VALUES (?1, ?2) ON CONFLICT(session_id) DO UPDATE SET scope = excluded.scope",
             params![me.id, mode],

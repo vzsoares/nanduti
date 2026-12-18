@@ -43,8 +43,17 @@ def out(s):
     sys.stdout.flush()
 
 
+def shell(cmd):
+    """`$ <cmd>` runs cmd as a child of this pane, the way an agent's tool call would."""
+    p = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    record({"ran": cmd, "stdout": p.stdout, "stderr": p.stderr, "code": p.returncode})
+
+
 def turn(text):
     global conversation
+    if text.startswith("$ "):
+        shell(text[2:])
+        return
     status("submitted")
     record(text)
     if text.strip() == "/clear":
