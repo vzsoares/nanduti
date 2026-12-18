@@ -32,9 +32,9 @@ impl Busy {
 
 /// Busy share between two readings; zero when no time passed.
 pub fn busy(before: &Ticks, after: &Ticks) -> Busy {
-    let user = after.user.saturating_sub(before.user) + after.nice.saturating_sub(before.nice);
-    let system = after.system.saturating_sub(before.system);
-    let idle = after.idle.saturating_sub(before.idle);
+    let user = delta(before.user, after.user) + delta(before.nice, after.nice);
+    let system = delta(before.system, after.system);
+    let idle = delta(before.idle, after.idle);
     let all = user + system + idle;
     if all == 0 {
         return Busy::default();
@@ -68,6 +68,54 @@ pub struct Memory {
     pub swap_total: u64,
     pub swap_used: u64,
     pub pressure: Option<Pressure>,
+}
+
+/// Bytes of the filesystem holding a path, as `df` counts them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Disk {
+    pub total: u64,
+    /// Space an unprivileged user can still write (`df` Avail).
+    pub free: u64,
+}
+
+pub fn disk_from(blocks: u64, avail: u64, block: u64) -> Disk {
+    Disk {
+        total: blocks.saturating_mul(block),
+        free: avail.saturating_mul(block),
+    }
+}
+
+/// statfs rather than statvfs: macOS statvfs counts blocks in 32 bits.
+#[cfg(target_os = "macos")]
+pub fn disk(path: &std::path::Path) -> Option<Disk> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: an all-zero statfs is a valid value.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a NUL-terminated path and st a valid out pointer.
+    let r = unsafe { libc::statfs(c.as_ptr(), &mut st) };
+    (r == 0).then(|| disk_from(st.f_blocks, st.f_bavail, u64::from(st.f_bsize)))
+}
+
+#[cfg(target_os = "linux")]
+pub fn disk(path: &std::path::Path) -> Option<Disk> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: an all-zero statvfs is a valid value.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a NUL-terminated path and st a valid out pointer.
+    let r = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    (r == 0).then(|| disk_from(u64::from(st.f_blocks), u64::from(st.f_bavail), u64::from(st.f_frsize)))
+}
+
+/// Counter growth. macOS per-core ticks are u32 summed into the total, so a
+/// drop is read as a 32-bit wrap when small mod 2^32, and as no time otherwise.
+fn delta(before: u64, after: u64) -> u64 {
+    if after >= before {
+        return after - before;
+    }
+    let d = after.wrapping_sub(before) & 0xffff_ffff;
+    if d < 1 << 31 { d } else { 0 }
 }
 
 fn to_f64(v: u64) -> f64 {
@@ -372,8 +420,16 @@ intr 12345\nctxt 999\n";
         assert!((u.system - 10.0).abs() < 1e-9);
         assert!((u.total() - 50.0).abs() < 1e-9);
         assert_eq!(busy(&b, &b), Busy::default());
-        // A counter that went backwards (u32 wrap) reads as no time, not a huge one.
+        // A counter that went backwards reads as no time, not a huge one.
         assert_eq!(busy(&b, &a), Busy::default());
+        // One core's u32 idle counter wrapped inside a summed total.
+        let before = Ticks {
+            idle: (1 << 32) + 850,
+            ..a
+        };
+        let after = Ticks { idle: 900, ..b };
+        let w = busy(&before, &after);
+        assert!((w.total() - 50.0).abs() < 1e-9);
     }
 
     #[test]
@@ -424,6 +480,20 @@ full avg10=0.75 avg60=0.10 avg300=0.00 total=45\n";
     }
 
     #[test]
+    fn disk_multiplies_blocks_and_saturates() {
+        assert_eq!(
+            disk_from(1000, 250, 4096),
+            Disk {
+                total: 4_096_000,
+                free: 1_024_000
+            }
+        );
+        assert_eq!(disk_from(u64::MAX, 1, 4096).total, u64::MAX);
+        assert_eq!(disk(std::path::Path::new("/nonexistent/nanduti")), None);
+        assert_eq!(disk(std::path::Path::new("bad\0path")), None);
+    }
+
+    #[test]
     fn pressure_levels() {
         assert_eq!(pressure_level(1), Some(Pressure::Normal));
         assert_eq!(pressure_level(2), Some(Pressure::Warning));
@@ -441,5 +511,7 @@ full avg10=0.75 avg60=0.10 avg300=0.00 total=45\n";
         assert!(m.used > 0 && m.used <= m.total);
         assert!(m.swap_used <= m.swap_total || m.swap_total == 0);
         assert!(load()[0] >= 0.0);
+        let d = disk(&std::env::temp_dir()).expect("statfs of the temp dir");
+        assert!(d.total > 0 && d.free <= d.total);
     }
 }

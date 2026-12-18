@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use nanduti_core::usage::{self, Busy, Cpu, Memory, Pressure};
+use nanduti_core::usage::{self, Busy, Cpu, Disk, Memory, Pressure};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -15,6 +15,9 @@ use crate::model::Snapshot;
 const FIRST: Duration = Duration::from_millis(700);
 const EVERY: Duration = Duration::from_secs(2);
 const TOP: usize = 8;
+const DISK_EVERY: Duration = Duration::from_secs(30);
+/// Free disk below this is highlighted.
+const DISK_LOW: u64 = 10 << 30;
 
 /// One reading of the machine and of each agent process tree.
 pub struct Sample {
@@ -41,6 +44,9 @@ pub struct Monitor {
     pub cpu: Option<Busy>,
     pub cores: Vec<Busy>,
     pub agents: Vec<Agent>,
+    /// Free space of the volume holding the home directory.
+    pub disk: Option<Disk>,
+    disk_at: Option<Instant>,
 }
 
 impl Monitor {
@@ -53,6 +59,17 @@ impl Monitor {
         self.last
             .as_ref()
             .is_none_or(|l| now.saturating_duration_since(l.at) >= wait)
+    }
+
+    /// Disk space changes slowly: read it on open, then every 30 s.
+    pub fn disk_due(&self, now: Instant) -> bool {
+        self.disk_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= DISK_EVERY)
+    }
+
+    pub fn record_disk(&mut self, d: Option<Disk>, now: Instant) {
+        self.disk = d;
+        self.disk_at = Some(now);
     }
 
     pub fn record(&mut self, s: Sample) {
@@ -167,6 +184,9 @@ impl Monitor {
             Span::styled(bar(sfrac, 16), level(sfrac)),
             Span::raw(format!(" {} / {}", bytes(m.swap_used), bytes(m.swap_total))),
         ]));
+        if let Some(d) = self.disk {
+            out.push(disk_line(&d, head, dim));
+        }
         let rss: u64 = self.agents.iter().map(|a| a.rss).sum();
         let cpu = self
             .agents_cpu(cpus)
@@ -192,6 +212,22 @@ impl Monitor {
         }
         out
     }
+}
+
+fn disk_line(d: &Disk, head: Style, dim: Style) -> Line<'static> {
+    let used = ratio(d.total.saturating_sub(d.free), d.total);
+    let free = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+    let low = d.free < DISK_LOW;
+    Line::from(vec![
+        Span::styled(" disk    ", head),
+        Span::styled(bar(used, 16), if low { free } else { level(used) }),
+        Span::styled(
+            format!(" {} free", bytes(d.free)),
+            if low { free } else { Style::default() },
+        ),
+        Span::styled(format!(" of {}", bytes(d.total)), dim),
+        Span::styled(if low { "  low" } else { "" }, free),
+    ])
 }
 
 /// Per-core bars, four to a row; one glyph per core when the bars do not fit.
@@ -406,6 +442,44 @@ mod tests {
     }
 
     #[test]
+    fn disk_is_read_on_open_then_every_thirty_seconds() {
+        let t0 = Instant::now();
+        let mut m = Monitor::default();
+        assert!(m.disk_due(t0));
+        m.record_disk(None, t0);
+        assert!(!m.disk_due(t0 + Duration::from_secs(29)));
+        assert!(m.disk_due(t0 + DISK_EVERY));
+    }
+
+    fn text(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn low_disk_is_highlighted() {
+        let ok = disk_line(
+            &Disk {
+                total: 500 << 30,
+                free: 120 << 30,
+            },
+            Style::default(),
+            Style::default(),
+        );
+        assert_eq!(text(&ok).trim_end(), " disk    ████████████▏··· 120.0G free of 500.0G");
+        assert_ne!(ok.spans[2].style.fg, Some(Color::Red));
+        let low = disk_line(
+            &Disk {
+                total: 500 << 30,
+                free: 9 << 30,
+            },
+            Style::default(),
+            Style::default(),
+        );
+        assert!(text(&low).ends_with("9.0G free of 500.0G  low"));
+        assert_eq!(low.spans[2].style.fg, Some(Color::Red));
+    }
+
+    #[test]
     fn bars_and_bytes_format() {
         assert_eq!(bar(0.0, 4), "····");
         assert_eq!(bar(1.0, 4), "████");
@@ -436,6 +510,13 @@ mod tests {
         assert_eq!(m.lines(&Snapshot::default(), 80).len(), 1);
         m.record(sample(t0, ticks(0, 0, 0), &[("a", 0, 1 << 20)]));
         m.record(sample(t0 + EVERY, ticks(10, 10, 80), &[("a", 1, 1 << 20)]));
+        m.record_disk(
+            Some(Disk {
+                total: 1 << 40,
+                free: 1 << 39,
+            }),
+            t0,
+        );
         let text: String = m
             .lines(&Snapshot::default(), 80)
             .iter()
@@ -450,6 +531,7 @@ mod tests {
             "swap",
             "agents",
             "8.0G / 16.0G",
+            "512.0G free of 1024.0G",
         ] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }

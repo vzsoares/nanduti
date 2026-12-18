@@ -237,9 +237,14 @@ impl App {
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
     }
 
-    pub fn refresh_stats(&mut self) {
-        if let Ok(v) = self.call("tui.stats", json!({})) {
-            self.stats = v["json"].clone();
+    /// False when the daemon did not answer and `stats` kept its old value.
+    pub fn refresh_stats(&mut self) -> bool {
+        match self.call("tui.stats", json!({})) {
+            Ok(v) => {
+                self.stats = v["json"].clone();
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -249,13 +254,23 @@ impl App {
 
     /// One monitor reading: the machine in-process, the agents from the daemon.
     pub fn sample_monitor(&mut self) {
-        self.refresh_stats();
+        // Stale CPU times against a fresh clock would skew the next delta.
+        let fresh = self.refresh_stats();
+        let now = Instant::now();
+        if self.monitor.disk_due(now) {
+            let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+            self.monitor.record_disk(nanduti_core::usage::disk(&home), now);
+        }
         self.monitor.record(mon::Sample {
             at: Instant::now(),
             cpu: nanduti_core::usage::cpu(),
             mem: nanduti_core::usage::memory(),
             load: nanduti_core::usage::load(),
-            procs: mon::procs(&self.stats),
+            procs: if fresh {
+                mon::procs(&self.stats)
+            } else {
+                Default::default()
+            },
         });
     }
 
@@ -1241,5 +1256,6 @@ mod tests {
         assert!(matches!(app.mode, Mode::List));
         assert!(!app.monitor_due(now + Duration::from_secs(3600)));
         assert_eq!(app.monitor.samples, 0);
+        assert!(app.monitor.disk.is_none());
     }
 }
