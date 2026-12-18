@@ -175,14 +175,17 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             // Before the draw: a rollover mid-draw costs an extra frame, not a missed one.
             stale_at = app.stale_in().map(|d| Instant::now() + d);
             let mut pane_box = (0, 0);
+            let mut text_box = (0, 0);
             if let Err(e) = term.draw(|f| {
                 area = f.area();
                 view::draw(f, &app);
                 pane_box = view::preview_box(f.area(), app.split);
+                text_box = view::preview_text_box(f.area(), &app);
             }) {
                 break Err(format!("draw: {e}"));
             }
             app.publish_pane_size(pane_box);
+            app.note_text_box(text_box, Instant::now());
         }
         if std::mem::take(&mut app.preview_due) && preview_changed(&mut app, false) {
             dirty = true;
@@ -209,6 +212,9 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         if app.monitor_due(Instant::now()) {
             app.sample_monitor();
             dirty = true;
+        }
+        if app.fit_due(Instant::now()) && app.selected().is_some_and(|s| s.running) {
+            dirty = preview_changed(&mut app, true) || dirty;
         }
         if preview_at.elapsed() >= PREVIEW_EVERY {
             preview_at = Instant::now();

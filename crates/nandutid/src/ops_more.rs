@@ -2237,6 +2237,81 @@ struct TuiArgs {
     comments: Vec<ReviewNote>,
     subject: String,
     repo: String,
+    /// The preview's text area; 0 when the caller sends none.
+    cols: u16,
+    rows: u16,
+}
+
+/// The terminal named so is sized to the preview while no client shows it.
+const COCKPIT: &str = "cockpit";
+
+fn is_cockpit(s: &Session) -> bool {
+    s.is_terminal() && s.name == COCKPIT
+}
+
+const PANE_STATE: &str = "#{alternate_on} #{session_attached} #{window_width} #{window_height} #{window-size}";
+
+#[derive(Debug, Default, PartialEq)]
+struct PaneState {
+    alternate: bool,
+    attached: bool,
+    size: (u16, u16),
+    manual: bool,
+}
+
+impl PaneState {
+    /// One `PANE_STATE` line; unreadable fields stay at their default.
+    fn parse(line: &str) -> PaneState {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let num = |i: usize| f.get(i).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+        PaneState {
+            alternate: f.first() == Some(&"1"),
+            attached: num(1) > 0,
+            size: (num(2), num(3)),
+            manual: f.get(4) == Some(&"manual"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Fit {
+    Keep,
+    Resize(u16, u16),
+    /// Hand the size back to the attached client.
+    Latest,
+}
+
+/// A shown window takes its client's size; a hidden one takes the preview's.
+fn fit(p: &PaneState, want: (u16, u16)) -> Fit {
+    if p.attached {
+        return if p.manual { Fit::Latest } else { Fit::Keep };
+    }
+    if want.0 == 0 || want.1 == 0 || p.size == want {
+        return Fit::Keep;
+    }
+    Fit::Resize(want.0, want.1)
+}
+
+fn fit_window(d: &Daemon, id: &str, p: &PaneState, want: (u16, u16)) -> RpcResult<()> {
+    let window = format!("{}:^", tmux::session_name(id));
+    match fit(p, want) {
+        Fit::Keep => {}
+        Fit::Resize(w, h) => {
+            d.tmux(&[
+                "resize-window",
+                "-t",
+                &window,
+                "-x",
+                &w.to_string(),
+                "-y",
+                &h.to_string(),
+            ])?;
+        }
+        Fit::Latest => {
+            d.tmux(&["set-option", "-w", "-t", &window, "window-size", "latest"])?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -2309,11 +2384,16 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             )
         }
         "preview" => {
+            let sess = d.store().session(&a.id)?;
             // A full-screen app draws from the top row; an agent's latest output is at the bottom.
             let (text, top) = if d.running(&a.id) {
                 let target = Daemon::target(&a.id);
-                let alt = d.tmux(&["display-message", "-p", "-t", &target, "#{alternate_on}"])?;
-                let top = alt.first().is_some_and(|v| v.trim() == "1");
+                let line = d.tmux(&["display-message", "-p", "-t", &target, PANE_STATE])?;
+                let pane = PaneState::parse(line.first().map_or("", String::as_str));
+                if sess.as_ref().is_some_and(is_cockpit) {
+                    fit_window(d, &a.id, &pane, (a.cols, a.rows))?;
+                }
+                let top = pane.alternate;
                 let start = format!("-{}", a.lines.max(1));
                 let mut words = vec!["capture-pane", "-p", "-e", "-t", &target];
                 if !top {
@@ -2323,9 +2403,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             } else {
                 (d.store().snapshot(&a.id)?, false)
             };
-            let prompt = d
-                .store()
-                .session(&a.id)?
+            let prompt = sess
                 .map(|s| {
                     if s.last_prompt.is_empty() {
                         s.launch_prompt
@@ -2684,4 +2762,70 @@ fn review_prompt(d: &Daemon, s: &Session, repo: &Path, subject: &str, notes: &[R
         "Code review of {subject}. Address each numbered point, then mark its comment handled with the review_comment tool (or `agent-manager review-comment <comment-id>`), and summarize what you changed per point: {}",
         parts.join("; ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane(attached: bool, size: (u16, u16), manual: bool) -> PaneState {
+        PaneState {
+            alternate: true,
+            attached,
+            size,
+            manual,
+        }
+    }
+
+    #[test]
+    fn pane_state_reads_the_format_line() {
+        assert_eq!(PaneState::parse("1 0 134 38 latest"), pane(false, (134, 38), false));
+        assert_eq!(
+            PaneState::parse("0 2 80 24 manual"),
+            PaneState {
+                alternate: false,
+                ..pane(true, (80, 24), true)
+            }
+        );
+        assert_eq!(PaneState::parse(""), PaneState::default());
+    }
+
+    #[test]
+    fn a_hidden_cockpit_follows_the_preview() {
+        assert_eq!(fit(&pane(false, (134, 38), false), (92, 29)), Fit::Resize(92, 29));
+        assert_eq!(
+            fit(&pane(false, (60, 20), true), (92, 29)),
+            Fit::Resize(92, 29),
+            "grows too"
+        );
+        assert_eq!(fit(&pane(false, (92, 29), true), (92, 29)), Fit::Keep);
+        assert_eq!(fit(&pane(false, (134, 38), false), (0, 29)), Fit::Keep, "no box sent");
+        assert_eq!(fit(&pane(false, (134, 38), false), (92, 0)), Fit::Keep);
+    }
+
+    #[test]
+    fn an_attached_cockpit_is_never_left_manual() {
+        assert_eq!(fit(&pane(true, (92, 29), true), (92, 29)), Fit::Latest);
+        assert_eq!(fit(&pane(true, (200, 50), true), (92, 29)), Fit::Latest);
+        assert_eq!(fit(&pane(true, (200, 50), false), (92, 29)), Fit::Keep);
+    }
+
+    #[test]
+    fn only_the_cockpit_terminal_is_sized() {
+        let s = Session {
+            name: COCKPIT.into(),
+            kind: nanduti_core::store::KIND_TERMINAL.into(),
+            ..Session::default()
+        };
+        assert!(is_cockpit(&s));
+        assert!(!is_cockpit(&Session {
+            name: "shell".into(),
+            ..s.clone()
+        }));
+        assert!(!is_cockpit(&Session {
+            kind: String::new(),
+            tool: "claude".into(),
+            ..s
+        }));
+    }
 }

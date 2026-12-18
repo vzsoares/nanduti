@@ -137,11 +137,17 @@ pub struct App {
     /// The `mouse_mode` setting: report mouse events to the TUI.
     pub mouse: bool,
     pane_box: (u16, u16),
+    /// Columns and rows the selected session's text is drawn in.
+    text_box: (u16, u16),
+    /// When a changed `text_box` has settled enough to resize the window to it.
+    fit_at: Option<Instant>,
     pub quit: bool,
     pub pending: Option<External>,
 }
 
 const SPLIT_STEP: u16 = 50;
+/// Quiet time after the preview area changes size before a window follows it.
+const FIT_SETTLE: Duration = Duration::from_millis(250);
 const SPLIT_DEFAULT: u16 = 450;
 
 fn split_file(paths: &Paths) -> PathBuf {
@@ -203,6 +209,8 @@ impl App {
             list_offset: std::cell::Cell::new(0),
             mouse: true,
             pane_box: (0, 0),
+            text_box: (0, 0),
+            fit_at: None,
             quit: false,
             pending: None,
         }
@@ -339,7 +347,12 @@ impl App {
             return;
         }
         self.preview_id = id.clone();
-        match self.call("tui.preview", json!({ "id": id, "lines": 200 })) {
+        // Mid-drag sizes are skipped; the settled one goes out from `fit_due`.
+        let (cols, rows) = if self.fit_at.is_some() { (0, 0) } else { self.text_box };
+        match self.call(
+            "tui.preview",
+            json!({ "id": id, "lines": 200, "cols": cols, "rows": rows }),
+        ) {
             Ok(v) => {
                 self.preview = model::strip_ansi(v["json"]["text"].as_str().unwrap_or(""));
                 self.preview_prompt = s(&v["json"], "prompt");
@@ -1187,6 +1200,23 @@ impl App {
         self.act("tui.pane-size", json!({ "value": format!("{w}x{h}") }));
     }
 
+    /// Record the preview text area drawn this frame; a change waits `FIT_SETTLE`.
+    pub fn note_text_box(&mut self, b: (u16, u16), now: Instant) {
+        if b != self.text_box {
+            self.text_box = b;
+            self.fit_at = Some(now + FIT_SETTLE);
+        }
+    }
+
+    /// The text area settled: true once, when the preview should resend it.
+    pub fn fit_due(&mut self, now: Instant) -> bool {
+        if self.fit_at.is_some_and(|t| now >= t) {
+            self.fit_at = None;
+            return true;
+        }
+        false
+    }
+
     fn directory_for(&self, group: &str, sel: Option<&Session>) -> String {
         let mut g = group;
         loop {
@@ -1458,6 +1488,22 @@ mod tests {
         assert!(!app.monitor_due(now + Duration::from_secs(3600)));
         assert_eq!(app.monitor.samples, 0);
         assert!(app.monitor.disk.is_none());
+    }
+
+    #[test]
+    fn a_resized_preview_is_sent_once_it_settles() {
+        let mut app = App::new(Paths {
+            home: PathBuf::from("/nonexistent/nanduti-test"),
+            socket_name: "nanduti-test".into(),
+        });
+        let t0 = Instant::now();
+        app.note_text_box((80, 20), t0);
+        app.note_text_box((81, 20), t0 + FIT_SETTLE / 2);
+        assert!(!app.fit_due(t0 + FIT_SETTLE), "a drag restarts the wait");
+        assert!(app.fit_due(t0 + FIT_SETTLE / 2 + FIT_SETTLE));
+        assert!(!app.fit_due(t0 + FIT_SETTLE * 9), "fires once");
+        app.note_text_box((81, 20), t0 + FIT_SETTLE * 10);
+        assert!(!app.fit_due(t0 + FIT_SETTLE * 20), "an unchanged box sends nothing");
     }
 
     fn temp_paths(tag: &str) -> Paths {

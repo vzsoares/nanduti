@@ -343,6 +343,16 @@ fn preview_split(area: Rect, head_lines: usize) -> [Rect; 2] {
     Layout::vertical([Constraint::Length(h), Constraint::Min(1)]).areas(area)
 }
 
+/// The selected session's pane-text area, in columns and rows; (0, 0) with none.
+pub fn preview_text_box(frame: Rect, app: &App) -> (u16, u16) {
+    let Some(s) = app.selected() else {
+        return (0, 0);
+    };
+    let area = inset(regions(frame, app.split)[3]);
+    let rest = preview_split(area, details(app, s).len())[1];
+    (rest.width, rest.height)
+}
+
 /// The http(s) URL drawn under the cell `col`, `row` of the preview, if any.
 pub fn preview_url(app: &App, frame: Rect, col: u16, row: u16) -> Option<String> {
     let area = inset(regions(frame, app.split)[3]);
