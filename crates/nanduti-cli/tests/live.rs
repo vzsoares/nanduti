@@ -974,6 +974,120 @@ fn import_json(e: &Env, flags: &[&str], body: &Value) -> Output {
 }
 
 #[test]
+fn launch_options_apply_per_tool_and_per_session() {
+    let e = Env::new();
+    let yolo = "--dangerously-skip-permissions";
+    let config = json!({
+        "version": 1,
+        "launch": { "claude": { "args": [yolo], "env": { "LAUNCH_PROBE": "tool" } } }
+    });
+    for (bad, want) in [
+        (json!({ "codex": { "args": ["--x"] } }), "which nanduti does not launch"),
+        (json!({ "claude": { "args": ["--settings", "x"] } }), "set by nanduti"),
+        (
+            json!({ "claude": { "env": { "1BAD": "x" } } }),
+            "not a usable variable name",
+        ),
+    ] {
+        let o = import_json(&e, &["--launch"], &json!({ "version": 1, "launch": bad }));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(want),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let o = import_json(&e, &["--launch"], &config);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Launch options set for claude"));
+
+    // Each launch of conversation `conv`: its argv and the probe variable.
+    let launches = |conv: &str| -> Vec<(Vec<String>, Value)> {
+        e.typed()
+            .into_iter()
+            .filter_map(|v| {
+                let argv: Vec<String> = v["argv"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|a| a.as_str().map(String::from))
+                    .collect();
+                argv.iter().any(|a| a == conv).then(|| (argv, v["probe"].clone()))
+            })
+            .collect()
+    };
+    let started = |id: &str, n: usize| {
+        let conv = e.session(id)["agent_session_id"].as_str().unwrap_or("").to_string();
+        assert!(
+            e.until(Duration::from_secs(10), || launches(&conv).len() >= n),
+            "{id}: {:?}",
+            e.typed()
+        );
+        launches(&conv)
+    };
+
+    let plain = e.spawn("plain", "");
+    let l = started(&plain, 1);
+    assert!(l[0].0.iter().any(|a| a == yolo), "{:?}", l[0].0);
+    assert_eq!(l[0].1, "tool");
+
+    let own = e.json(&[
+        "spawn",
+        "--name",
+        "own",
+        "--args",
+        "--verbose 'two words'",
+        "--launch-env",
+        "LAUNCH_PROBE=own",
+    ])["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let l = started(&own, 1);
+    assert!(
+        l[0].0.windows(2).any(|w| w == ["--verbose", "two words"]),
+        "{:?}",
+        l[0].0
+    );
+    assert!(!l[0].0.iter().any(|a| a == yolo));
+    assert_eq!(l[0].1, "own");
+
+    let none = e.json(&["spawn", "--name", "none", "--args", ""])["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let l = started(&none, 1);
+    assert!(!l[0].0.iter().any(|a| a == yolo), "{:?}", l[0].0);
+    assert_eq!(l[0].1, "tool");
+
+    let o = e.run(&["spawn", "--name", "bad", "--args", "--model x"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("set by nanduti"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    assert_eq!(e.wait_status(&own, &["idle"], Duration::from_secs(10)), "idle");
+    e.ok(&["kill", &own]);
+    e.ok(&["revive", &own]);
+    let l = started(&own, 2);
+    assert!(l[1].0.contains(&"--resume".to_string()), "{:?}", l[1].0);
+    assert!(
+        l[1].0.windows(2).any(|w| w == ["--verbose", "two words"]),
+        "{:?}",
+        l[1].0
+    );
+    assert_eq!(l[1].1, "own");
+
+    let o = e.run(&["export", "--launch", "-"]);
+    let out: Value = serde_json::from_slice(&o.stdout).expect("export json");
+    assert_eq!(out["launch"], config["launch"]);
+    let o = import_json(&e, &["--presets"], &json!({ "version": 1, "presets": [] }));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = e.run(&["export", "--launch", "-"]);
+    let out: Value = serde_json::from_slice(&o.stdout).expect("export json");
+    assert_eq!(out["launch"], config["launch"]);
+}
+
+#[test]
 fn startup_terminals_open_and_come_back() {
     let e = Env::new();
     let ran = e.dir.path().join("cockpit.log");

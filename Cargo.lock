@@ -753,6 +753,7 @@ dependencies = [
  "nandutid",
  "rusqlite",
  "serde_json",
+ "shlex",
  "tempfile",
 ]
 
@@ -784,6 +785,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "shlex",
 ]
 
 [[package]]

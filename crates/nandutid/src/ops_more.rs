@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nanduti_core::launch::{self, Plan};
+use nanduti_core::launch::{self, LaunchOptions, Plan};
 use nanduti_core::rpc::{RpcError, RpcResult};
 use nanduti_core::store::{Group, Reservation, Session, SessionColumn, SessionIntColumn, Store, Task, now_ns};
 use nanduti_core::{git, sysstat, tmux};
@@ -1095,23 +1095,52 @@ struct Sections {
     groups: bool,
     connections: bool,
     terminals: bool,
+    launch: bool,
     data: Value,
 }
 
 impl Sections {
     fn normalized(mut self) -> Sections {
-        if !(self.settings || self.presets || self.groups || self.connections || self.terminals) {
+        if !(self.settings || self.presets || self.groups || self.connections || self.terminals || self.launch) {
             self.settings = true;
             self.presets = true;
             self.groups = true;
             self.connections = true;
             self.terminals = true;
+            self.launch = true;
         }
         self
     }
 }
 
 const KEYBINDING_KEYS: &[&str] = &["keybindings.session", "keybindings.list"];
+
+/// Setting holding the `launch` section as JSON: tool name to its default `LaunchOptions`.
+const LAUNCH_OPTIONS_KEY: &str = "launch_options";
+
+pub fn launch_defaults(st: &Store) -> RpcResult<BTreeMap<String, LaunchOptions>> {
+    match st.setting(LAUNCH_OPTIONS_KEY)?.filter(|v| !v.is_empty()) {
+        None => Ok(BTreeMap::new()),
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|e| RpcError::new(format!("setting {LAUNCH_OPTIONS_KEY}: {e}")))
+        }
+    }
+}
+
+fn check_launch_defaults(m: &BTreeMap<String, LaunchOptions>) -> RpcResult<()> {
+    for (name, o) in m {
+        let t = launch::tool(name).filter(|t| !t.command.is_empty()).ok_or_else(|| {
+            RpcError::new(format!(
+                "launch options name tool {}, which nanduti does not launch; tools are {}",
+                go_quote(name),
+                ops::AGENT_TOOLS.join(", ")
+            ))
+        })?;
+        o.check(&t)
+            .map_err(|e| RpcError::new(format!("launch options for {name}: {e}")))?;
+    }
+    Ok(())
+}
 
 /// Setting holding the `terminals` section as JSON.
 const STARTUP_TERMINALS_KEY: &str = "startup_terminals";
@@ -1293,6 +1322,15 @@ fn export(d: &Daemon, p: &Value) -> RpcResult {
             v.insert("connections".into(), Value::Array(list));
         }
     }
+    if a.launch {
+        let m = launch_defaults(&st)?;
+        if !m.is_empty() {
+            v.insert(
+                "launch".into(),
+                serde_json::to_value(m).map_err(|e| RpcError::new(e.to_string()))?,
+            );
+        }
+    }
     if a.terminals {
         let list = startup_terminals(&st)?;
         if !list.is_empty() {
@@ -1319,6 +1357,8 @@ struct Config {
     connections: Vec<ConnIn>,
     /// Replaces the stored list when present; absent keeps it.
     terminals: Option<Vec<StartupTerminal>>,
+    /// Replaces every tool's defaults when present; absent keeps them.
+    launch: Option<BTreeMap<String, LaunchOptions>>,
 }
 
 #[derive(Deserialize)]
@@ -1381,6 +1421,12 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
     }
     if let Some(list) = &c.terminals {
         check_startup_terminals(list)?;
+    }
+    if !a.launch {
+        c.launch = None;
+    }
+    if let Some(m) = &c.launch {
+        check_launch_defaults(m)?;
     }
     for (k, v) in &c.settings {
         if KEYBINDING_KEYS.contains(&k.as_str()) {
@@ -1468,6 +1514,13 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
             params![STARTUP_TERMINALS_KEY, raw],
         )?;
     }
+    if let Some(m) = &c.launch {
+        let raw = serde_json::to_string(m).map_err(|e| RpcError::new(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![LAUNCH_OPTIONS_KEY, raw],
+        )?;
+    }
     tx.commit()?;
     drop(st);
     d.emit(json!({ "event": "sessions" }));
@@ -1480,6 +1533,17 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
         c.groups.len(),
         c.connections.len()
     );
+    if let Some(m) = &c.launch {
+        let tools: Vec<&str> = m.keys().map(String::as_str).collect();
+        text.push_str(&format!(
+            "\nLaunch options set for {}; new launches and revives use them.",
+            if tools.is_empty() {
+                "no tool".to_string()
+            } else {
+                tools.join(", ")
+            }
+        ));
+    }
     if let Some(list) = &c.terminals {
         if open_now {
             text.push_str(&format!(
@@ -2506,6 +2570,14 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 ops::revive_session(d, &s)?;
             }
             out(Value::Null, "")
+        }
+        "launch-defaults" => {
+            let tool = ops::default_tool(d)?;
+            let o = launch_defaults(&d.store())?.remove(&tool).unwrap_or_default();
+            out(
+                json!({ "tool": tool, "args": o.args.unwrap_or_default(), "env": o.env.unwrap_or_default() }),
+                "",
+            )
         }
         "presets" => {
             let list: Vec<Value> = d

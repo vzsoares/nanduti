@@ -82,7 +82,7 @@ fd = 0
 tty.setcbreak(fd)
 out("\x1b[?2004h")
 positional = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or not args[i - 1].startswith("--"))]
-record({"argv": args})
+record({"argv": args, "probe": os.environ.get("LAUNCH_PROBE")})
 conversation = flag("--resume") or flag("--session-id") or str(uuid.uuid4())
 session_start(conversation, "resume" if "--resume" in args else "startup")
 status("idle")

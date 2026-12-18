@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nanduti_core::git;
-use nanduti_core::launch::{self, Plan};
+use nanduti_core::launch::{self, LaunchOptions, Plan};
 use nanduti_core::rpc::{Request, RpcError, RpcResult};
 use nanduti_core::store::{
     DEFAULT_INBOX_LIMITS, InboxMessage, Session, SessionColumn, SessionIntColumn, Store, now_ns,
@@ -925,6 +925,10 @@ pub struct SpawnArgs {
     pub resume: String,
     /// A session whose conversation the new one starts as a copy of.
     pub fork: String,
+    /// Replaces the tool's default launch arguments for this session.
+    pub args: Option<Vec<String>>,
+    /// Replaces the tool's default launch env for this session.
+    pub launch_env: Option<BTreeMap<String, String>>,
 }
 
 pub fn trim_group(g: &str) -> String {
@@ -1040,6 +1044,16 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
             ctx.t("create_terminal")
         )));
     }
+    let own = LaunchOptions {
+        args: a.args.clone(),
+        env: a.launch_env.clone(),
+    };
+    own.check(&tool).map_err(RpcError::new)?;
+    let own = if own.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&own).map_err(|e| RpcError::new(e.to_string()))?
+    };
     let _spawning = lock(&d.spawn_lock);
     let (group, explicit_group) = match &a.group {
         Some(g) => (trim_group(g), true),
@@ -1155,6 +1169,7 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
             }
         }
     }
+    let mut own = own;
     let fork_from = if a.fork.is_empty() {
         String::new()
     } else {
@@ -1164,6 +1179,9 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
                 "session {} has no conversation to fork yet",
                 src.id
             )));
+        }
+        if own.is_empty() && src.tool == tool.name {
+            own = src.launch_options;
         }
         src.agent_session_id
     };
@@ -1190,6 +1208,7 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
         effort: a.effort.clone(),
         environment: env_name,
         spawned_by: caller_agent.map(|c| c.id.clone()).unwrap_or_default(),
+        launch_options: own,
         ..Default::default()
     };
     d.store().insert_session(&row)?;
@@ -1268,6 +1287,20 @@ pub fn new_id(d: &Daemon) -> RpcResult<String> {
     Err(RpcError::new("could not mint a free session id"))
 }
 
+/// The arguments and env a session's agent launches with: its own options over its tool's defaults.
+pub fn session_launch_options(d: &Daemon, s: &Session) -> RpcResult<(Vec<String>, BTreeMap<String, String>)> {
+    let own: LaunchOptions = if s.launch_options.is_empty() {
+        LaunchOptions::default()
+    } else {
+        serde_json::from_str(&s.launch_options)
+            .map_err(|e| RpcError::new(format!("session {} has unreadable launch options: {e}", s.id)))?
+    };
+    let defaults = crate::ops_more::launch_defaults(&d.store())?
+        .remove(&s.tool)
+        .unwrap_or_default();
+    Ok(own.over(&defaults))
+}
+
 /// The pane env for a launch.
 fn launch_env(
     d: &Daemon,
@@ -1296,7 +1329,18 @@ pub fn start_pane(
     in_existing: bool,
 ) -> RpcResult<()> {
     let files = d.files();
-    let command = launch::agent_command(&files, plan)?;
+    let mut command = launch::agent_command(&files, plan)?;
+    let (args, tool_env) = if command.is_empty() {
+        Default::default()
+    } else {
+        session_launch_options(d, s)?
+    };
+    for a in &args {
+        command.push(' ');
+        command.push_str(&launch::sh_quote(a));
+    }
+    let mut profile = profile.clone();
+    profile.extend(tool_env);
     let wrapped = if command.is_empty() {
         String::new()
     } else {
@@ -1304,7 +1348,7 @@ pub fn start_pane(
         launch::wrap_agent(&files, &s.id, plan.launch, &priority, &command)
     };
     let _ = fs::remove_file(files.agent_file(&s.id));
-    let env = launch_env(d, s, plan.launch, profile);
+    let env = launch_env(d, s, plan.launch, &profile);
     let body = launch::script(&env, &wrapped);
     let tmp = d.paths.home.join("tmp");
     if in_existing {

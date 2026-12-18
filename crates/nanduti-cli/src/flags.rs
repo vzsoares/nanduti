@@ -10,6 +10,8 @@ pub enum Kind {
     Value,
     /// Repeatable and comma-split.
     List,
+    /// Repeatable; each value kept whole.
+    Repeat,
 }
 
 #[derive(Debug, PartialEq)]
@@ -121,6 +123,7 @@ pub fn parse(usage: &str, args: &[String], flags: &[(&str, Kind)], min: usize, m
         let slot = p.values.entry(name.to_string()).or_default();
         match kind {
             Kind::List => slot.extend(value.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
+            Kind::Repeat => slot.push(value),
             _ => *slot = vec![value],
         }
     }

@@ -367,6 +367,62 @@ pub fn valid_env_key(k: &str) -> bool {
         && !k.starts_with("AGENT_MANAGER_")
 }
 
+/// Extra arguments and env for an agent launch: a tool's defaults, or one
+/// session's own. A field set on a session replaces the default's whole field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+impl LaunchOptions {
+    pub fn is_empty(&self) -> bool {
+        self.args.is_none() && self.env.is_none()
+    }
+
+    /// The options in effect: each field of `self` over the same field of `defaults`.
+    pub fn over(&self, defaults: &LaunchOptions) -> (Vec<String>, BTreeMap<String, String>) {
+        (
+            self.args.clone().or_else(|| defaults.args.clone()).unwrap_or_default(),
+            self.env.clone().or_else(|| defaults.env.clone()).unwrap_or_default(),
+        )
+    }
+
+    /// Refuses flags nanduti sets itself, control characters and bad env names.
+    pub fn check(&self, t: &Tool) -> std::result::Result<(), String> {
+        let mut managed = vec![t.session_id_flag, t.model_flag, t.effort_flag];
+        match t.name {
+            "claude" => managed.extend(["--settings", "--mcp-config", "--resume", "-r", "--fork-session"]),
+            "pi" => managed.extend(["--session", "--fork", "-e", "--extension"]),
+            _ => {}
+        }
+        for a in self.args.iter().flatten() {
+            if a.chars().any(char::is_control) {
+                return Err(format!("argument {a:?} has a control character"));
+            }
+            let flag = a.split('=').next().unwrap_or_default();
+            if managed.iter().any(|m| !m.is_empty() && *m == flag) {
+                return Err(format!(
+                    "{flag} is set by nanduti for every {} launch; drop it from the arguments",
+                    t.name
+                ));
+            }
+        }
+        for (k, v) in self.env.iter().flatten() {
+            if !valid_env_key(k) {
+                return Err(format!("{k:?} is not a usable variable name"));
+            }
+            if v.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(format!("{k} has a control character in its value"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Strip C0/C1 controls except newline and tab.
 pub fn sanitize(body: &str) -> String {
     body.chars()
@@ -492,5 +548,39 @@ mod tests {
         assert!(!valid_env_key("AGENT_MANAGER_X"));
         assert!(!valid_env_key("1A"));
         assert_eq!(sanitize("a\u{1b}[1mb\n\tc\u{9b}"), "a[1mb\n\tc");
+    }
+
+    #[test]
+    fn launch_options_override_whole_fields_and_refuse_managed_flags() {
+        let defaults = LaunchOptions {
+            args: Some(vec!["--yolo".into()]),
+            env: Some(BTreeMap::from([("A".into(), "1".into())])),
+        };
+        assert_eq!(
+            LaunchOptions::default().over(&defaults),
+            (vec!["--yolo".into()], BTreeMap::from([("A".into(), "1".into())]))
+        );
+        let own = LaunchOptions {
+            args: Some(vec![]),
+            env: None,
+        };
+        assert_eq!(
+            own.over(&defaults),
+            (vec![], BTreeMap::from([("A".into(), "1".into())]))
+        );
+        let bad = |args: &[&str]| LaunchOptions {
+            args: Some(args.iter().map(|a| a.to_string()).collect()),
+            env: None,
+        };
+        assert!(bad(&["--dangerously-skip-permissions"]).check(&CLAUDE).is_ok());
+        assert!(bad(&["--settings=x"]).check(&CLAUDE).is_err());
+        assert!(bad(&["--session-id", "x"]).check(&CLAUDE).is_err());
+        assert!(bad(&["-e", "x"]).check(&PI).is_err());
+        assert!(bad(&["a\nb"]).check(&CLAUDE).is_err());
+        let env = LaunchOptions {
+            args: None,
+            env: Some(BTreeMap::from([("AGENT_MANAGER_SESSION_ID".into(), "x".into())])),
+        };
+        assert!(env.check(&CLAUDE).is_err());
     }
 }

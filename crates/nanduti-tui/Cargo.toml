@@ -12,6 +12,7 @@ nanduti-core.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex = "2"
 
 [lints]
 workspace = true

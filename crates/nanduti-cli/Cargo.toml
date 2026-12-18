@@ -19,6 +19,7 @@ nandutid.workspace = true
 nanduti-mcp.workspace = true
 nanduti-tui.workspace = true
 serde_json.workspace = true
+shlex = "2"
 
 [dev-dependencies]
 rusqlite.workspace = true

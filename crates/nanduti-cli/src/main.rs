@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ANY: usize = usize::MAX;
 
-use Kind::{Bool, List, Value as Val};
+use Kind::{Bool, List, Repeat, Value as Val};
 
 enum Fail {
     Help,
@@ -60,7 +60,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             ),
             cmd(
                 "spawn",
-                "spawn [--name <name>] [--prompt <text>] [--saved <name>] [--tool <cli>] [--model <model>] [--effort <level>] [--profile <name>] [--env <name>] [--group <path>] [--directory <path>] [--worktree] [--resume <id>] [--json]",
+                "spawn [--name <name>] [--prompt <text>] [--saved <name>] [--tool <cli>] [--model <model>] [--effort <level>] [--profile <name>] [--env <name>] [--group <path>] [--directory <path>] [--worktree] [--resume <id>] [--args <shell words>] [--launch-env <KEY=value>]... [--json]",
                 "start a new agent session",
             ),
             cmd(
@@ -214,12 +214,12 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd("settings", "settings <list|get|set>", "settings"),
             cmd(
                 "export",
-                "export [--settings] [--presets] [--groups] [--connections] [--terminals] [file|-]",
+                "export [--settings] [--presets] [--groups] [--connections] [--terminals] [--launch] [file|-]",
                 "export configuration as JSON. All sections by default. May contain secrets",
             ),
             cmd(
                 "import",
-                "import [--settings] [--presets] [--groups] [--connections] [--terminals] [file|-]",
+                "import [--settings] [--presets] [--groups] [--connections] [--terminals] [--launch] [file|-]",
                 "merge JSON configuration by matching keys and names. Unrelated entries remain",
             ),
         ],
@@ -746,6 +746,8 @@ fn spawn(paths: &Paths, usage: &str, rest: &[String]) -> Res {
             ("directory", Val),
             ("worktree", Bool),
             ("resume", Val),
+            ("args", Val),
+            ("launch-env", Repeat),
             J,
         ],
         0,
@@ -771,6 +773,21 @@ fn spawn(paths: &Paths, usage: &str, rest: &[String]) -> Res {
         "resume",
     ] {
         params[k] = json!(p.str(k));
+    }
+    if let Some(raw) = p.opt_str("args") {
+        let words =
+            shlex::split(&raw).ok_or_else(|| Fail::Msg(format!("--args {}: unbalanced quotes", flags::quote(&raw))))?;
+        params["args"] = json!(words);
+    }
+    if p.given("launch-env") {
+        let mut env = serde_json::Map::new();
+        for kv in p.list("launch-env") {
+            let (k, v) = kv
+                .split_once('=')
+                .ok_or_else(|| Fail::Msg(format!("--launch-env {}: want KEY=value", flags::quote(&kv))))?;
+            env.insert(k.to_string(), json!(v));
+        }
+        params["launch_env"] = Value::Object(env);
     }
     run(paths, &p, "spawn", params)
 }
@@ -961,11 +978,12 @@ const SECTION_FLAGS: &[(&str, Kind)] = &[
     ("groups", Bool),
     ("connections", Bool),
     ("terminals", Bool),
+    ("launch", Bool),
 ];
 const SCOPE: &str = "Configuration includes settings, keybindings, the editor, presets, groups and SSH connections. It excludes sessions, tasks, inbox messages, reviews, worktrees, agent history, environment profiles and SSH keys.";
 
 fn sections(p: &Parsed) -> Value {
-    json!({ "settings": p.bool("settings"), "presets": p.bool("presets"), "groups": p.bool("groups"), "connections": p.bool("connections"), "terminals": p.bool("terminals") })
+    json!({ "settings": p.bool("settings"), "presets": p.bool("presets"), "groups": p.bool("groups"), "connections": p.bool("connections"), "terminals": p.bool("terminals"), "launch": p.bool("launch") })
 }
 
 fn export(paths: &Paths, usage: &str, rest: &[String]) -> Res {

@@ -127,6 +127,7 @@ const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS sessions_live ON sessions (archived, sort_order)",
     "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE sessions ADD COLUMN agent_pid INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN launch_options TEXT NOT NULL DEFAULT ''",
 ];
 
 /// Unix nanoseconds, as agent-manager stores times.
@@ -182,6 +183,8 @@ pub struct Session {
     pub kind: String,
     pub agent_pid: i64,
     pub opened_without_session: bool,
+    /// The session's own `launch::LaunchOptions` as JSON; empty uses the tool's defaults.
+    pub launch_options: String,
 }
 
 impl Session {
@@ -194,13 +197,13 @@ impl Session {
 const SESSION_COLS: &str = "id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
 agent_session_id, retired_agent_session_id, released_agent_session_id, agent_launched_at, worktree_repo, \
 worktree_branch, parent_id, launch_prompt, last_prompt, tmux_socket, model, effort, environment, after_turn, \
-spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at";
+spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at, launch_options";
 
 /// Same columns with the large text fields blanked, for list views.
 const SESSION_COLS_LIGHT: &str = "id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
 agent_session_id, retired_agent_session_id, released_agent_session_id, agent_launched_at, worktree_repo, \
 worktree_branch, parent_id, '', substr(last_prompt, 1, 200), tmux_socket, model, effort, environment, after_turn, \
-spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at";
+spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at, launch_options";
 
 fn session_row(r: &Row) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -234,6 +237,7 @@ fn session_row(r: &Row) -> rusqlite::Result<Session> {
         agent_pid: r.get(27)?,
         opened_without_session: r.get::<_, i64>(28)? != 0,
         after_turn_at: decode_time(r.get(29)?),
+        launch_options: r.get(30)?,
     })
 }
 
@@ -414,8 +418,8 @@ impl Store {
         self.conn.execute(
             "INSERT INTO sessions (id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
              agent_session_id, agent_launched_at, worktree_repo, worktree_branch, parent_id, launch_prompt, tmux_socket, \
-             model, effort, environment, spawned_by, sort_order, kind, opened_without_session) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?7, ?8, ?7, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             model, effort, environment, spawned_by, sort_order, kind, opened_without_session, launch_options) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?7, ?8, ?7, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 s.id,
                 s.name,
@@ -437,6 +441,7 @@ impl Store {
                 order,
                 s.kind,
                 i64::from(s.opened_without_session),
+                s.launch_options,
             ],
         )?;
         Ok(())

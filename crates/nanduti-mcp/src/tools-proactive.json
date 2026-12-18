@@ -247,6 +247,13 @@
   "inputSchema": {
    "additionalProperties": false,
    "properties": {
+    "args": {
+     "description": "extra command-line arguments for the agent CLI, replacing the tool's default launch arguments for this session; [] launches with none",
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
     "directory": {
      "description": "existing directory the session works in; defaults to this agent's own directory, or to the selected group's inherited path when group is set",
      "type": "string"
@@ -268,6 +275,13 @@
       "null",
       "string"
      ]
+    },
+    "launch_env": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "description": "environment variables for the agent, replacing the tool's default launch env for this session; applied over the environment profile",
+     "type": "object"
     },
     "model": {
      "description": "model to run the CLI on, one it lists; omit to keep the CLI's own default, which is what the user set up; a wrong name is refused with the models the CLI lists",

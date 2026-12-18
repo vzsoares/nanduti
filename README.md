@@ -55,15 +55,25 @@ just install-alias   # ~/.cargo/bin/agent-manager -> nanduti
 
 Settings live in the database: `nanduti settings list`.
 
-`nanduti import`/`export` take one section upstream lacks, `terminals`:
-terminals the daemon opens when it starts, when it restarts a lost tmux
-server, and on an import that names `--terminals`, unless a live terminal
-with that name and group is running. `command` is typed into each new shell. An imported list replaces
-the stored one.
+`nanduti import`/`export` take two sections upstream lacks. Each, when
+imported, replaces what is stored.
+
+- `terminals`: terminals the daemon opens when it starts, when it restarts a
+  lost tmux server, and on an import that names `--terminals`, unless a live
+  terminal with that name and group is running. `command` is typed into each
+  new shell.
+- `launch`: per tool, extra `args` for the agent's command line and `env`
+  set over the session's environment profile. Every launch, revive and fork
+  uses them. A session can carry its own: `spawn --args '<words>'
+  --launch-env KEY=value`, `create_session` `args`/`launch_env`, or the `#!`
+  lines of the TUI's first-prompt file. A field given there replaces the
+  tool's whole field (`--args ''` launches with none). Flags nanduti sets
+  itself (`--settings`, `--session-id`, `--model`, …) are refused.
 
 ```json
 { "version": 1,
-  "terminals": [{ "name": "cockpit", "group": "chief", "command": "zen-inbox watch" }] }
+  "terminals": [{ "name": "cockpit", "group": "chief", "command": "zen-inbox watch" }],
+  "launch": { "claude": { "args": ["--dangerously-skip-permissions"] } } }
 ```
 
 ## Moving from agent-manager

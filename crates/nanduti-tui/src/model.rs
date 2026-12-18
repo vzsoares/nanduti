@@ -268,6 +268,64 @@ pub struct Note {
     pub text: String,
 }
 
+/// The editable `#!` lines of the first-prompt file: `(args, env)` as typed.
+pub fn launch_lines(args: &[String], env: &std::collections::BTreeMap<String, String>) -> (String, String) {
+    let quote = |w: &str| shlex::try_quote(w).map(|q| q.into_owned()).unwrap_or_default();
+    let args = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    let env = env
+        .iter()
+        .map(|(k, v)| format!("{k}={}", quote(v)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (args, env)
+}
+
+/// What the first-prompt file holds: the prompt, then the `#! args:` and
+/// `#! env:` lines when present. Other `#` lines are dropped.
+pub fn parse_prompt_file(text: &str) -> (String, Option<String>, Option<String>) {
+    let (mut args, mut env) = (None, None);
+    let mut prompt = Vec::new();
+    for l in text.lines() {
+        if let Some(v) = l.strip_prefix("#! args:") {
+            args = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("#! env:") {
+            env = Some(v.trim().to_string());
+        } else if !l.starts_with('#') {
+            prompt.push(l);
+        }
+    }
+    (prompt.join("\n").trim().to_string(), args, env)
+}
+
+/// Launch options from edited `#!` lines; `None` when the line is missing or
+/// unchanged from `default`.
+pub fn launch_args(edited: Option<&str>, default: &str) -> Result<Option<Vec<String>>, String> {
+    match edited {
+        Some(e) if e != default => shlex::split(e)
+            .map(Some)
+            .ok_or_else(|| format!("args line has unbalanced quotes: {e}")),
+        _ => Ok(None),
+    }
+}
+
+pub fn launch_env(
+    edited: Option<&str>,
+    default: &str,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    let Some(words) = launch_args(edited, default)? else {
+        return Ok(None);
+    };
+    words
+        .into_iter()
+        .map(|w| {
+            w.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .ok_or_else(|| format!("env word {w:?} is not KEY=value"))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
 /// Parses a review comments file. `#` lines and blank lines are skipped; a
 /// line without a `file:line:` prefix is a comment on the change as a whole.
 pub fn parse_notes(text: &str) -> Vec<Note> {
@@ -511,5 +569,26 @@ mod tests {
             assert_eq!(age(1, 1 + d), age(1, d + next), "stable before the change at {d}");
             assert_ne!(age(1, 1 + d), age(1, 1 + d + next), "changes at {d}");
         }
+    }
+
+    #[test]
+    fn prompt_file_keeps_launch_lines_apart() {
+        let env = std::collections::BTreeMap::from([("K".to_string(), "a b".to_string())]);
+        let (args, envs) = launch_lines(&["--yolo".into(), "two words".into()], &env);
+        assert_eq!(args, "--yolo 'two words'");
+        assert_eq!(envs, "K='a b'");
+        let text = format!("do it\n\n# note\n#! args: {args}\n#! env: {envs}\n");
+        let (prompt, a, e) = parse_prompt_file(&text);
+        assert_eq!(prompt, "do it");
+        assert_eq!(launch_args(a.as_deref(), &args), Ok(None));
+        assert_eq!(launch_env(e.as_deref(), &envs), Ok(None));
+        assert_eq!(launch_args(Some(""), &args), Ok(Some(vec![])));
+        assert_eq!(
+            launch_args(Some("--x 'y z'"), &args),
+            Ok(Some(vec!["--x".into(), "y z".into()]))
+        );
+        assert_eq!(launch_args(None, &args), Ok(None));
+        assert!(launch_env(Some("NOEQUALS"), &envs).is_err());
+        assert!(launch_args(Some("'open"), &args).is_err());
     }
 }

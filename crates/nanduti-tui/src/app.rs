@@ -86,6 +86,9 @@ pub enum After {
         group: String,
         directory: String,
         file: PathBuf,
+        /// The `#!` lines as written, to tell an edit from the defaults.
+        args: String,
+        env: String,
     },
     Review {
         id: String,
@@ -671,7 +674,28 @@ impl App {
                     return;
                 }
                 let file = self.paths.home.join(format!("prompt-{}.md", std::process::id()));
-                let header = "\n# Write the first prompt above, save and quit. Lines starting with # are dropped;\n# an empty prompt starts the session idle.\n";
+                let mut header = "\n# Write the first prompt above, save and quit. Lines starting with # are dropped;\n# an empty prompt starts the session idle.\n".to_string();
+                let (mut args, mut env) = (String::new(), String::new());
+                if let Ok(v) = self.call("tui.launch-defaults", json!({})) {
+                    let j = &v["json"];
+                    let list: Vec<String> = j["args"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let vars: std::collections::BTreeMap<String, String> = j["env"]
+                        .as_object()
+                        .map(|m| {
+                            m.iter()
+                                .filter_map(|(k, x)| x.as_str().map(|x| (k.clone(), x.to_string())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (args, env) = model::launch_lines(&list, &vars);
+                    header.push_str(&format!(
+                        "# Launch options for {}, this session only; edit the #! lines to change them:\n#! args: {args}\n#! env: {env}\n",
+                        s(j, "tool")
+                    ));
+                }
                 if let Err(e) = std::fs::write(&file, header) {
                     self.say(format!("write {}: {e}", file.display()));
                     return;
@@ -684,6 +708,8 @@ impl App {
                         group,
                         directory,
                         file,
+                        args,
+                        env,
                     },
                 });
             }
@@ -1034,20 +1060,31 @@ impl App {
                 group,
                 directory,
                 file,
+                args,
+                env,
             } => {
                 let text = std::fs::read_to_string(&file).unwrap_or_default();
                 let _ = std::fs::remove_file(&file);
-                let prompt: String = text
-                    .lines()
-                    .filter(|l| !l.starts_with('#'))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_string();
-                if let Some(v) = self.act(
-                    "spawn",
-                    json!({ "name": name, "prompt": prompt, "group": group, "directory": directory }),
+                let (prompt, args_line, env_line) = model::parse_prompt_file(&text);
+                let mut params = json!({ "name": name, "prompt": prompt, "group": group, "directory": directory });
+                match (
+                    model::launch_args(args_line.as_deref(), &args),
+                    model::launch_env(env_line.as_deref(), &env),
                 ) {
+                    (Ok(a), Ok(e)) => {
+                        if let Some(a) = a {
+                            params["args"] = json!(a);
+                        }
+                        if let Some(e) = e {
+                            params["launch_env"] = json!(e);
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        self.say(e);
+                        return;
+                    }
+                }
+                if let Some(v) = self.act("spawn", params) {
                     let id = s(&v["json"], "id");
                     self.refresh();
                     if let Some(i) = self.rows.iter().position(|r| r.key() == format!("s:{id}")) {
