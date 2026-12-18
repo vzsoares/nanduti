@@ -402,6 +402,10 @@ impl Daemon {
             self.reconcile(&s);
             return;
         }
+        // A hook still running in a killed agent's tree must not bring it back.
+        if s.status == "dead" && !self.running(&s.id) {
+            return;
+        }
         match fs::read_to_string(path) {
             Ok(raw) => {
                 if let Some(st) = launch::hook_status(&raw) {

@@ -578,6 +578,17 @@ fn conversation_follows_clear_and_revive() {
 }
 
 #[test]
+fn a_late_hook_does_not_revive_a_killed_session() {
+    let e = Env::new();
+    let id = e.spawn("late", "");
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(10)), "idle");
+    e.ok(&["kill", &id]);
+    std::fs::write(e.home().join("hooks").join(format!("{id}.status")), "idle").expect("write");
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(e.session(&id)["status"], "dead");
+}
+
+#[test]
 fn import_reads_a_copy_and_leaves_the_source_alone() {
     let e = Env::new();
     let src_dir = e.dir.path().join("upstream");
