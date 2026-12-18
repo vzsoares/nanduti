@@ -107,6 +107,13 @@ relaunched.
 - Two live sessions cannot share a name.
 - `--json` output has sorted keys.
 - An unknown command is an error rather than opening the TUI.
+- A sender over five messages a minute to one session is queued, not
+  refused: the rest are typed in as the rate allows, and `message-status`
+  gives their `queue_position`. One sender may hold ten undelivered
+  messages in a recipient's queue (twenty in all).
+- A message whose typing was cut off, or whose Enter failed, reads
+  `unsubmitted` (it may be in the prompt), never `dropped`; `dropped`
+  means the text never reached the pane.
 
 ## Development
 

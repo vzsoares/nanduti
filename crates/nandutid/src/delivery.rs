@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use nanduti_core::launch;
 use nanduti_core::rpc::{RpcError, RpcResult};
-use nanduti_core::store::{InboxMessage, Session, SessionColumn, now_ns, ns};
+use nanduti_core::store::{DEFAULT_INBOX_LIMITS, InboxMessage, Session, SessionColumn, now_ns, ns};
 use serde_json::json;
 
 use crate::ops::{self, Ctx, go_quote, rand_hex};
@@ -145,19 +145,21 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
     if s.archived || s.is_terminal() || !d.running(id) {
         return;
     }
-    let Ok(Some(head)) = d.store().head_message(id) else {
+    let now = now_ns();
+    let Ok(Some(head)) = d.store().head_message(id, now, DEFAULT_INBOX_LIMITS) else {
         return;
     };
     if head.submitted_at != 0 {
         return;
     }
-    let now = now_ns();
     if head.claimed_at != 0 {
+        // Typing was cut off (a daemon stop mid-paste): it may be in the
+        // prompt, so it is not retried and not called dropped.
         if now - head.claimed_at > ns(CLAIM_GRACE) {
-            let _ = d.store().mark_dropped(head.id, now);
+            let _ = d.store().mark_unsubmitted(head.id, now);
             d.changed(id);
             eprintln!(
-                "dropped an unconfirmed message to {id} from {} to avoid delivering it twice",
+                "gave up on an unconfirmed message to {id} from {} to avoid delivering it twice",
                 head.sender_name
             );
         }
@@ -204,10 +206,15 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
             let _ = d.store().set_field(id, SessionColumn::LastPrompt, &text);
             d.set_status(id, "working");
         }
-        Err(e) => {
-            let _ = st.mark_dropped(head.id, now_ns());
+        Err(Paste { pasted, err }) => {
+            if pasted {
+                let _ = st.mark_unsubmitted(head.id, now_ns());
+            } else {
+                let _ = st.mark_dropped(head.id, now_ns());
+            }
             drop(st);
-            eprintln!("delivery to {id} failed: {e}");
+            lock(&d.typed).remove(id);
+            eprintln!("delivery to {id} failed: {}", err.message);
         }
     }
     d.changed(id);
@@ -233,10 +240,22 @@ pub(crate) fn prompt_count(d: &Daemon, s: &Session) -> u64 {
 pub fn paste_and_enter(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
     let pane = pane_lock(id);
     let _held = lock(&pane);
-    paste_locked(d, id, text)
+    paste_locked(d, id, text).map_err(|p| p.err)
 }
 
-fn paste_locked(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
+/// A failed paste; `pasted` when the text may already be in the pane.
+struct Paste {
+    pasted: bool,
+    err: RpcError,
+}
+
+impl From<RpcError> for Paste {
+    fn from(err: RpcError) -> Self {
+        Paste { pasted: false, err }
+    }
+}
+
+fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     let target = Daemon::target(id);
     let opening = opening(text);
     let count = |d: &Daemon| -> Option<usize> {
@@ -259,7 +278,7 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
     loaded?;
     if let Err(e) = d.tmux(&["paste-buffer", "-p", "-r", "-d", "-b", &buf, "-t", &target]) {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
-        return Err(e);
+        return Err(e.into());
     }
     match baseline {
         Some(base) if !opening.is_empty() => {
@@ -274,7 +293,8 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
         }
         _ => thread::sleep(ECHO_WAIT),
     }
-    d.tmux(&["send-keys", "-t", &target, "Enter"])?;
+    d.tmux(&["send-keys", "-t", &target, "Enter"])
+        .map_err(|err| Paste { pasted: true, err })?;
     Ok(())
 }
 

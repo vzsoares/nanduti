@@ -411,13 +411,62 @@ fn send_limits_dedupe_and_pacing() {
     );
     let o = e.run_as(&sender, &["send", &target, &"y".repeat(8000)]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("an identical message is already queued or was just sent"));
-    for i in 0..4 {
+    for i in 0..9 {
         assert!(e.run_as(&sender, &["send", &target, &format!("m{i}")]).status.success());
     }
-    let o = e.run_as(&sender, &["send", &target, "m5"]);
-    assert!(String::from_utf8_lossy(&o.stderr).contains("too many messages to this session in the last minute"));
+    let o = e.run_as(&sender, &["send", &target, "m10"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("too many of your messages are already waiting for this session")
+    );
     let o = e.run_as(&sender, &["send", &sender, "me"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("a session cannot message itself"));
+}
+
+#[test]
+fn over_rate_sends_queue_and_wait() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "0.2");
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", "");
+    assert_eq!(e.wait_status(&target, &["idle"], Duration::from_secs(10)), "idle");
+    let ids: Vec<i64> = (0..7)
+        .map(|i| {
+            send_as(&e, &sender, &target, &format!("note {i}"))["message_id"]
+                .as_i64()
+                .expect("id")
+        })
+        .collect();
+    assert!(e.until(Duration::from_secs(30), || e.envelopes().len() >= 5));
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(e.envelopes().len(), 5, "typed past the rate");
+    let st = e.status_of(&sender, ids[5]);
+    assert_eq!(st["state"], "queued", "{st}");
+    assert_eq!(st["queue_position"], 1, "{st}");
+    assert!(
+        st["reason"].as_str().unwrap_or("").contains("once that rate allows"),
+        "{st}"
+    );
+    assert_eq!(e.status_of(&sender, ids[6])["queue_position"], 2);
+}
+
+#[test]
+fn unconfirmed_claim_reads_unsubmitted_not_dropped() {
+    let e = Env::new();
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", "");
+    assert_eq!(e.wait_status(&target, &["idle"], Duration::from_secs(10)), "idle");
+    let claimed = nanduti_core::store::now_ns() - 31_000_000_000;
+    let id = {
+        let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+        db.execute(
+            "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at) \
+             VALUES (?1, ?2, 'sender', 'cut off', 'cut off', ?3, ?3)",
+            rusqlite::params![target, sender, claimed],
+        )
+        .expect("seed");
+        db.last_insert_rowid()
+    };
+    assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, id)["state"]
+        == "unsubmitted"));
 }
 
 #[test]

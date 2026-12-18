@@ -313,6 +313,10 @@ const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerpr
 #[derive(Debug, Clone, Copy)]
 pub struct InboxLimits {
     pub queue_cap: i64,
+    /// Undelivered messages one sender may hold in a recipient's queue.
+    pub sender_cap: i64,
+    /// Messages from one sender typed into a recipient per `rate_window`;
+    /// more wait in the queue.
     pub rate_cap: i64,
     pub rate_window: Duration,
     pub dedupe_window: Duration,
@@ -320,13 +324,15 @@ pub struct InboxLimits {
 
 pub const DEFAULT_INBOX_LIMITS: InboxLimits = InboxLimits {
     queue_cap: 20,
+    sender_cap: 10,
     rate_cap: 5,
     rate_window: Duration::from_secs(60),
     dedupe_window: Duration::from_secs(600),
 };
 
 pub const ERR_INBOX_FULL: &str = "the recipient's queue is full; wait for it to read what is already queued";
-pub const ERR_INBOX_RATE: &str = "too many messages to this session in the last minute";
+pub const ERR_INBOX_SENDER: &str =
+    "too many of your messages are already waiting for this session; wait for it to take them";
 pub const ERR_INBOX_DUPLICATE: &str = "an identical message is already queued or was just sent";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -774,14 +780,13 @@ impl Store {
     /// Append one message; every limit rides the INSERT so concurrent
     /// senders cannot slip past a check.
     pub fn enqueue(&self, m: &InboxMessage, limits: InboxLimits) -> RpcResult<i64> {
-        let rate_from = m.sent_at - ns(limits.rate_window);
         let dedupe_from = m.sent_at - ns(limits.dedupe_window);
         let n = self.conn.execute(
             "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6
              WHERE (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0) < ?7
-               AND (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND sent_at >= ?8) < ?9
-               AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?5 AND sent_at >= ?10)",
+               AND (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at = 0) < ?8
+               AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?5 AND sent_at >= ?9)",
             params![
                 m.session_id,
                 m.sender_id,
@@ -790,8 +795,7 @@ impl Store {
                 m.fingerprint,
                 m.sent_at,
                 limits.queue_cap,
-                rate_from,
-                limits.rate_cap,
+                limits.sender_cap,
                 dedupe_from
             ],
         )?;
@@ -809,11 +813,11 @@ impl Store {
             return Err(RpcError::new(ERR_INBOX_FULL));
         }
         if count(
-            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND sent_at >= ?3",
-            &[&m.session_id, &m.sender_id, &rate_from],
-        )? >= limits.rate_cap
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at = 0",
+            &[&m.session_id, &m.sender_id],
+        )? >= limits.sender_cap
         {
-            return Err(RpcError::new(ERR_INBOX_RATE));
+            return Err(RpcError::new(ERR_INBOX_SENDER));
         }
         if count(
             "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?3 AND sent_at >= ?4",
@@ -830,12 +834,44 @@ impl Store {
         self.conn.query_row(&sql, [id], inbox_row).optional()
     }
 
-    /// The oldest undelivered, undropped message for a session.
-    pub fn head_message(&self, session_id: &str) -> rusqlite::Result<Option<InboxMessage>> {
+    /// The oldest undelivered message for a session whose sender is under
+    /// the rate at `now`; a claimed one is always returned so it resolves.
+    pub fn head_message(
+        &self,
+        session_id: &str,
+        now: i64,
+        limits: InboxLimits,
+    ) -> rusqlite::Result<Option<InboxMessage>> {
         let sql = format!(
-            "SELECT {INBOX_COLS} FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0 ORDER BY id LIMIT 1"
+            "SELECT {INBOX_COLS} FROM session_inbox m WHERE session_id = ?1 AND delivered_at = 0
+               AND (claimed_at != 0 OR (SELECT COUNT(*) FROM session_inbox p
+                    WHERE p.session_id = ?1 AND p.sender_id = m.sender_id AND p.claimed_at >= ?2) < ?3)
+             ORDER BY id LIMIT 1"
         );
-        self.conn.query_row(&sql, [session_id], inbox_row).optional()
+        let from = now - ns(limits.rate_window);
+        self.conn
+            .query_row(&sql, params![session_id, from, limits.rate_cap], inbox_row)
+            .optional()
+    }
+
+    /// The sender of `m` has had `rate_cap` messages typed into its
+    /// recipient within the window, so `m` waits.
+    pub fn paced(&self, m: &InboxMessage, now: i64, limits: InboxLimits) -> rusqlite::Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND claimed_at >= ?3",
+            params![m.session_id, m.sender_id, now - ns(limits.rate_window)],
+            |r| r.get(0),
+        )?;
+        Ok(n >= limits.rate_cap)
+    }
+
+    /// 1-based place of `m` among its recipient's undelivered messages.
+    pub fn queue_position(&self, m: &InboxMessage) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0 AND id <= ?2",
+            params![m.session_id, m.id],
+            |r| r.get(0),
+        )
     }
 
     /// Sessions with undelivered messages.
@@ -1149,17 +1185,18 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_enforces_rate_dedupe_and_cap() {
+    fn enqueue_enforces_sender_cap_dedupe_and_cap() {
         let s = Store::open_memory().unwrap();
         let t = now_ns();
-        for i in 0..5 {
+        for i in 0..10 {
             s.enqueue(&msg("r", "s", &format!("m{i}"), t), DEFAULT_INBOX_LIMITS)
                 .unwrap();
         }
-        let e = s.enqueue(&msg("r", "s", "m6", t), DEFAULT_INBOX_LIMITS).unwrap_err();
-        assert_eq!(e.message, ERR_INBOX_RATE);
+        let e = s.enqueue(&msg("r", "s", "m10", t), DEFAULT_INBOX_LIMITS).unwrap_err();
+        assert_eq!(e.message, ERR_INBOX_SENDER);
         let e = s.enqueue(&msg("r", "x", "m0", t), DEFAULT_INBOX_LIMITS);
-        assert!(e.is_ok(), "other sender is not rate limited");
+        assert!(e.is_ok(), "other sender has its own cap");
+        s.conn.execute("UPDATE session_inbox SET delivered_at = 1", []).unwrap();
         let later = t + ns(Duration::from_secs(120));
         let e = s
             .enqueue(&msg("r", "s", "m0", later), DEFAULT_INBOX_LIMITS)
@@ -1173,6 +1210,35 @@ mod tests {
     }
 
     #[test]
+    fn over_rate_messages_wait_their_turn() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        for i in 0..7 {
+            s.enqueue(&msg("r", "s", &format!("m{i}"), t), DEFAULT_INBOX_LIMITS)
+                .unwrap();
+        }
+        s.enqueue(&msg("r", "x", "from x", t), DEFAULT_INBOX_LIMITS).unwrap();
+        let mut typed = Vec::new();
+        while let Some(head) = s.head_message("r", t, DEFAULT_INBOX_LIMITS).unwrap() {
+            assert!(s.claim_message(head.id, t).unwrap());
+            s.mark_delivered(head.id, t).unwrap();
+            typed.push(head.body);
+        }
+        assert_eq!(typed, ["m0", "m1", "m2", "m3", "m4", "from x"]);
+        let waiting = s.message(6).unwrap().unwrap();
+        assert_eq!(waiting.body, "m5");
+        assert!(s.paced(&waiting, t, DEFAULT_INBOX_LIMITS).unwrap());
+        assert_eq!(s.queue_position(&waiting).unwrap(), 1);
+        assert_eq!(s.queue_position(&s.message(7).unwrap().unwrap()).unwrap(), 2);
+        let later = t + ns(Duration::from_secs(61));
+        assert!(!s.paced(&waiting, later, DEFAULT_INBOX_LIMITS).unwrap());
+        assert_eq!(
+            s.head_message("r", later, DEFAULT_INBOX_LIMITS).unwrap().unwrap().body,
+            "m5"
+        );
+    }
+
+    #[test]
     fn queue_cap_counts_undelivered() {
         let s = Store::open_memory().unwrap();
         let t = now_ns();
@@ -1182,7 +1248,7 @@ mod tests {
         }
         let e = s.enqueue(&msg("r", "z", "x", t), DEFAULT_INBOX_LIMITS).unwrap_err();
         assert_eq!(e.message, ERR_INBOX_FULL);
-        let head = s.head_message("r").unwrap().unwrap();
+        let head = s.head_message("r", t, DEFAULT_INBOX_LIMITS).unwrap().unwrap();
         assert!(s.claim_message(head.id, t).unwrap());
         assert!(!s.claim_message(head.id, t).unwrap());
         s.mark_delivered(head.id, t).unwrap();

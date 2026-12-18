@@ -847,20 +847,33 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     })?;
     let mut state = m.status().to_string();
     let mut reason = match state.as_str() {
-        "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, or saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
+        "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away, or could not press Enter or finish typing it. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
         "dropped" => "Agent Manager could not type it into the pane, and never retries a message; send it again".to_string(),
         "submitted" => "Agent Manager typed it into the prompt and pressed Enter, and the session has not reported a turn on it yet. A hook there can still turn it away. It reads delivered once the session reports that turn, and unsubmitted if the session comes to rest without one".to_string(),
         _ => String::new(),
     };
+    let mut position = None;
     if state == "queued" {
         let held = delivery::held_reason(d, &m.session_id, ctx);
         if !held.is_empty() {
             state = "held".into();
             reason = held;
+        } else if d.store().paced(&m, now_ns(), DEFAULT_INBOX_LIMITS)? {
+            reason = format!(
+                "session {} took {} messages from this session in the last minute, so this one waits and is typed in once that rate allows",
+                m.session_id, DEFAULT_INBOX_LIMITS.rate_cap
+            );
         }
+        position = Some(d.store().queue_position(&m)?);
     }
     let mut v = json!({ "message_id": m.id, "session_id": m.session_id, "body": m.body, "state": state });
+    if let Some(pos) = position {
+        v["queue_position"] = json!(pos);
+    }
     let mut text = format!("message {} to session {} is {state}", m.id, m.session_id);
+    if let Some(pos) = position {
+        text.push_str(&format!(" at position {pos}"));
+    }
     if state == "delivered" || state == "answered" {
         let at = rfc3339(m.delivered_at);
         text.push_str(&format!(" (delivered {at})"));
