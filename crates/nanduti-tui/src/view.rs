@@ -337,6 +337,114 @@ fn preview_rows(text: &str, rows: usize, top: bool) -> Vec<&str> {
     text[start..end.min(start + rows)].to_vec()
 }
 
+/// The preview's header and pane-text areas, for `area` already inset.
+fn preview_split(area: Rect, head_lines: usize) -> [Rect; 2] {
+    let h = u16::try_from(head_lines).unwrap_or(3) + 1;
+    Layout::vertical([Constraint::Length(h), Constraint::Min(1)]).areas(area)
+}
+
+/// The http(s) URL drawn under the cell `col`, `row` of the preview, if any.
+pub fn preview_url(app: &App, frame: Rect, col: u16, row: u16) -> Option<String> {
+    let area = inset(regions(frame, app.split)[3]);
+    let s = app.selected()?;
+    let head: Vec<String> = details(app, s)
+        .iter()
+        .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect())
+        .collect();
+    let [top, rest] = preview_split(area, head.len());
+    let in_rect = |r: Rect| (r.x..r.x + r.width).contains(&col) && (r.y..r.y + r.height).contains(&row);
+    if in_rect(top) {
+        let rows: Vec<&str> = head.iter().map(String::as_str).collect();
+        return url_at(&rows, usize::MAX, usize::from(row - top.y), usize::from(col - top.x));
+    }
+    if in_rect(rest) {
+        let rows = preview_rows(&app.preview, usize::from(rest.height), app.preview_top);
+        return url_at(
+            &rows,
+            usize::from(rest.width),
+            usize::from(row - rest.y),
+            usize::from(col - rest.x),
+        );
+    }
+    None
+}
+
+/// The URL at cell `col` of `rows[line]`. A row drawn full `width` and
+/// followed by text continues on the next row, so those join.
+pub fn url_at(rows: &[&str], width: usize, line: usize, col: usize) -> Option<String> {
+    let full = |i: usize| width > 0 && rows[i].chars().map(char_width).sum::<usize>() >= width;
+    let mut first = line;
+    while first > 0 && full(first - 1) && !rows[first - 1].ends_with(char::is_whitespace) {
+        first -= 1;
+    }
+    let mut last = line;
+    while last + 1 < rows.len() && full(last) && !rows[last].ends_with(char::is_whitespace) {
+        last += 1;
+    }
+    let mut chars: Vec<char> = Vec::new();
+    let mut at = None;
+    for (i, r) in rows.iter().enumerate().take(last + 1).skip(first) {
+        if i == line {
+            let mut x = 0;
+            for c in r.chars() {
+                let w = char_width(c);
+                if (x..x + w).contains(&col) {
+                    at = Some(chars.len());
+                }
+                x += w;
+                chars.push(c);
+            }
+        } else {
+            chars.extend(r.chars());
+        }
+    }
+    let at = at?;
+    if chars[at].is_whitespace() {
+        return None;
+    }
+    let from = chars[..at].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+    let to = chars[at..]
+        .iter()
+        .position(|c| c.is_whitespace())
+        .map_or(chars.len(), |i| at + i);
+    let token: String = chars[from..to].iter().collect();
+    let start = ["https://", "http://"]
+        .iter()
+        .filter_map(|p| token.find(p))
+        .min()
+        .filter(|s| token[*s..].len() > "http://".len())?;
+    let url = trim_url(&token[start..]);
+    let begin = from + token[..start].chars().count();
+    (begin..begin + url.chars().count())
+        .contains(&at)
+        .then(|| url.to_string())
+}
+
+fn char_width(c: char) -> usize {
+    Line::raw(c.to_string()).width()
+}
+
+/// Drop trailing punctuation a URL does not end in; a closing bracket stays
+/// when the URL opens one.
+fn trim_url(url: &str) -> &str {
+    let mut end = url.len();
+    while let Some(c) = url[..end].chars().next_back() {
+        let open = match c {
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '*' => '\0',
+            _ => break,
+        };
+        let body = &url[..end - c.len_utf8()];
+        if open != '\0' && body.matches(open).count() > body.matches(c).count() {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    &url[..end]
+}
+
 fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
     let area = inset(area);
     let Some(s) = app.selected() else {
@@ -355,8 +463,7 @@ fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let head = details(app, s);
-    let h = u16::try_from(head.len()).unwrap_or(3) + 1;
-    let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Min(1)]).areas(area);
+    let [top, rest] = preview_split(area, head.len());
     f.render_widget(Paragraph::new(head), top);
     let body: Vec<Line> = preview_rows(&app.preview, usize::from(rest.height), app.preview_top)
         .iter()
@@ -592,6 +699,48 @@ mod tests {
         assert_eq!(row_at(short, 450, 13, 100, 5, 1), Some(13), "8-line body");
         assert_eq!(row_at(short, 450, 13, 100, 5, 8), Some(20));
         assert_eq!(row_at(Rect { width: 0, ..AREA }, 450, 0, 5, 0, 5), None);
+    }
+
+    #[test]
+    fn url_hit_test() {
+        let rows = ["see https://a.example/x?y=1, then", "(http://b.example/p)."];
+        let at = |line, col| url_at(&rows, 40, line, col);
+        assert_eq!(at(0, 4).as_deref(), Some("https://a.example/x?y=1"), "start");
+        assert_eq!(at(0, 12).as_deref(), Some("https://a.example/x?y=1"), "middle");
+        assert_eq!(at(0, 26).as_deref(), Some("https://a.example/x?y=1"), "end");
+        assert_eq!(at(0, 27), None, "the trailing comma");
+        assert_eq!(at(0, 3), None, "the space before");
+        assert_eq!(at(0, 0), None, "plain text");
+        assert_eq!(at(0, 99), None, "past the row");
+        assert_eq!(at(1, 0), None, "the opening paren");
+        assert_eq!(at(1, 1).as_deref(), Some("http://b.example/p"));
+        assert_eq!(at(1, 18).as_deref(), Some("http://b.example/p"));
+        assert_eq!(at(1, 19), None, "the closing paren and dot");
+        assert_eq!(url_at(&["http://", "x"], 40, 0, 2), None, "a bare scheme");
+    }
+
+    #[test]
+    fn url_wrapped_across_rows() {
+        let rows = ["go to https://exam", "ple.org/a/b/c.", "next line"];
+        for (line, col) in [(0, 6), (0, 17), (1, 0), (1, 12)] {
+            assert_eq!(
+                url_at(&rows, 18, line, col).as_deref(),
+                Some("https://example.org/a/b/c"),
+                "row {line} col {col}"
+            );
+        }
+        assert_eq!(url_at(&rows, 18, 2, 1), None);
+        assert_eq!(url_at(&rows, 30, 1, 2), None, "a short row does not join");
+        assert_eq!(url_at(&rows, 30, 0, 8).as_deref(), Some("https://exam"), "no join");
+        assert_eq!(url_at(&rows, 18, 1, 13), None, "the trailing dot");
+    }
+
+    #[test]
+    fn url_trailing_punctuation_and_brackets() {
+        assert_eq!(trim_url("http://x.io/a_(b)"), "http://x.io/a_(b)");
+        assert_eq!(trim_url("http://x.io/a_(b))"), "http://x.io/a_(b)");
+        assert_eq!(trim_url("http://x.io/a?!."), "http://x.io/a");
+        assert_eq!(trim_url("http://x.io/\"a\"."), "http://x.io/\"a");
     }
 
     #[test]

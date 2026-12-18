@@ -127,6 +127,8 @@ pub struct App {
     pub split: u16,
     /// A drag that started on the divider is in progress.
     drag: bool,
+    /// Opens a URL in the default browser; replaced in tests.
+    open: Box<dyn FnMut(&str)>,
     last_click: Option<(usize, Instant)>,
     /// Pending vim count for the next row motion; 0 when none.
     pub count: usize,
@@ -195,6 +197,7 @@ impl App {
             monitor: Monitor::default(),
             split,
             drag: false,
+            open: Box::new(open_url),
             last_click: None,
             count: 0,
             list_offset: std::cell::Cell::new(0),
@@ -1082,6 +1085,13 @@ impl App {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.end_drag();
+                if m.modifiers.contains(KeyModifiers::ALT)
+                    && let Some(url) = view::preview_url(self, area, m.column, m.row)
+                {
+                    self.last_click = None;
+                    (self.open)(&url);
+                    return false;
+                }
                 self.drag = view::on_divider(area, self.split, m.column, m.row);
                 let hit = view::row_at(
                     area,
@@ -1381,6 +1391,20 @@ impl App {
     }
 }
 
+/// Hand `url` to the desktop opener without waiting for it.
+fn open_url(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let spawned = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = spawned {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 const PAGE: usize = 200;
 const MAX_COUNT: usize = 9999;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -1546,6 +1570,52 @@ mod tests {
         assert!(!app.double_click(3, t + Duration::from_millis(400)), "another row");
         assert!(!app.double_click(3, t + Duration::from_millis(900)), "too slow");
         assert!(app.double_click(3, t + Duration::from_millis(1100)));
+        let _ = std::fs::remove_dir_all(&app.paths.home);
+    }
+
+    #[test]
+    fn alt_click_opens_a_preview_url_and_plain_click_does_not() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut app = App::new(temp_paths("url"));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&opened);
+        app.open = Box::new(move |u| sink.borrow_mut().push(u.to_string()));
+        app.snap.sessions.push(Session {
+            id: "s0".into(),
+            name: "one".into(),
+            ..Session::default()
+        });
+        app.rows = vec![Row::Session {
+            id: "s0".into(),
+            depth: 0,
+        }];
+        app.preview = "line one\nsee https://a.example/x. ok\n".into();
+        // preview text starts after the inset column and the header block
+        let body = view::preview_url(&app, AREA, 0, 0);
+        assert_eq!(body, None);
+        let (col, row) = (0..AREA.height)
+            .flat_map(|r| (0..AREA.width).map(move |c| (c, r)))
+            .find(|(c, r)| view::preview_url(&app, AREA, *c, *r).is_some())
+            .expect("the url is drawn somewhere");
+        let down = MouseEventKind::Down(MouseButton::Left);
+        app.mouse_event(mouse(down, col, row), AREA);
+        assert!(opened.borrow().is_empty(), "a plain click opens nothing");
+        let alt = MouseEvent {
+            modifiers: KeyModifiers::ALT,
+            ..mouse(down, col, row)
+        };
+        assert!(!app.mouse_event(alt, AREA));
+        assert_eq!(*opened.borrow(), ["https://a.example/x"]);
+        app.mouse_event(
+            MouseEvent {
+                column: 0,
+                row: 0,
+                ..alt
+            },
+            AREA,
+        );
+        assert_eq!(opened.borrow().len(), 1, "alt-click off a url opens nothing");
         let _ = std::fs::remove_dir_all(&app.paths.home);
     }
 
