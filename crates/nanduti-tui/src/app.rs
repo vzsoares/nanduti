@@ -127,6 +127,7 @@ pub struct App {
     pub split: u16,
     /// A drag that started on the divider is in progress.
     drag: bool,
+    last_click: Option<(usize, Instant)>,
     /// Pending vim count for the next row motion; 0 when none.
     pub count: usize,
     /// First list row drawn last frame; the hit-test for clicks.
@@ -194,6 +195,7 @@ impl App {
             monitor: Monitor::default(),
             split,
             drag: false,
+            last_click: None,
             count: 0,
             list_offset: std::cell::Cell::new(0),
             mouse: true,
@@ -1088,12 +1090,29 @@ impl App {
                     self.rows.len(),
                     m.column,
                     m.row,
-                );
-                match hit.filter(|i| !self.drag && *i != self.sel) {
-                    Some(i) => {
-                        self.sel = i;
-                        self.preview_due = true;
+                )
+                .filter(|_| !self.drag);
+                let Some(i) = hit else {
+                    self.last_click = None;
+                    return false;
+                };
+                let moved = i != self.sel;
+                if moved {
+                    self.sel = i;
+                    self.preview_due = true;
+                }
+                match self.rows.get(i).cloned() {
+                    Some(Row::Group { path, .. }) => {
+                        self.last_click = None;
+                        self.toggle_fold(&path);
                         true
+                    }
+                    Some(Row::Session { .. }) => {
+                        if self.double_click(i, Instant::now()) {
+                            self.key_once(KeyEvent::from(KeyCode::Enter));
+                            return true;
+                        }
+                        moved
                     }
                     None => false,
                 }
@@ -1120,6 +1139,15 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// Whether a click on row `i` at `now` is the second of a double-click.
+    fn double_click(&mut self, i: usize, now: Instant) -> bool {
+        let double = self
+            .last_click
+            .is_some_and(|(j, at)| j == i && now.duration_since(at) <= DOUBLE_CLICK);
+        self.last_click = (!double).then_some((i, now));
+        double
     }
 
     /// Save a drag whose release never arrived.
@@ -1355,6 +1383,7 @@ impl App {
 
 const PAGE: usize = 200;
 const MAX_COUNT: usize = 9999;
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const FLASH_FOR: Duration = Duration::from_secs(6);
 
 fn parent(path: &str) -> &str {
@@ -1443,16 +1472,27 @@ mod tests {
             .collect()
     }
 
+    fn session_rows(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row::Session {
+                id: format!("s{i}"),
+                depth: 0,
+            })
+            .collect()
+    }
+
     #[test]
     fn clicking_a_row_selects_it_and_follows_the_scroll() {
         let mut app = App::new(temp_paths("click"));
-        app.rows = group_rows(100);
+        app.rows = session_rows(100);
         let left = MouseEventKind::Down(MouseButton::Left);
         app.preview_due = false;
         assert!(app.mouse_event(mouse(left, 5, 4), AREA), "row 3 of the body");
         assert_eq!(app.sel, 3);
         assert!(app.preview_due);
+        app.last_click = None;
         assert!(!app.mouse_event(mouse(left, 5, 4), AREA), "same row: nothing changes");
+        app.last_click = None;
 
         app.sel = 60;
         app.list_offset.set(13);
@@ -1461,6 +1501,7 @@ mod tests {
         app.mouse_event(mouse(left, 5, 48), AREA);
         assert_eq!(app.sel, 60);
 
+        app.last_click = None;
         let before = app.sel;
         app.mouse_event(mouse(left, 109, 10), AREA);
         assert_eq!(app.sel, before, "the divider drags, it does not select");
@@ -1477,6 +1518,35 @@ mod tests {
         for c in keys.chars() {
             app.key(KeyEvent::from(KeyCode::Char(c)));
         }
+    }
+
+    #[test]
+    fn clicking_a_group_toggles_its_fold() {
+        let mut app = App::new(temp_paths("fold"));
+        app.rows = group_rows(3);
+        let left = MouseEventKind::Down(MouseButton::Left);
+        assert!(app.mouse_event(mouse(left, 5, 2), AREA));
+        assert!(app.folded.contains("g1"), "the click folded the group");
+        app.rows = group_rows(3);
+        app.mouse_event(mouse(left, 5, 2), AREA);
+        assert!(!app.folded.contains("g1"), "a second click unfolds it");
+        let _ = std::fs::remove_dir_all(&app.paths.home);
+    }
+
+    #[test]
+    fn double_click_needs_the_same_row_in_time() {
+        let mut app = App::new(temp_paths("dbl"));
+        let t = Instant::now();
+        assert!(!app.double_click(2, t));
+        assert!(app.double_click(2, t + Duration::from_millis(300)));
+        assert!(
+            !app.double_click(2, t + Duration::from_millis(350)),
+            "a triple is a new first click"
+        );
+        assert!(!app.double_click(3, t + Duration::from_millis(400)), "another row");
+        assert!(!app.double_click(3, t + Duration::from_millis(900)), "too slow");
+        assert!(app.double_click(3, t + Duration::from_millis(1100)));
+        let _ = std::fs::remove_dir_all(&app.paths.home);
     }
 
     #[test]
