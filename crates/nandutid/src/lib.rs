@@ -548,7 +548,10 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     *lock(&d.kick) = Some(tx.clone());
     d.reconnect().context("connect to tmux")?;
     d.on_sessions_changed();
-    for s in d.store().sessions(false).unwrap_or_default() {
+    // Bound first: a guard in the `for` head lives through the loop, and
+    // reconcile locks the store again.
+    let rows = d.store().sessions(false).unwrap_or_default();
+    for s in rows {
         d.reconcile(&s);
     }
     d.heartbeat();
@@ -582,6 +585,7 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     for id in d.store().sessions_with_mail().unwrap_or_default() {
         d.kick(Kick::Deliver(id));
     }
+    spawn_startup_terminals(&d);
     eprintln!(
         "nanduti daemon ready on {} (tmux -L {})",
         sock.display(),
@@ -590,6 +594,14 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     main_loop(&d, rx);
     lock(&d.watcher).take();
     Ok(())
+}
+
+/// Off the main loop: typing a command waits for the shell to echo it.
+pub(crate) fn spawn_startup_terminals(d: &Arc<Daemon>) {
+    let d = Arc::clone(d);
+    let _ = thread::Builder::new()
+        .name("startup-terminals".into())
+        .spawn(move || ops_more::open_startup_terminals(&d));
 }
 
 fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
@@ -604,6 +616,7 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
                 thread::sleep(Duration::from_millis(500));
                 if d.reconnect().is_ok() {
                     d.on_sessions_changed();
+                    spawn_startup_terminals(d);
                 }
             }
             Ok(Kick::HookFile(p)) => d.on_hook_file(&p),

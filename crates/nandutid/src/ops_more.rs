@@ -10,7 +10,7 @@ use nanduti_core::rpc::{RpcError, RpcResult};
 use nanduti_core::store::{Group, Reservation, Session, SessionColumn, SessionIntColumn, Store, Task, now_ns};
 use nanduti_core::{git, sysstat, tmux};
 use rusqlite::{OptionalExtension, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::ops::{
@@ -1094,22 +1094,152 @@ struct Sections {
     presets: bool,
     groups: bool,
     connections: bool,
+    terminals: bool,
     data: Value,
 }
 
 impl Sections {
     fn normalized(mut self) -> Sections {
-        if !(self.settings || self.presets || self.groups || self.connections) {
+        if !(self.settings || self.presets || self.groups || self.connections || self.terminals) {
             self.settings = true;
             self.presets = true;
             self.groups = true;
             self.connections = true;
+            self.terminals = true;
         }
         self
     }
 }
 
 const KEYBINDING_KEYS: &[&str] = &["keybindings.session", "keybindings.list"];
+
+/// Setting holding the `terminals` section as JSON.
+const STARTUP_TERMINALS_KEY: &str = "startup_terminals";
+
+/// A terminal the daemon opens when it starts or reconnects to tmux, unless
+/// a live terminal with this name and group runs; `command` is typed into it.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StartupTerminal {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub directory: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+}
+
+fn startup_terminals(st: &Store) -> RpcResult<Vec<StartupTerminal>> {
+    match st.setting(STARTUP_TERMINALS_KEY)?.filter(|v| !v.is_empty()) {
+        None => Ok(Vec::new()),
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|e| RpcError::new(format!("setting {STARTUP_TERMINALS_KEY}: {e}")))
+        }
+    }
+}
+
+fn check_startup_terminals(list: &[StartupTerminal]) -> RpcResult<()> {
+    let mut seen = HashSet::new();
+    for t in list {
+        if t.name.trim() != t.name || t.name.is_empty() || t.name.chars().any(char::is_control) {
+            return Err(RpcError::new(format!("invalid terminal name {}", go_quote(&t.name))));
+        }
+        if trim_group(&t.group) != t.group || (!t.group.is_empty() && t.group.split('/').any(str::is_empty)) {
+            return Err(RpcError::new(format!(
+                "invalid group {} for terminal {}",
+                go_quote(&t.group),
+                go_quote(&t.name)
+            )));
+        }
+        if !seen.insert((t.group.clone(), t.name.clone())) {
+            return Err(RpcError::new(format!(
+                "duplicate terminal {} in group {}",
+                go_quote(&t.name),
+                go_quote(&t.group)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Serializes startup passes: the first start and a tmux reconnect can overlap.
+static STARTUP_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Open every configured startup terminal that is not running. Failures are
+/// logged per terminal so one bad entry does not keep the others closed.
+pub fn open_startup_terminals(d: &Daemon) {
+    let _pass = lock(&STARTUP_PASS);
+    let list = match startup_terminals(&d.store()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("startup terminals: {}", e.message);
+            return;
+        }
+    };
+    for t in &list {
+        if let Err(e) = open_startup_terminal(d, t) {
+            eprintln!("startup terminal {}: {}", t.name, e.message);
+        }
+    }
+}
+
+fn open_startup_terminal(d: &Daemon, t: &StartupTerminal) -> RpcResult<()> {
+    let existing = d
+        .store()
+        .sessions(false)?
+        .into_iter()
+        .find(|s| s.is_terminal() && s.name == t.name && s.group == t.group);
+    let id = match existing {
+        Some(s) if d.running(&s.id) => return Ok(()),
+        Some(s) => {
+            reopen_terminal(d, &s)?;
+            s.id
+        }
+        None => {
+            let ctx = Ctx {
+                caller: None,
+                cwd: None,
+                vocab: ops::Vocab::Cli,
+            };
+            let r = terminal_create(
+                d,
+                &ctx,
+                &json!({ "name": t.name, "group": t.group, "directory": t.directory, "nest": false }),
+            )?;
+            r["json"]["id"]
+                .as_str()
+                .ok_or_else(|| RpcError::new("terminal create returned no id"))?
+                .to_string()
+        }
+    };
+    if !t.command.is_empty() {
+        delivery::paste_and_enter(d, &id, &t.command)?;
+    }
+    Ok(())
+}
+
+/// A fresh shell in a terminal whose pane is gone.
+fn reopen_terminal(d: &Daemon, s: &Session) -> RpcResult<()> {
+    let profile = check_env(&d.store(), &s.environment)?;
+    let plan = Plan {
+        fork_from: String::new(),
+        id: s.id.clone(),
+        tool: launch::TERMINAL,
+        prompt: String::new(),
+        conversation: String::new(),
+        resume: false,
+        model: String::new(),
+        effort: String::new(),
+        launch: now_ns(),
+    };
+    start_pane(d, s, &plan, &profile, false)?;
+    let _ = d.refresh_panes();
+    let row = d.store().require_session(&s.id)?;
+    d.reconcile(&row);
+    d.changed(&s.id);
+    Ok(())
+}
 
 fn export(d: &Daemon, p: &Value) -> RpcResult {
     let a: Sections = args::<Sections>(p)?.normalized();
@@ -1160,6 +1290,15 @@ fn export(d: &Daemon, p: &Value) -> RpcResult {
             v.insert("connections".into(), Value::Array(list));
         }
     }
+    if a.terminals {
+        let list = startup_terminals(&st)?;
+        if !list.is_empty() {
+            v.insert(
+                "terminals".into(),
+                serde_json::to_value(list).map_err(|e| RpcError::new(e.to_string()))?,
+            );
+        }
+    }
     out(Value::Object(v), String::new())
 }
 
@@ -1175,6 +1314,8 @@ struct Config {
     groups: Vec<GroupIn>,
     #[serde(default)]
     connections: Vec<ConnIn>,
+    /// Replaces the stored list when present; absent keeps it.
+    terminals: Option<Vec<StartupTerminal>>,
 }
 
 #[derive(Deserialize)]
@@ -1207,7 +1348,7 @@ struct ConnIn {
     binary: String,
 }
 
-fn import(d: &Daemon, p: &Value) -> RpcResult {
+fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
     let a: Sections = args::<Sections>(p)?.normalized();
     let mut c: Config =
         serde_json::from_value(a.data.clone()).map_err(|e| RpcError::new(format!("read configuration: {e}")))?;
@@ -1228,6 +1369,12 @@ fn import(d: &Daemon, p: &Value) -> RpcResult {
     }
     if !a.connections {
         c.connections.clear();
+    }
+    if !a.terminals {
+        c.terminals = None;
+    }
+    if let Some(list) = &c.terminals {
+        check_startup_terminals(list)?;
     }
     for (k, v) in &c.settings {
         if KEYBINDING_KEYS.contains(&k.as_str()) {
@@ -1293,10 +1440,17 @@ fn import(d: &Daemon, p: &Value) -> RpcResult {
             params![cn.name, cn.destination, i64::try_from(i).unwrap_or(0), now_ns(), cn.binary],
         )?;
     }
+    if let Some(list) = &c.terminals {
+        let raw = serde_json::to_string(list).map_err(|e| RpcError::new(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![STARTUP_TERMINALS_KEY, raw],
+        )?;
+    }
     tx.commit()?;
     drop(st);
     d.emit(json!({ "event": "sessions" }));
-    let text = format!(
+    let mut text = format!(
         "Imported {} settings, {} presets, {} groups and {} SSH connections. Matching keys and names were updated. Other entries were kept.\n\
          Configuration includes settings, keybindings, the editor, presets, groups and SSH connections. It excludes sessions, tasks, inbox messages, reviews, worktrees, agent history, environment profiles and SSH keys.\n\
          Restart running managers to load the imported configuration. Review paths and commands before using them on this machine.",
@@ -1305,6 +1459,13 @@ fn import(d: &Daemon, p: &Value) -> RpcResult {
         c.groups.len(),
         c.connections.len()
     );
+    if let Some(list) = &c.terminals {
+        text.push_str(&format!(
+            "\nStartup terminals set to {}; any not running opens now and whenever the daemon starts.",
+            list.len()
+        ));
+        crate::spawn_startup_terminals(d);
+    }
     out(Value::Null, text)
 }
 
@@ -2312,20 +2473,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         "revive" => {
             let s = d.store().require_session(&a.id)?;
             if s.is_terminal() {
-                let profile = check_env(&d.store(), &s.environment)?;
-                let plan = Plan {
-                    fork_from: String::new(),
-                    id: s.id.clone(),
-                    tool: launch::TERMINAL,
-                    prompt: String::new(),
-                    conversation: String::new(),
-                    resume: false,
-                    model: String::new(),
-                    effort: String::new(),
-                    launch: now_ns(),
-                };
-                start_pane(d, &s, &plan, &profile, false)?;
-                let _ = d.refresh_panes();
+                reopen_terminal(d, &s)?;
             } else {
                 ops::revive_session(d, &s)?;
             }

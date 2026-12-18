@@ -961,3 +961,79 @@ fn a_daemon_that_cannot_start_fails_fast() {
     assert!(err.contains("nanduti daemon exited"), "{err}");
     assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
 }
+
+fn import_json(e: &Env, flags: &[&str], body: &Value) -> Output {
+    let mut args = vec!["import"];
+    args.extend(flags);
+    args.push("-");
+    let mut imp = e.cmd(&args);
+    imp.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = imp.spawn().expect("import");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), body.to_string().as_bytes()).expect("write");
+    child.wait_with_output().expect("import done")
+}
+
+#[test]
+fn startup_terminals_open_and_come_back() {
+    let e = Env::new();
+    let ran = e.dir.path().join("cockpit.log");
+    let config = json!({
+        "version": 1,
+        "groups": [{ "name": "ops", "path": e.work() }],
+        "terminals": [{ "name": "cockpit", "group": "ops", "command": format!("echo up >> '{}'", ran.display()) }],
+    });
+    let runs = || std::fs::read_to_string(&ran).unwrap_or_default().lines().count();
+    let panes = || -> Vec<String> {
+        String::from_utf8_lossy(&e.tmux(&["list-sessions", "-F", "#{session_name}"]).stdout)
+            .lines()
+            .filter(|l| l.starts_with("am_"))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let dup = json!({ "version": 1, "terminals": [{ "name": "c" }, { "name": "c" }] });
+    let o = import_json(&e, &["--terminals"], &dup);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("duplicate terminal \"c\" in group \"\""),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    let o = import_json(&e, &[], &config);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Startup terminals set to 1"));
+    assert!(
+        e.until(Duration::from_secs(20), || runs() == 1),
+        "cockpit never ran its command"
+    );
+    let first = panes();
+    assert_eq!(first.len(), 1, "{first:?}");
+    let exported: Value = serde_json::from_str(&e.ok(&["export", "--terminals"])).expect("export json");
+    assert_eq!(exported["terminals"], config["terminals"]);
+
+    // A section left out of an import keeps the stored list.
+    let o = import_json(&e, &["--presets"], &json!({ "version": 1, "terminals": [] }));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let exported: Value = serde_json::from_str(&e.ok(&["export", "--terminals"])).expect("export json");
+    assert_eq!(exported["terminals"], config["terminals"]);
+
+    // The daemon restarts a lost tmux server and reopens the same terminal.
+    e.tmux(&["kill-server"]);
+    assert!(e.until(Duration::from_secs(20), || runs() == 2), "cockpit not reopened");
+    assert_eq!(panes(), first);
+
+    // A new daemon finds it running and types nothing.
+    let pid = std::fs::read_to_string(e.home().join("daemon.lock")).expect("lock");
+    let _ = Command::new("kill").arg(pid.trim()).status();
+    assert!(e.until(Duration::from_secs(5), || {
+        !Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }));
+    e.ok(&["sessions"]);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(runs(), 2);
+    assert_eq!(panes(), first);
+}
