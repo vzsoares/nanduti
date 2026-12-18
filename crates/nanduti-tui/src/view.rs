@@ -383,7 +383,7 @@ pub fn url_at(rows: &[&str], width: usize, line: usize, col: usize) -> Option<St
     }
     let mut chars: Vec<char> = Vec::new();
     let mut at = None;
-    for (i, r) in rows.iter().enumerate().take(last + 1).skip(first) {
+    for (i, r) in (first..=last).zip(&rows[first..=last]) {
         if i == line {
             let mut x = 0;
             for c in r.chars() {
