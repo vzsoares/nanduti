@@ -413,6 +413,8 @@ impl Daemon {
     }
 
     fn on_sessions_changed(&self) {
+        // A spawn between its row insert and its pane would read as dead here.
+        let _spawning = lock(&self.spawn_lock);
         if self.refresh_panes().is_err() {
             return;
         }

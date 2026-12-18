@@ -366,6 +366,8 @@ fn never_typed_onto_a_permission_prompt() {
         e.status_of(&sender, id),
         std::fs::read_to_string(e.home().join("daemon.log")).unwrap_or_default()
     );
+    // Delivered is set at Enter; the agent logs the turn after its submit hook.
+    assert!(e.until(Duration::from_secs(10), || !e.envelopes().is_empty()));
     assert_eq!(e.envelopes().len(), 1);
 }
 
