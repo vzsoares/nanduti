@@ -325,9 +325,13 @@ workspace.
 | `scripts/perf/priority.sh` | `ui`: key latency under load per policy; `cost`: agent cost of each policy |
 | `benches/perf-harness` `tmux-access` | fork vs control-mode capture vs `%output` vs `pipe-pane`; CPU per op and latency |
 | `benches/perf-harness` `key-latency` | keypress→first byte and →frame done for any TUI in a pane, via `send-keys` and `%output` timestamps |
+| `scripts/perf/scenario.sh` | `up nanduti\|am N [BIN]`: N fake-claude sessions and the TUI on an isolated HOME, state dir and tmux socket; `pids`, `run ROOT CMD…`, `down` |
+| `scripts/perf/baseline.py` | interleaved runs of several binaries: idle CPU/RSS/forks, key latency (optionally under load at a chosen nice), startup; JSON lines |
+| `scripts/perf/summarize.py` | median (min–max) per variant from `baseline.py` output, as markdown |
 
 Build the Rust tools with `cargo build --release` in `benches/perf-harness`.
 Tests: `cargo test` there, and `python3 -m unittest discover -s scripts/perf`.
+Phase 2 results: [RESULTS.md](RESULTS.md).
 
 ## 7. Limits of these numbers
 
