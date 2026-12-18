@@ -131,10 +131,7 @@ const MIGRATIONS: &[&str] = &[
 
 /// Unix nanoseconds, as agent-manager stores times.
 pub fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(ns).unwrap_or(0)
 }
 
 /// Reads either encoding agent-manager has used (seconds or nanoseconds).
@@ -147,7 +144,7 @@ pub fn decode_time(v: i64) -> i64 {
 }
 
 pub fn ns(d: Duration) -> i64 {
-    d.as_nanos() as i64
+    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
 }
 
 /// Session kinds: an agent session, or a plain shell terminal.
@@ -430,7 +427,7 @@ impl Store {
                 s.spawned_by,
                 order,
                 s.kind,
-                s.opened_without_session as i64,
+                i64::from(s.opened_without_session),
             ],
         )?;
         Ok(())
@@ -497,7 +494,7 @@ impl Store {
     pub fn set_archived(&self, id: &str, archived: bool) -> rusqlite::Result<usize> {
         self.conn.execute(
             "UPDATE sessions SET archived = ?2, last_status_at = ?3 WHERE id = ?1",
-            params![id, archived as i64, now_ns()],
+            params![id, i64::from(archived), now_ns()],
         )
     }
 
@@ -647,14 +644,14 @@ impl Store {
     pub fn set_group_archived(&self, name: &str, archived: bool) -> rusqlite::Result<usize> {
         self.conn.execute(
             "UPDATE groups SET archived = ?2 WHERE name = ?1",
-            params![name, archived as i64],
+            params![name, i64::from(archived)],
         )
     }
 
     pub fn rename_group(&self, from: &str, to: &str) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let like = format!("{}/%", like_escape(from));
-        let cut = from.len() as i64 + 1;
+        let cut = i64::try_from(from.len()).unwrap_or(i64::MAX - 1) + 1;
         tx.execute(
             "UPDATE groups SET name = ?2 || substr(name, ?3) WHERE name = ?1 OR name LIKE ?4 ESCAPE '\\'",
             params![from, to, cut, like],

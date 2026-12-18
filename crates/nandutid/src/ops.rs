@@ -195,7 +195,7 @@ pub fn rand_hex(n: usize) -> String {
     {
         let t = now_ns().to_le_bytes();
         for (i, b) in buf.iter_mut().enumerate() {
-            *b = t[i % t.len()] ^ (i as u8).wrapping_mul(31);
+            *b = t[i % t.len()] ^ u8::try_from(i % 256).unwrap_or(0).wrapping_mul(31);
         }
     }
     let mut s: String = buf.iter().map(|b| format!("{b:02x}")).collect();
@@ -1385,7 +1385,7 @@ pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
     st.set_archived(&s.id, archived)?;
     st.conn.execute(
         "UPDATE sessions SET archived = ?2 WHERE parent_id = ?1",
-        rusqlite::params![s.id, archived as i64],
+        rusqlite::params![s.id, i64::from(archived)],
     )?;
     if !archived {
         let mut g = s.group.clone();
@@ -1756,8 +1756,9 @@ fn move_session(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
 
 fn focus(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let a: IdArgs = params(p)?;
+    let enter = p.get("enter").and_then(Value::as_bool).unwrap_or(true);
     let target = agent(d, ctx, &a.session_id)?;
-    d.emit(json!({ "event": "focus", "id": target.id }));
+    d.emit(json!({ "event": "focus", "id": target.id, "enter": enter }));
     let v = view(d, &target, false);
     let text = format!("focused {}", format_session(&v));
     out(v, text)

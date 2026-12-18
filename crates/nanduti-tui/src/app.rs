@@ -279,6 +279,30 @@ impl App {
     pub fn on_event(&mut self, ev: &Value) {
         let kind = s(ev, "event");
         let id = s(ev, "id");
+        if kind == "focus" {
+            self.refresh();
+            if let Some(g) = self.snap.session(&id).map(|x| x.group.clone()) {
+                let mut path = g.as_str();
+                while !path.is_empty() {
+                    self.folded.remove(path);
+                    path = parent(path);
+                }
+            }
+            self.search.clear();
+            self.filter = Filter::All;
+            self.rebuild();
+            if let Some(i) = self.rows.iter().position(|r| r.key() == format!("s:{id}")) {
+                self.sel = i;
+                self.mode = Mode::List;
+                if ev["enter"].as_bool().unwrap_or(false)
+                    && let Some(sess) = self.snap.session(&id).cloned()
+                {
+                    self.attach(&sess);
+                }
+            }
+            self.refresh_preview(true);
+            return;
+        }
         if kind == "status"
             && let Some(sess) = self.snap.sessions.iter_mut().find(|x| x.id == id)
         {

@@ -105,11 +105,16 @@ fn memory() -> (u64, u64) {
     (total, total.saturating_sub(field("MemAvailable:")))
 }
 
+#[cfg(target_os = "macos")]
+fn c_size<T>() -> i32 {
+    i32::try_from(std::mem::size_of::<T>()).unwrap_or(i32::MAX)
+}
+
 /// The parent pid, or 0 when unknown.
 #[cfg(target_os = "macos")]
 pub fn ppid(pid: i32) -> i32 {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let size = c_size::<libc::proc_bsdinfo>();
     // SAFETY: info is a zeroed proc_bsdinfo of the size passed.
     let n = unsafe {
         libc::proc_pidinfo(
@@ -153,7 +158,7 @@ pub fn ancestry(pid: i32) -> Vec<i32> {
 #[cfg(target_os = "macos")]
 fn one(pid: i32) -> Proc {
     let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    let size = c_size::<libc::proc_taskinfo>();
     // SAFETY: info is a zeroed proc_taskinfo of the size passed.
     let n = unsafe {
         libc::proc_pidinfo(
@@ -203,14 +208,14 @@ fn timebase() -> (u64, u64) {
 #[cfg(target_os = "macos")]
 fn children(pid: i32) -> Vec<i32> {
     let mut buf = vec![0i32; 256];
-    let bytes = (buf.len() * std::mem::size_of::<i32>()) as i32;
+    let bytes = i32::try_from(buf.len() * std::mem::size_of::<i32>()).unwrap_or(0);
     // SAFETY: buf holds `bytes` bytes of pid slots.
     let n = unsafe { libc::proc_listchildpids(pid, buf.as_mut_ptr().cast(), bytes) };
     if n <= 0 {
         return Vec::new();
     }
     // proc_listchildpids returns a count of pids, not bytes.
-    buf.truncate((n as usize).min(buf.len()));
+    buf.truncate(usize::try_from(n).unwrap_or(0).min(buf.len()));
     buf.retain(|p| *p > 0);
     buf
 }
@@ -227,9 +232,9 @@ fn one(pid: i32) -> Proc {
     // Fields after ")" start at index 3 (state), so utime=14 is f[11].
     let num = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     // SAFETY: sysconf has no preconditions.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1).unsigned_abs();
     // SAFETY: sysconf has no preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1).unsigned_abs();
     Proc {
         cpu_ns: (num(11) + num(12)) * 1_000_000_000 / hz,
         rss: num(21) * page,
@@ -266,7 +271,7 @@ mod tests {
 
     #[test]
     fn own_process_has_stats() {
-        let me = std::process::id() as i32;
+        let me = i32::try_from(std::process::id()).expect("pid");
         assert!(alive(me));
         let p = tree(me);
         assert!(p.rss > 0);

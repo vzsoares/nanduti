@@ -82,20 +82,23 @@ impl Env {
     /// Runs nanduti from inside `caller`'s pane (the fake agent's `$ ` hook),
     /// so the daemon finds the caller by process ancestry.
     fn run_as(&self, caller: &str, args: &[&str]) -> Output {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let marker = format!(" #run{}", N.fetch_add(1, Ordering::Relaxed));
-        let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let mut cmd = format!(
-            "$ env NANDUTI_HOME={} NANDUTI_TMUX_SOCKET=ntest TMUX_TMPDIR={} {}",
-            q(&self.home().display().to_string()),
-            q(&self.dir.path().join("tmux").display().to_string()),
-            q(env!("CARGO_BIN_EXE_nanduti"))
-        );
+        let mut cmd = format!("'{}'", env!("CARGO_BIN_EXE_nanduti"));
         for a in args {
             cmd.push(' ');
-            cmd.push_str(&q(a));
+            cmd.push_str(&format!("'{}'", a.replace('\'', "'\\''")));
         }
-        cmd.push_str(&marker);
+        self.shell_as(caller, &cmd)
+    }
+
+    /// Runs a shell command line from inside `caller`'s pane.
+    fn shell_as(&self, caller: &str, line: &str) -> Output {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let marker = format!(" #run{}", N.fetch_add(1, Ordering::Relaxed));
+        let cmd = format!(
+            "$ export NANDUTI_HOME='{}' NANDUTI_TMUX_SOCKET=ntest TMUX_TMPDIR='{}'; {line}{marker}",
+            self.home().display(),
+            self.dir.path().join("tmux").display()
+        );
         // Keys typed before the agent puts its tty in cbreak mode are flushed.
         let ready = ["idle", "finished", "working", "submitted", "waiting"];
         assert_ne!(
@@ -123,7 +126,7 @@ impl Env {
                     stderr: v["stderr"].as_str().unwrap_or("").as_bytes().to_vec(),
                 };
             }
-            assert!(start.elapsed() < Duration::from_secs(60), "{caller} never ran {args:?}");
+            assert!(start.elapsed() < Duration::from_secs(60), "{caller} never ran {line}");
             thread::sleep(Duration::from_millis(25));
         }
     }
@@ -698,7 +701,7 @@ fn tui_lists_spawns_and_sends_a_review() {
     std::fs::write(work.join("src.txt"), "one\n2\n").expect("write");
     e.ok(&["create-group", "work"]);
     e.ok(&["spawn", "--name", "alpha", "--group", "work"]);
-    e.spawn("beta", "");
+    let beta = e.spawn("beta", "");
 
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
@@ -775,6 +778,23 @@ fn tui_lists_spawns_and_sends_a_review() {
         "{}",
         screen()
     );
+    let alpha_id = e
+        .json(&["sessions"])
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["name"] == "alpha").cloned())
+        .expect("alpha")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    for target in [&beta, &alpha_id] {
+        e.ok(&["select", target]);
+        assert!(
+            e.until(Duration::from_secs(5), || screen()
+                .contains(&format!("  {target} · claude"))),
+            "select {target} did not move the selection:\n{}",
+            screen()
+        );
+    }
 
     keys(&["n"]);
     keys(&["-l", "fresh"]);
@@ -817,5 +837,64 @@ fn tui_lists_spawns_and_sends_a_review() {
     keys(&["q"]);
     assert!(e.until(Duration::from_secs(5), || {
         !e.tmux(&["has-session", "-t", "tui"]).status.success()
+    }));
+}
+
+#[test]
+fn mcp_over_stdio_from_a_session() {
+    let e = Env::new();
+    let me = e.spawn("caller", "");
+    let other = e.spawn("other", "");
+    let reqs = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "list_sessions", "arguments": {} } }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "send_session", "arguments": { "session_id": other, "message": "from mcp" } } }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "send_session", "arguments": { "session_id": other } } }),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "send_session", "arguments": { "session_id": 7 } } }),
+    ];
+    let input: String = reqs.iter().map(|r| format!("{r}\n")).collect();
+    let file = e.dir.path().join("mcp-in.jsonl");
+    std::fs::write(&file, input).expect("write");
+    let o = e.shell_as(
+        &me,
+        &format!("'{}' mcp < '{}'", env!("CARGO_BIN_EXE_nanduti"), file.display()),
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).cloned().unwrap_or(Value::Null);
+    assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "agent-manager");
+    assert_eq!(by_id(2)["result"]["tools"].as_array().map(Vec::len), Some(29));
+    let sessions = &by_id(3)["result"]["structuredContent"]["sessions"];
+    let mine = sessions
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["id"] == me.as_str()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(mine["self"], true, "{}", by_id(3));
+    assert_eq!(by_id(4)["result"]["isError"], Value::Null, "{}", by_id(4));
+    assert!(
+        by_id(4)["result"]["structuredContent"]["message_id"].is_number(),
+        "{}",
+        by_id(4)
+    );
+    assert_eq!(by_id(5)["result"]["isError"], true);
+    assert_eq!(by_id(5)["result"]["content"][0]["text"], "message is empty");
+    assert_eq!(by_id(6)["result"]["isError"], true);
+    assert!(
+        by_id(6)["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("validating \"arguments\""),
+        "{}",
+        by_id(6)
+    );
+    assert!(e.until(Duration::from_secs(10), || {
+        e.envelopes().iter().any(|t| t.contains("\nfrom mcp\n"))
     }));
 }

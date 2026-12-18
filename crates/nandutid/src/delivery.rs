@@ -334,7 +334,7 @@ pub fn fence(name: &str, sender_id: &str) -> String {
 /// Strip C0 controls except newline and tab, DEL and C1 controls.
 fn sanitize_body(s: &str) -> String {
     s.chars()
-        .filter(|&c| c == '\n' || c == '\t' || !((c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32))))
+        .filter(|&c| c == '\n' || c == '\t' || !(u32::from(c) < 0x20 || (0x7f..=0x9f).contains(&u32::from(c))))
         .collect()
 }
 
