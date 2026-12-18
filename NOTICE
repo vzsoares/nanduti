@@ -1,0 +1,10 @@
+nanduti
+Copyright 2026 vzsoares
+
+nanduti is a Rust rewrite of agent-manager v0.50.0 and keeps its command,
+MCP and storage contracts.
+
+agent-manager
+Copyright 2026 Yoan Wai and the agent-manager contributors
+
+Licensed under the Apache License, Version 2.0.

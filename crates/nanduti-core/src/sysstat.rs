@@ -1,0 +1,238 @@
+//! Host and process stats read in-process: no `ps` or `vm_stat` forks.
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Host {
+    pub load1: f64,
+    pub cpus: usize,
+    pub mem_total: u64,
+    pub mem_used: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
+pub struct Proc {
+    /// Total CPU time in nanoseconds (user + system).
+    pub cpu_ns: u64,
+    pub rss: u64,
+}
+
+pub fn host() -> Host {
+    let mut load = [0f64; 3];
+    // SAFETY: getloadavg writes at most 3 doubles into the buffer.
+    let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (mem_total, mem_used) = memory();
+    Host {
+        load1: if n > 0 { load[0] } else { 0.0 },
+        cpus,
+        mem_total,
+        mem_used,
+    }
+}
+
+/// Stats summed over `pid` and its descendants.
+pub fn tree(pid: i32) -> Proc {
+    let mut total = Proc::default();
+    let mut stack = vec![pid];
+    let mut seen = 0;
+    while let Some(p) = stack.pop() {
+        seen += 1;
+        if seen > 4096 {
+            break;
+        }
+        let s = one(p);
+        total.cpu_ns += s.cpu_ns;
+        total.rss += s.rss;
+        stack.extend(children(p));
+    }
+    total
+}
+
+pub fn alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u64(name: &str) -> u64 {
+    let Ok(c) = std::ffi::CString::new(name) else { return 0 };
+    let mut v: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the buffer is a u64 and len holds its size.
+    let r = unsafe {
+        libc::sysctlbyname(
+            c.as_ptr(),
+            (&mut v as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return 0;
+    }
+    // 32-bit values fill only the low bytes.
+    if len == 4 { v & 0xffff_ffff } else { v }
+}
+
+#[cfg(target_os = "macos")]
+fn memory() -> (u64, u64) {
+    let total = sysctl_u64("hw.memsize");
+    let page = sysctl_u64("hw.pagesize").max(1);
+    let free = sysctl_u64("vm.page_free_count") + sysctl_u64("vm.page_speculative_count");
+    (total, total.saturating_sub(free * page))
+}
+
+#[cfg(target_os = "linux")]
+fn memory() -> (u64, u64) {
+    let Ok(s) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let field = |k: &str| -> u64 {
+        s.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    };
+    let total = field("MemTotal:");
+    (total, total.saturating_sub(field("MemAvailable:")))
+}
+
+#[cfg(target_os = "macos")]
+fn one(pid: i32) -> Proc {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    // SAFETY: info is a zeroed proc_taskinfo of the size passed.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast(),
+            size,
+        )
+    };
+    if n != size {
+        return Proc::default();
+    }
+    let (numer, denom) = timebase();
+    let ticks = info.pti_total_user + info.pti_total_system;
+    Proc {
+        cpu_ns: ticks.saturating_mul(numer) / denom.max(1),
+        rss: info.pti_resident_size,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTimebase {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mach_timebase_info(info: *mut MachTimebase) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+fn timebase() -> (u64, u64) {
+    // Task times are in mach absolute time units on Apple Silicon.
+    let mut tb = MachTimebase { numer: 0, denom: 0 };
+    // SAFETY: tb is a valid out pointer.
+    let r = unsafe { mach_timebase_info(&mut tb) };
+    if r != 0 || tb.denom == 0 {
+        (1, 1)
+    } else {
+        (u64::from(tb.numer), u64::from(tb.denom))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn children(pid: i32) -> Vec<i32> {
+    let mut buf = vec![0i32; 256];
+    let bytes = (buf.len() * std::mem::size_of::<i32>()) as i32;
+    // SAFETY: buf holds `bytes` bytes of pid slots.
+    let n = unsafe { libc::proc_listchildpids(pid, buf.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    // proc_listchildpids returns a count of pids, not bytes.
+    buf.truncate((n as usize).min(buf.len()));
+    buf.retain(|p| *p > 0);
+    buf
+}
+
+#[cfg(target_os = "linux")]
+fn one(pid: i32) -> Proc {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return Proc::default();
+    };
+    let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+        return Proc::default();
+    };
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // Fields after ")" start at index 3 (state), so utime=14 is f[11].
+    let num = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+    Proc {
+        cpu_ns: (num(11) + num(12)) * 1_000_000_000 / hz,
+        rss: num(21) * page,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn children(pid: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in dir.flatten() {
+        let Some(p) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
+            continue;
+        };
+        let ppid = stat
+            .rsplit_once(')')
+            .and_then(|(_, r)| r.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<i32>().ok());
+        if ppid == Some(pid) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_process_has_stats() {
+        let me = std::process::id() as i32;
+        assert!(alive(me));
+        let p = tree(me);
+        assert!(p.rss > 0);
+        let h = host();
+        assert!(h.cpus >= 1);
+        assert!(h.mem_total > 0);
+    }
+
+    #[test]
+    fn dead_pid_is_not_alive() {
+        assert!(!alive(0));
+        assert!(!alive(-5));
+    }
+}
