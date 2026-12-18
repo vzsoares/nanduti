@@ -615,9 +615,15 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
             Ok(Kick::Tmux(tmux::Event::SessionsChanged | tmux::Event::WindowClosed(_))) => d.on_sessions_changed(),
             Ok(Kick::Tmux(tmux::Event::Exited)) => {
                 thread::sleep(Duration::from_millis(500));
-                if d.reconnect().is_ok() {
-                    d.on_sessions_changed();
-                    spawn_startup_terminals(d);
+                match d.reconnect() {
+                    Ok(_) => {
+                        d.on_sessions_changed();
+                        spawn_startup_terminals(d);
+                    }
+                    Err(e) => {
+                        eprintln!("tmux reconnect failed, retrying: {e:#}");
+                        d.kick(Kick::Tmux(tmux::Event::Exited));
+                    }
                 }
             }
             Ok(Kick::HookFile(p)) => d.on_hook_file(&p),

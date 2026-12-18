@@ -74,6 +74,8 @@ type Reply = Sender<std::result::Result<Vec<String>, String>>;
 struct Inner {
     stdin: ChildStdin,
     pending: VecDeque<Reply>,
+    /// Set by the reader as it stops: a command queued after that is never answered.
+    closed: bool,
 }
 
 /// A control-mode connection to one tmux server.
@@ -150,6 +152,7 @@ impl Control {
         let inner = Arc::new(Mutex::new(Inner {
             stdin,
             pending: VecDeque::new(),
+            closed: false,
         }));
         let reader_inner = Arc::clone(&inner);
         thread::Builder::new()
@@ -179,6 +182,9 @@ impl Control {
         let (tx, rx) = mpsc::channel();
         {
             let mut inner = lock(&self.inner);
+            if inner.closed {
+                bail!("tmux control client exited");
+            }
             inner.pending.push_back(tx);
             let res = inner
                 .stdin
@@ -198,6 +204,9 @@ impl Control {
     }
 
     pub fn alive(&self) -> bool {
+        if lock(&self.inner).closed {
+            return false;
+        }
         match self.child.lock() {
             Ok(mut c) => matches!(c.try_wait(), Ok(None)),
             Err(_) => false,
@@ -263,6 +272,7 @@ fn read_loop(mut r: impl BufRead, inner: Arc<Mutex<Inner>>, events: Sender<Event
         }
     }
     let mut inner = lock(&inner);
+    inner.closed = true;
     while let Some(tx) = inner.pending.pop_front() {
         let _ = tx.send(Err("tmux control client exited".into()));
     }
@@ -288,10 +298,39 @@ mod tests {
                 .take()
                 .unwrap(),
             pending: VecDeque::from([tx]),
+            closed: false,
         }));
         read_loop(stream.as_bytes(), inner, etx);
         assert_eq!(rx.recv().unwrap().unwrap(), vec!["hi", "%end 1 264 1"]);
         assert!(matches!(erx.recv(), Ok(Event::SessionsChanged)));
+    }
+
+    #[test]
+    fn a_command_after_the_reader_stops_fails_at_once() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let inner = Arc::new(Mutex::new(Inner {
+            stdin: child.stdin.take().unwrap(),
+            pending: VecDeque::new(),
+            closed: false,
+        }));
+        let (etx, erx) = mpsc::channel();
+        read_loop("%exit\n".as_bytes(), Arc::clone(&inner), etx);
+        assert!(matches!(erx.recv(), Ok(Event::Exited)));
+        let ctl = Control {
+            inner,
+            child: Mutex::new(child),
+            socket: "t".into(),
+        };
+        assert!(!ctl.alive());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(ctl.run(&["list-panes"]).is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
     #[test]
