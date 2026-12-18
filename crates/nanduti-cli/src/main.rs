@@ -240,6 +240,11 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
                 "copy agent-manager's sessions and settings in; its database is read from a copy and left untouched",
             ),
             cmd("tui", "tui", "open the manager"),
+            cmd(
+                "limits",
+                "limits [--json]",
+                "the daemon's size limits: the largest message send takes, in bytes",
+            ),
         ],
     ),
 ];
@@ -536,6 +541,10 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
         "track-conversation" => {
             track_conversation(paths, rest);
             Ok(())
+        }
+        "limits" => {
+            let p = parse(usage, rest, &[J], 0, 0)?;
+            run(paths, &p, "limits", json!({}))
         }
         "sessions" => {
             let p = parse(usage, rest, &[("all", Bool), J], 0, 0)?;

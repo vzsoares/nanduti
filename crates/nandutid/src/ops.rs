@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{Daemon, Kick, Pane, delivery, lock, ops_more};
 
 pub const NO_CALLER: &str = "not inside an Agent Manager session or terminal (this process does not run in a pane Agent Manager runs, and AGENT_MANAGER_SESSION_ID is unset or was inherited by a process outside one, such as a daemon)";
-pub const MAX_MESSAGE_BYTES: usize = 8000;
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_SENDER_NAME: usize = 64;
 const RESTING: &[&str] = &["finished", "waiting", "idle", "errored", "dead"];
 const WAIT_DEFAULT: Duration = Duration::from_secs(50);
@@ -370,8 +370,16 @@ pub fn cli(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
         "move" => move_session(d, ctx, p),
         "focus" => focus(d, ctx, p),
         "track-conversation" => track_conversation(d, p),
+        "limits" => limits(),
         other => ops_more::cli(d, ctx, other, p),
     }
+}
+
+fn limits() -> RpcResult {
+    out(
+        json!({ "max_message_bytes": MAX_MESSAGE_BYTES, "max_sender_name_bytes": MAX_SENDER_NAME }),
+        format!("message: {MAX_MESSAGE_BYTES} bytes\nsender name: {MAX_SENDER_NAME} bytes"),
+    )
 }
 
 #[derive(Deserialize, Default)]

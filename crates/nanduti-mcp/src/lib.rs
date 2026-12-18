@@ -39,7 +39,13 @@ impl Server {
         } else {
             (TOOLS_ON_REQUEST, INSTRUCTIONS_ON_REQUEST)
         };
-        s.tools = serde_json::from_str(tools).unwrap_or(Value::Array(Vec::new()));
+        // A daemon from before `limits` enforces the old cap.
+        let max = s
+            .daemon("limits", json!({}))
+            .ok()
+            .and_then(|v| v["json"]["max_message_bytes"].as_u64())
+            .unwrap_or(LEGACY_MAX_MESSAGE_BYTES);
+        s.tools = serde_json::from_str(&with_limits(tools, max)).unwrap_or(Value::Array(Vec::new()));
         s.instructions = text.trim_end();
         s
     }
@@ -132,6 +138,12 @@ impl Server {
             Err(e) => Ok(error_result(&e.message)),
         }
     }
+}
+
+const LEGACY_MAX_MESSAGE_BYTES: u64 = 8000;
+
+fn with_limits(tools: &str, max_message_bytes: u64) -> String {
+    tools.replace("{max_message_bytes}", &max_message_bytes.to_string())
 }
 
 /// Drop fields a closed output schema does not list: a daemon newer than
@@ -297,6 +309,22 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn send_session_names_the_daemon_limit() {
+        for file in [TOOLS_ON_REQUEST, TOOLS_PROACTIVE] {
+            let tools: Value = serde_json::from_str(&with_limits(file, 65536)).expect("tools json");
+            let send = tools
+                .as_array()
+                .expect("array")
+                .iter()
+                .find(|t| t["name"] == "send_session")
+                .expect("send_session");
+            let about = send["description"].as_str().expect("description");
+            assert!(about.contains("a message over 65536 bytes"), "{about}");
+            assert!(!tools.to_string().contains("{max_message_bytes}"));
+        }
     }
 
     #[test]

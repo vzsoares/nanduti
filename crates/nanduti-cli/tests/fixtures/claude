@@ -3,7 +3,7 @@
 commands from --settings run at claude's events, and a turn per submitted
 prompt. A prompt holding ASKPERM puts a
 permission dialog up until the next key."""
-import json, os, subprocess, sys, time, tty, uuid
+import codecs, json, os, subprocess, sys, time, tty, uuid
 
 args = sys.argv[1:]
 settings = {"env": {}, "hooks": {}}
@@ -90,11 +90,12 @@ if positional:
     turn(positional[0])
 out("\r\n❯ ")
 buf, paste, pending = "", False, ""
+utf8 = codecs.getincrementaldecoder("utf-8")("replace")
 while True:
     chunk = os.read(fd, 4096)
     if not chunk:
         break
-    pending += chunk.decode("utf-8", "replace")
+    pending += utf8.decode(chunk)
     while pending:
         if pending.startswith("\x1b[200~"):
             paste, pending = True, pending[6:]

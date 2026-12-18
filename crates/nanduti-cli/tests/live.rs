@@ -106,6 +106,25 @@ impl Env {
         self.shell_as(caller, &cmd)
     }
 
+    /// `send` with a body too long to type into the pane: the pane's shell
+    /// reads it from a file.
+    fn send_file_as(&self, caller: &str, to: &str, body: &str) -> Output {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let file = self
+            .dir
+            .path()
+            .join(format!("body-{}", N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::write(&file, body).expect("write body");
+        self.shell_as(
+            caller,
+            &format!(
+                "'{}' send {to} \"$(cat '{}')\" --json",
+                env!("CARGO_BIN_EXE_nanduti"),
+                file.display()
+            ),
+        )
+    }
+
     /// Runs a shell command line from inside `caller`'s pane.
     fn shell_as(&self, caller: &str, line: &str) -> Output {
         self.pane_env_as(
@@ -402,18 +421,15 @@ fn send_limits_dedupe_and_pacing() {
     let e = Env::new().with("FAKE_CLAUDE_TURN", "30");
     let sender = e.spawn("sender", "");
     let target = e.spawn("target", "busy");
-    let long = "x".repeat(8001);
-    let o = e.run_as(&sender, &["send", &target, &long]);
+    let long = "x".repeat(65537);
+    let o = e.send_file_as(&sender, &target, &long);
     assert_eq!(
         String::from_utf8_lossy(&o.stderr).trim(),
-        "agent-manager: message is 8001 bytes, over the 8000 byte limit; shorten it to the instruction and point the agent at a file or a task for the detail"
+        "agent-manager: message is 65537 bytes, over the 65536 byte limit; shorten it to the instruction and point the agent at a file or a task for the detail"
     );
-    assert!(
-        e.run_as(&sender, &["send", &target, &"y".repeat(8000)])
-            .status
-            .success()
-    );
-    let o = e.run_as(&sender, &["send", &target, &"y".repeat(8000)]);
+    let o = e.send_file_as(&sender, &target, &"y".repeat(65536));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = e.send_file_as(&sender, &target, &"y".repeat(65536));
     assert!(String::from_utf8_lossy(&o.stderr).contains("an identical message is already queued or was just sent"));
     for i in 0..9 {
         assert!(e.run_as(&sender, &["send", &target, &format!("m{i}")]).status.success());
@@ -424,6 +440,36 @@ fn send_limits_dedupe_and_pacing() {
     );
     let o = e.run_as(&sender, &["send", &sender, "me"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("a session cannot message itself"));
+}
+
+#[test]
+fn a_message_at_the_limit_arrives_whole() {
+    let e = Env::new();
+    let limits = e.json(&["limits"]);
+    assert_eq!(
+        limits,
+        json!({ "max_message_bytes": 65536, "max_sender_name_bytes": 64 })
+    );
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", "");
+    assert_eq!(
+        e.wait_status(&target, &["idle", "finished"], Duration::from_secs(10)),
+        "idle"
+    );
+    let line = "2026-12-18T10:00:00Z [build] step: compiling crate ção ok ✓\n";
+    let mut body = line.repeat((65536 - 64) / line.len());
+    body.push_str("END");
+    body.push_str(&"z".repeat(65536 - body.len()));
+    assert_eq!(body.len(), 65536);
+    let o = e.send_file_as(&sender, &target, &body);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value = serde_json::from_slice(&o.stdout).expect("json");
+    let id = r["message_id"].as_i64().expect("message id");
+    assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, id)["state"]
+        == "delivered"));
+    let env = e.envelopes();
+    assert_eq!(env.len(), 1);
+    assert!(env[0].contains(&format!("----\n{body}\n----")), "body cut or altered");
 }
 
 #[test]
