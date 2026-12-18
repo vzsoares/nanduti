@@ -112,6 +112,8 @@ pub struct App {
     pub flash: Option<(String, Instant)>,
     pub preview: String,
     pub preview_prompt: String,
+    /// The preview pane is a full-screen app: show its top rows, not its bottom.
+    pub preview_top: bool,
     preview_id: String,
     /// The selection moved: fetch its preview after the next frame.
     pub preview_due: bool,
@@ -150,6 +152,7 @@ impl App {
             flash: None,
             preview: String::new(),
             preview_prompt: String::new(),
+            preview_top: false,
             preview_id: String::new(),
             preview_due: false,
             stats: Value::Null,
@@ -264,10 +267,12 @@ impl App {
             Ok(v) => {
                 self.preview = model::strip_ansi(v["json"]["text"].as_str().unwrap_or(""));
                 self.preview_prompt = s(&v["json"], "prompt");
+                self.preview_top = v["json"]["top"].as_bool().unwrap_or(false);
             }
             Err(e) => {
                 self.preview = e;
                 self.preview_prompt.clear();
+                self.preview_top = false;
             }
         }
     }

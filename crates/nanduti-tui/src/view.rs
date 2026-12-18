@@ -270,6 +270,15 @@ fn inset(r: Rect) -> Rect {
     }
 }
 
+/// The rows of a pane that fit `rows`, trailing blank rows dropped: the
+/// first ones when `top`, else the last ones.
+fn preview_rows(text: &str, rows: usize, top: bool) -> Vec<&str> {
+    let text: Vec<&str> = text.lines().collect();
+    let end = text.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+    let start = if top { 0 } else { end.saturating_sub(rows) };
+    text[start..end.min(start + rows)].to_vec()
+}
+
 fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
     let area = inset(area);
     let Some(s) = app.selected() else {
@@ -291,11 +300,10 @@ fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
     let h = u16::try_from(head.len()).unwrap_or(3) + 1;
     let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Min(1)]).areas(area);
     f.render_widget(Paragraph::new(head), top);
-    let text: Vec<&str> = app.preview.lines().collect();
-    let end = text.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
-    let take = usize::from(rest.height);
-    let start = end.saturating_sub(take);
-    let body: Vec<Line> = text[start..end].iter().map(|l| Line::raw((*l).to_string())).collect();
+    let body: Vec<Line> = preview_rows(&app.preview, usize::from(rest.height), app.preview_top)
+        .iter()
+        .map(|l| Line::raw((*l).to_string()))
+        .collect();
     f.render_widget(Paragraph::new(body), rest);
 }
 
@@ -464,5 +472,21 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
                 " u restore · d delete · esc back",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_rows;
+
+    #[test]
+    fn preview_rows_crop_a_taller_pane() {
+        let pane = "head\nb\nc\nfoot\n\n\n";
+        assert_eq!(preview_rows(pane, 2, false), ["c", "foot"]);
+        assert_eq!(preview_rows(pane, 2, true), ["head", "b"]);
+        assert_eq!(preview_rows(pane, 9, true), ["head", "b", "c", "foot"]);
+        assert_eq!(preview_rows(pane, 9, false), ["head", "b", "c", "foot"]);
+        assert!(preview_rows("\n\n", 3, true).is_empty());
+        assert!(preview_rows("a", 0, false).is_empty());
     }
 }

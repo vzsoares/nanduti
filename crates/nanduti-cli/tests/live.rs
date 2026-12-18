@@ -1000,7 +1000,38 @@ fn attach_unpins_a_window_and_the_preview_crops_it() {
         "window {} does not follow the {width}-column client",
         window()
     );
+    assert!(
+        e.until(Duration::from_secs(5), || {
+            let s = screen();
+            s.contains("0END") && s.contains("BOTTOM-MARK")
+        }),
+        "the attached view cuts the pane:\n{}",
+        screen()
+    );
+    println!("attached view:\n{}", screen());
     e.tmux(&["detach-client", "-s", &name]);
+
+    // A full-screen app taller than the preview keeps its top rows there, with no client attached.
+    e.run_as(
+        &owner,
+        &[
+            "terminal",
+            "send",
+            &tid,
+            "--command",
+            "printf '\\033[?1049h\\033[H'; echo TOP-MARK; seq 2 36; printf FOOT-MARK; sleep 600",
+        ],
+    );
+    assert!(
+        e.until(Duration::from_secs(10), || {
+            let s = screen();
+            s.contains("TOP-MARK") && s.contains(" 20") && !s.contains("FOOT-MARK")
+        }),
+        "{}",
+        screen()
+    );
+    assert!(window().starts_with(&format!("{width}x")), "{}", window());
+    println!("preview of a {} full-screen app:\n{}", window(), screen());
 }
 
 #[test]

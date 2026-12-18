@@ -2309,12 +2309,19 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             )
         }
         "preview" => {
-            let text = if d.running(&a.id) {
+            // A full-screen app draws from the top row; an agent's latest output is at the bottom.
+            let (text, top) = if d.running(&a.id) {
+                let target = Daemon::target(&a.id);
+                let alt = d.tmux(&["display-message", "-p", "-t", &target, "#{alternate_on}"])?;
+                let top = alt.first().is_some_and(|v| v.trim() == "1");
                 let start = format!("-{}", a.lines.max(1));
-                d.tmux(&["capture-pane", "-p", "-e", "-S", &start, "-t", &Daemon::target(&a.id)])?
-                    .join("\n")
+                let mut words = vec!["capture-pane", "-p", "-e", "-t", &target];
+                if !top {
+                    words.extend(["-S", &start]);
+                }
+                (d.tmux(&words)?.join("\n"), top)
             } else {
-                d.store().snapshot(&a.id)?
+                (d.store().snapshot(&a.id)?, false)
             };
             let prompt = d
                 .store()
@@ -2327,7 +2334,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                     }
                 })
                 .unwrap_or_default();
-            out(json!({ "text": text, "prompt": prompt }), "")
+            out(json!({ "text": text, "prompt": prompt, "top": top }), "")
         }
         "ack" => {
             let st = d.store();
@@ -2535,14 +2542,11 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             let running = d.running(&s.id);
             if running {
                 // A window pinned to manual (resize-window) shows cut in a larger client.
-                d.tmux(&[
-                    "set-option",
-                    "-w",
-                    "-t",
-                    &Daemon::target(&s.id),
-                    "window-size",
-                    "latest",
-                ])?;
+                // Every window: the client lands on the session's current one, not always `^`.
+                let name = tmux::session_name(&s.id);
+                for w in d.tmux(&["list-windows", "-t", &name, "-F", "#{window_id}"])? {
+                    d.tmux(&["set-option", "-w", "-t", &w, "window-size", "latest"])?;
+                }
             }
             out(json!({ "target": tmux::session_name(&s.id), "running": running }), "")
         }
