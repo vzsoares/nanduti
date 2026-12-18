@@ -19,4 +19,4 @@ install-alias:
 
 # Strict wall-clock bars (p95 under load); run on a quiet machine before merge.
 bench:
-    NANDUTI_BENCH=1 cargo test -p nanduti --test live -- sessions_json_stays_fast a_status_flip
+    NANDUTI_BENCH=1 cargo test -p nanduti --test live -- --nocapture sessions_json_stays_fast a_status_flip
