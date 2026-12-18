@@ -1,12 +1,12 @@
 //! Worktrees at `<repo>-worktrees/<name>` on branch `am/<name>`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Result, bail};
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = crate::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -86,7 +86,7 @@ pub fn fetch_base(root: &Path, base: &str) {
     let Some((remote, branch)) = base.split_once('/') else {
         return;
     };
-    let _ = Command::new("git")
+    let _ = crate::command("git")
         .arg("-C")
         .arg(root)
         .args(["fetch", "--quiet", remote, branch])

@@ -1,0 +1,626 @@
+//! End-to-end tests against a real daemon and tmux server, each on its own
+//! socket dir and state dir, with a fake `claude` from `tests/fixtures`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// Timing tests run one at a time so they do not load each other.
+static TIMING: Mutex<()> = Mutex::new(());
+
+struct Env {
+    dir: tempfile::TempDir,
+    extra: Vec<(String, String)>,
+}
+
+impl Env {
+    fn new() -> Env {
+        let dir = tempfile::Builder::new()
+            .prefix("nt")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        for sub in ["tmux", "home", "work"] {
+            std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+        }
+        Env { dir, extra: Vec::new() }
+    }
+
+    fn with(mut self, k: &str, v: &str) -> Env {
+        self.extra.push((k.into(), v.into()));
+        self
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.path().join("claude.log")
+    }
+
+    fn base(&self, program: &str) -> Command {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
+        let mut c = Command::new(program);
+        c.env_clear()
+            .env("HOME", std::env::var("HOME").unwrap_or_default())
+            .env("PATH", path)
+            .env("TMUX_TMPDIR", self.dir.path().join("tmux"))
+            .env("NANDUTI_HOME", self.home())
+            .env("NANDUTI_TMUX_SOCKET", "ntest")
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "xterm-256color")
+            .env("LANG", "en_US.UTF-8")
+            .env("FAKE_CLAUDE_LOG", self.log())
+            .current_dir(self.work());
+        for (k, v) in &self.extra {
+            c.env(k, v);
+        }
+        c
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = self.base(env!("CARGO_BIN_EXE_nanduti"));
+        c.args(args);
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().expect("run nanduti")
+    }
+
+    fn run_as(&self, caller: &str, args: &[&str]) -> Output {
+        self.cmd(args)
+            .env("AGENT_MANAGER_SESSION_ID", caller)
+            .output()
+            .expect("run nanduti")
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let mut a = args.to_vec();
+        a.push("--json");
+        serde_json::from_str(&self.ok(&a)).expect("json output")
+    }
+
+    fn tmux(&self, args: &[&str]) -> Output {
+        let mut c = self.base("tmux");
+        c.arg("-L").arg("ntest").args(args);
+        c.output().expect("run tmux")
+    }
+
+    fn session(&self, id: &str) -> Value {
+        let all = self.json(&["sessions", "--all"]);
+        all.as_array()
+            .and_then(|a| a.iter().find(|s| s["id"] == id))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn spawn(&self, name: &str, prompt: &str) -> String {
+        let mut args = vec!["spawn", "--name", name];
+        if !prompt.is_empty() {
+            args.extend(["--prompt", prompt]);
+        }
+        self.json(&args)["id"].as_str().expect("id").to_string()
+    }
+
+    fn wait_status(&self, id: &str, want: &[&str], limit: Duration) -> String {
+        let start = Instant::now();
+        loop {
+            let s = self.session(id)["status"].as_str().unwrap_or("").to_string();
+            if want.contains(&s.as_str()) || start.elapsed() > limit {
+                return s;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn until(&self, limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if f() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        f()
+    }
+
+    fn typed(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.log())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    fn envelopes(&self) -> Vec<String> {
+        self.typed()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|t| t.starts_with("[agent-manager] Message from"))
+            .collect()
+    }
+
+    fn status_of(&self, caller: &str, msg: i64) -> Value {
+        let o = self.run_as(caller, &["message-status", &msg.to_string(), "--json"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout).expect("json")
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.tmux(&["kill-server"]);
+        if let Ok(pid) = std::fs::read_to_string(self.home().join("daemon.lock"))
+            && let Ok(pid) = pid.trim().parse::<i32>()
+            && pid > 1
+        {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
+}
+
+fn send_as(e: &Env, caller: &str, to: &str, body: &str) -> Value {
+    let o = e.run_as(caller, &["send", to, body, "--json"]);
+    assert!(o.status.success(), "send: {}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).expect("json")
+}
+
+#[test]
+fn delivery_waits_for_rest_and_types_once() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "2");
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", "long task");
+    assert_eq!(e.wait_status(&target, &["working"], Duration::from_secs(10)), "working");
+    let r = send_as(&e, &sender, &target, "please rebase");
+    let id = r["message_id"].as_i64().expect("message id");
+    assert_eq!(r["queue_position"], 1);
+    assert_eq!(e.status_of(&sender, id)["state"], "queued");
+    assert!(e.envelopes().is_empty(), "typed while the target was working");
+    assert!(e.until(Duration::from_secs(15), || e.status_of(&sender, id)["state"]
+        == "delivered"));
+    let env = e.envelopes();
+    assert_eq!(env.len(), 1, "{env:?}");
+    assert!(env[0].contains(&format!("\"sender\" (session {sender})")));
+    assert!(env[0].contains("\nplease rebase\n"));
+    assert!(env[0].ends_with(&format!(
+        "reply with the send_session tool, session_id \"{sender}\". If the work is done, stop."
+    )));
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(e.envelopes().len(), 1, "typed twice");
+}
+
+#[test]
+fn never_typed_onto_a_permission_prompt() {
+    let e = Env::new();
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", "ASKPERM now");
+    assert_eq!(e.wait_status(&target, &["waiting"], Duration::from_secs(10)), "waiting");
+    let id = send_as(&e, &sender, &target, "are you there")["message_id"]
+        .as_i64()
+        .expect("id");
+    let st = e.status_of(&sender, id);
+    assert_eq!(st["state"], "held");
+    assert!(
+        st["reason"].as_str().unwrap_or("").contains("is sitting on a dialog"),
+        "{st}"
+    );
+    thread::sleep(Duration::from_secs(3));
+    assert!(e.envelopes().is_empty());
+    let target_pane = format!("am_{target}:^.0");
+    e.tmux(&["send-keys", "-t", &target_pane, "1"]);
+    assert!(e.until(Duration::from_secs(10), || e.status_of(&sender, id)["state"]
+        == "delivered"));
+    assert_eq!(e.envelopes().len(), 1);
+}
+
+#[test]
+fn a_draft_in_the_composer_holds_delivery() {
+    let e = Env::new();
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", "");
+    assert_eq!(e.wait_status(&target, &["idle"], Duration::from_secs(10)), "idle");
+    let pane = format!("am_{target}:^.0");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "half a thought"]);
+    thread::sleep(Duration::from_millis(300));
+    let id = send_as(&e, &sender, &target, "status?")["message_id"]
+        .as_i64()
+        .expect("id");
+    let st = e.status_of(&sender, id);
+    assert_eq!(st["state"], "held", "{st}");
+    assert!(st["reason"].as_str().unwrap_or("").contains("has text in its prompt"));
+    thread::sleep(Duration::from_secs(3));
+    assert!(e.envelopes().is_empty(), "typed onto a draft");
+    for _ in 0.."half a thought".len() {
+        e.tmux(&["send-keys", "-t", &pane, "BSpace"]);
+    }
+    assert!(e.until(Duration::from_secs(10), || e.status_of(&sender, id)["state"]
+        == "delivered"));
+}
+
+#[test]
+fn send_limits_dedupe_and_pacing() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "30");
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", "busy");
+    let long = "x".repeat(8001);
+    let o = e.run_as(&sender, &["send", &target, &long]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).trim(),
+        "agent-manager: message is 8001 bytes, over the 8000 byte limit; shorten it to the instruction and point the agent at a file or a task for the detail"
+    );
+    assert!(
+        e.run_as(&sender, &["send", &target, &"y".repeat(8000)])
+            .status
+            .success()
+    );
+    let o = e.run_as(&sender, &["send", &target, &"y".repeat(8000)]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("an identical message is already queued or was just sent"));
+    for i in 0..4 {
+        assert!(e.run_as(&sender, &["send", &target, &format!("m{i}")]).status.success());
+    }
+    let o = e.run_as(&sender, &["send", &target, "m5"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("too many messages to this session in the last minute"));
+    let o = e.run_as(&sender, &["send", &sender, "me"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("a session cannot message itself"));
+}
+
+#[test]
+fn concurrent_senders_each_land_once() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "0.2");
+    let target = e.spawn("target", "");
+    let senders: Vec<String> = (0..6).map(|i| e.spawn(&format!("s{i}"), "")).collect();
+    assert_eq!(e.wait_status(&target, &["idle"], Duration::from_secs(10)), "idle");
+    thread::scope(|s| {
+        for (i, from) in senders.iter().enumerate() {
+            let e = &e;
+            let target = &target;
+            s.spawn(move || {
+                let o = e.run_as(from, &["send", target, &format!("note {i}")]);
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            });
+        }
+    });
+    assert!(e.until(Duration::from_secs(30), || e.envelopes().len() >= 6));
+    thread::sleep(Duration::from_secs(2));
+    let env = e.envelopes();
+    assert_eq!(env.len(), 6, "{env:?}");
+    for i in 0..6 {
+        assert_eq!(
+            env.iter().filter(|t| t.contains(&format!("\nnote {i}\n"))).count(),
+            1,
+            "note {i}"
+        );
+    }
+}
+
+#[test]
+fn spawn_race_keeps_one_live_session_per_name() {
+    let e = Env::new();
+    let wins = Mutex::new(0);
+    thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                if e.run(&["spawn", "--name", "same", "--json"]).status.success() {
+                    *wins.lock().expect("lock") += 1;
+                }
+            });
+        }
+    });
+    assert_eq!(*wins.lock().expect("lock"), 1);
+    let live: Vec<Value> = e.json(&["sessions"]).as_array().cloned().unwrap_or_default();
+    assert_eq!(live.iter().filter(|s| s["name"] == "same").count(), 1);
+}
+
+#[test]
+fn conversation_follows_clear_and_revive() {
+    let e = Env::new();
+    let id = e.spawn("conv", "");
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(10)), "idle");
+    let first = e.session(&id)["agent_session_id"].as_str().unwrap_or("").to_string();
+    assert!(!first.is_empty());
+    let pane = format!("am_{id}:^.0");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "/clear"]);
+    e.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    assert!(e.until(Duration::from_secs(10), || {
+        let now = e.session(&id)["agent_session_id"].as_str().unwrap_or("").to_string();
+        !now.is_empty() && now != first
+    }));
+    let second = e.session(&id)["agent_session_id"].as_str().unwrap_or("").to_string();
+    e.ok(&["kill", &id]);
+    assert_eq!(e.session(&id)["status"], "dead");
+    e.ok(&["revive", &id]);
+    assert!(e.until(Duration::from_secs(10), || {
+        e.typed().iter().filter_map(|v| v["argv"].as_array().cloned()).any(|a| {
+            let a: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            a.windows(2).any(|w| w == ["--resume", second.as_str()])
+        })
+    }));
+    assert_eq!(e.session(&id)["agent_session_id"], second.as_str());
+}
+
+#[test]
+fn import_reads_a_copy_and_leaves_the_source_alone() {
+    let e = Env::new();
+    let src_dir = e.dir.path().join("upstream");
+    std::fs::create_dir_all(&src_dir).expect("mkdir");
+    let src = src_dir.join("state.db");
+    {
+        let st = nanduti_core::store::Store::open(&src).expect("open");
+        st.conn
+            .execute(
+                "INSERT INTO sessions (id, name, tool, cwd, group_name, status, created_at, last_status_at, archived) \
+                 VALUES ('0ld1', 'from-upstream', 'claude', '/tmp', '', 'dead', 1, 1, 1)",
+                [],
+            )
+            .expect("seed");
+        st.set_setting("theme", "dracula").expect("setting");
+    }
+    let before = std::fs::read(&src).expect("read");
+    let out = e.ok(&["import-state", src.to_str().expect("utf8")]);
+    assert!(out.contains("sessions: 1"), "{out}");
+    assert_eq!(e.session("0ld1")["name"], "from-upstream");
+    assert_eq!(e.ok(&["settings", "get", "theme"]).trim(), "dracula");
+    assert_eq!(std::fs::read(&src).expect("reread"), before);
+    assert!(
+        e.ok(&["import-state", src.to_str().expect("utf8")])
+            .contains("nothing new to import")
+    );
+}
+
+#[test]
+fn ten_idle_sessions_start_no_processes() {
+    let _t = TIMING.lock();
+    let e = Env::new();
+    let ids: Vec<String> = (0..10).map(|i| e.spawn(&format!("idle{i}"), "")).collect();
+    for id in &ids {
+        assert_eq!(e.wait_status(id, &["idle"], Duration::from_secs(20)), "idle");
+    }
+    thread::sleep(Duration::from_secs(3));
+    let ping = |e: &Env| -> u64 {
+        let mut c = e.cmd(&["__ping"]);
+        c.stdout(Stdio::piped());
+        let o = c.output().expect("ping");
+        String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(u64::MAX)
+    };
+    let start = ping(&e);
+    let secs: u64 = std::env::var("NANDUTI_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    thread::sleep(Duration::from_secs(secs));
+    assert_eq!(
+        ping(&e),
+        start,
+        "the daemon started processes while every session sat idle"
+    );
+}
+
+fn p95(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[(v.len() * 95).div_ceil(100) - 1]
+}
+
+#[test]
+fn sessions_json_stays_fast_with_5000_archived_rows() {
+    let _t = TIMING.lock();
+    let e = Env::new();
+    {
+        let st = nanduti_core::store::Store::open(&e.home().join("state.db")).expect("open");
+        let tx = st.conn.unchecked_transaction().expect("tx");
+        for i in 0..5000 {
+            tx.execute(
+                "INSERT INTO sessions (id, name, tool, cwd, group_name, status, created_at, last_status_at, archived, launch_prompt, snapshot) \
+                 VALUES (?1, ?2, 'claude', '/tmp', 'old', 'dead', ?3, ?3, 1, ?4, ?4)",
+                rusqlite::params![format!("{i:08x}"), format!("old-{i}"), i64::from(i), "p".repeat(2000)],
+            )
+            .expect("seed");
+        }
+        tx.commit().expect("commit");
+    }
+    for i in 0..5 {
+        e.spawn(&format!("live{i}"), "");
+    }
+    let measure = || {
+        let mut v = Vec::new();
+        for _ in 0..60 {
+            let t = Instant::now();
+            let o = e.run(&["sessions", "--json"]);
+            v.push(t.elapsed());
+            assert!(o.status.success());
+        }
+        p95(v)
+    };
+    let idle = measure();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let loaded = thread::scope(|s| {
+        let cpus = thread::available_parallelism().map(usize::from).unwrap_or(4);
+        for _ in 0..cpus * 4 {
+            s.spawn(|| {
+                let mut x = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    std::hint::black_box(x);
+                }
+            });
+        }
+        thread::sleep(Duration::from_millis(500));
+        let r = measure();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        r
+    });
+    eprintln!("sessions --json p95: idle {idle:?}, loaded {loaded:?}");
+    assert!(idle < Duration::from_millis(50), "idle p95 {idle:?}");
+    assert!(loaded < Duration::from_millis(50), "loaded p95 {loaded:?}");
+}
+
+#[test]
+fn a_status_flip_shows_within_500ms() {
+    let _t = TIMING.lock();
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "3");
+    let id = e.spawn("flip", "");
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(10)), "idle");
+    let pane = format!("am_{id}:^.0");
+    let mut events = e.cmd(&["__watch"]);
+    events.stdout(Stdio::piped());
+    let mut child = events.spawn().expect("watch");
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).expect("subscribed");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "go"]);
+    let t = Instant::now();
+    e.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    let seen = loop {
+        line.clear();
+        if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
+            break None;
+        }
+        let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        if v["id"] == id.as_str() && v["status"] == "working" {
+            break Some(t.elapsed());
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let seen = seen.expect("status event");
+    eprintln!("status flip seen after {seen:?}");
+    assert!(seen < Duration::from_millis(500), "{seen:?}");
+}
+
+#[test]
+fn cli_contract_texts_and_exit_codes() {
+    let e = Env::new();
+    let o = e.run(&["read"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "agent-manager: usage: agent-manager read <session-id> [--styled] [--json]\n"
+    );
+    let o = e.run(&["message-status", "abc"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).trim(),
+        "agent-manager: message id \"abc\" is not a number; agent-manager send prints the id it queued"
+    );
+    let o = e.run(&["wait", "x", "--timeout", "abc"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("invalid value \"abc\" for flag -timeout: parse error"));
+    let o = e.run(&["task", "frob"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).trim(),
+        "agent-manager: task has no \"frob\" command; it takes list, create, claim, finish, release, delete"
+    );
+    let o = e.run(&["send", "deadbeef", "hi"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not inside an Agent Manager session or terminal"));
+    assert_eq!(e.ok(&["sessions"]).trim(), "no agent sessions");
+    assert_eq!(e.ok(&["groups"]).trim(), "no groups; sessions live in the root");
+    assert_eq!(e.ok(&["create-group", "work"]).trim(), "created group work");
+    assert_eq!(e.ok(&["create-group", "work/api"]).trim(), "created group work/api");
+    let o = e.run(&["create-group", "nope/x"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("parent group \"nope\" does not exist; create it first"));
+    let id = e.spawn("w", "");
+    let moved = e.ok(&["move", &id, "work/api"]);
+    assert!(
+        moved.starts_with(&format!("moved w (id {id}) running claude in work/api at ")),
+        "{moved}"
+    );
+    assert_eq!(
+        e.ok(&["delete-group", "work"]).trim(),
+        format!("deleted work, work/api; 1 session(s) moved to the root group: {id}")
+    );
+    assert_eq!(e.ok(&["settings", "set", "theme", "nord"]).trim(), "theme set to nord");
+    let o = e.run(&["settings", "set", "theme", "neon"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("theme does not take \"neon\"; it takes classic, "));
+    assert_eq!(e.ok(&["env", "set", "prod", "B=2", "A=1"]).trim(), "set A B on prod");
+    assert_eq!(
+        e.json(&["env", "show", "prod"]),
+        json!({ "name": "prod", "keys": ["A", "B"], "vars": { "A": "1", "B": "2" } })
+    );
+    assert_eq!(
+        e.ok(&["prompts", "add", "review", "Review the diff."]).trim(),
+        "saved review"
+    );
+    let exported = e.ok(&["export"]);
+    let v: Value = serde_json::from_str(&exported).expect("export json");
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["presets"][0]["name"], "review");
+    let mut imp = e.cmd(&["import", "--presets", "-"]);
+    imp.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = imp.spawn().expect("import");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), exported.as_bytes()).expect("write");
+    let o = child.wait_with_output().expect("import done");
+    assert!(
+        String::from_utf8_lossy(&o.stdout)
+            .starts_with("Imported 0 settings, 1 presets, 0 groups and 0 SSH connections.")
+    );
+    let o = e.run(&["wait", &id, "--until", "working", "--timeout", "1s"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with("agent-manager: timed out: w (id "));
+}
+
+#[test]
+fn terminals_and_tasks() {
+    let e = Env::new();
+    let owner = e.spawn("owner", "");
+    let o = e.run_as(&owner, &["terminal", "create", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let t: Value = serde_json::from_slice(&o.stdout).expect("json");
+    let tid = t["id"].as_str().expect("id").to_string();
+    assert_eq!(t["parent_id"], owner.as_str());
+    assert_eq!(t["name"], "terminal-owner");
+    let o = e.run_as(
+        &owner,
+        &["terminal", "send", &tid, "--command", "echo hi-from-terminal"],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        format!("sent command to terminal {tid}")
+    );
+    assert!(e.until(Duration::from_secs(5), || {
+        String::from_utf8_lossy(&e.run_as(&owner, &["terminal", "read", &tid]).stdout).contains("\nhi-from-terminal")
+    }));
+    let o = e.run(&["terminal", "send", &tid, "--keys", "C-c"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("was opened in Agent Manager, not by a caller with no session")
+    );
+    let o = e.run_as(&owner, &["terminal", "close", &tid]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        format!("closed terminal {tid}")
+    );
+
+    let o = e.run_as(&owner, &["task", "create", "first", "--json"]);
+    let a: Value = serde_json::from_slice(&o.stdout).expect("json");
+    let a_id = a["task"]["id"].as_str().expect("id").to_string();
+    let o = e.run_as(&owner, &["task", "create", "second", "--depends-on", &a_id, "--json"]);
+    let b: Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(b["task"]["blocked"], true);
+    let o = e.run_as(&owner, &["task", "claim", "--json"]);
+    let c: Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(c["task"]["id"], a_id.as_str());
+    let o = e.run_as(&owner, &["task", "claim"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no task is ready to claim"));
+    let o = e.run_as(&owner, &["task", "finish", &a_id]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        format!("finished first ({a_id}) [done] held by owner"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = e.run_as(&owner, &["reserve", "src/a.rs", "--json"]);
+    let r: Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(r["reserved"][0]["expires_in"], "30m0s");
+}

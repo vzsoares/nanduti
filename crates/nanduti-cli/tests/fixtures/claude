@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Fake claude for tests: a composer with bracketed paste, hook status
+writes, and a turn per submitted prompt. A prompt holding ASKPERM puts a
+permission dialog up until the next key."""
+import json, os, subprocess, sys, time, tty, uuid
+
+args = sys.argv[1:]
+settings = {"env": {}, "hooks": {}}
+if "--settings" in args:
+    with open(args[args.index("--settings") + 1]) as f:
+        settings = json.load(f)
+status_file = settings["env"].get("AGENT_MANAGER_STATUS_FILE")
+log = os.environ.get("FAKE_CLAUDE_LOG")
+
+
+def record(entry):
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+def flag(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def session_start(conversation, source):
+    payload = json.dumps({"session_id": conversation, "source": source}).encode()
+    env = {**os.environ, **settings["env"]}
+    for group in settings["hooks"].get("SessionStart", []):
+        for hook in group["hooks"]:
+            if "track-conversation" in hook["command"]:
+                subprocess.run(hook["command"], shell=True, input=payload, env=env)
+
+
+def status(word):
+    if status_file:
+        with open(status_file, "w") as f:
+            f.write(word)
+
+
+def out(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+
+def turn(text):
+    global conversation
+    status("submitted")
+    record(text)
+    if text.strip() == "/clear":
+        conversation = str(uuid.uuid4())
+        session_start(conversation, "clear")
+        status("idle")
+        return
+    status("working")
+    time.sleep(float(os.environ.get("FAKE_CLAUDE_TURN", "0.4")))
+    if "ASKPERM" in text:
+        status("waiting")
+        out("\r\nDo you want to proceed?\r\n 1. Yes\r\n 2. No\r\n")
+        os.read(0, 64)
+    out("\r\n● done: " + text.splitlines()[0][:40] + "\r\n")
+    status("finished")
+
+
+fd = 0
+tty.setcbreak(fd)
+out("\x1b[?2004h")
+positional = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or not args[i - 1].startswith("--"))]
+record({"argv": args})
+conversation = flag("--resume") or flag("--session-id") or str(uuid.uuid4())
+session_start(conversation, "resume" if "--resume" in args else "startup")
+status("idle")
+if positional:
+    turn(positional[0])
+out("\r\n❯ ")
+buf, paste, pending = "", False, ""
+while True:
+    chunk = os.read(fd, 4096)
+    if not chunk:
+        break
+    pending += chunk.decode("utf-8", "replace")
+    while pending:
+        if pending.startswith("\x1b[200~"):
+            paste, pending = True, pending[6:]
+            continue
+        if pending.startswith("\x1b[201~"):
+            paste, pending = False, pending[6:]
+            continue
+        if pending.startswith("\x1b") and len(pending) < 6:
+            break
+        c, pending = pending[0], pending[1:]
+        if c in "\r\n" and not paste:
+            if buf.strip():
+                turn(buf)
+            buf = ""
+            out("\r\n❯ ")
+        elif c == "\x7f":
+            if buf:
+                buf = buf[:-1]
+                out("\b \b")
+        else:
+            buf += c
+            out("\r\n  " if c == "\n" else c)

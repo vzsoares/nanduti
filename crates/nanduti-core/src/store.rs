@@ -1026,7 +1026,7 @@ impl Store {
     /// Claim a pending task for `owner` only if it is still pending.
     pub fn claim_task(&self, id: &str, owner: &str, at: i64) -> rusqlite::Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE tasks SET owner_session_id = ?2, state = 'claimed', updated_at = ?3 WHERE id = ?1 AND state = 'pending'",
+            "UPDATE tasks SET owner_session_id = ?2, state = 'in_progress', updated_at = ?3 WHERE id = ?1 AND state = 'pending'",
             params![id, owner, at],
         )? > 0)
     }

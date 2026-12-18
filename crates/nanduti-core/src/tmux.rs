@@ -91,7 +91,7 @@ pub struct Server {
 
 impl Server {
     pub fn base_command(&self) -> Command {
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::command("tmux");
         cmd.arg("-u").arg("-L").arg(&self.socket);
         cmd.env_remove("TMUX");
         cmd

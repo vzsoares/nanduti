@@ -28,6 +28,7 @@ use nanduti_core::tmux::{self, Control, Server};
 use notify::{RecursiveMode, Watcher};
 use serde_json::{Value, json};
 
+pub use ops::{go_duration, parse_duration};
 pub use upstream::import_upstream;
 
 const HEARTBEAT_KEY: &str = "poller_heartbeat";
@@ -485,6 +486,9 @@ fn single_instance(paths: &Paths) -> Result<fs::File> {
             paths.home.display()
         ));
     }
+    let mut f = f;
+    f.set_len(0)?;
+    write!(f, "{}", std::process::id())?;
     Ok(f)
 }
 
@@ -635,7 +639,12 @@ fn dispatch(d: &Arc<Daemon>, req: &Request) -> RpcResult {
     let ctx = ops::Ctx::new(d, req)?;
     let p = &req.params;
     match req.method.as_str() {
-        "ping" => Ok(json!({ "pong": true, "uptime_s": d.started.elapsed().as_secs(), "pid": std::process::id() })),
+        "ping" => Ok(json!({
+            "pong": true,
+            "uptime_s": d.started.elapsed().as_secs(),
+            "pid": std::process::id(),
+            "spawned": nanduti_core::spawned(),
+        })),
         "tool" => mcp::call(d, &ctx, p),
         "instructions" => Ok(json!({ "proactive": ops::proactive(d) })),
         "upstream_import" => upstream::import_rpc(d, p),

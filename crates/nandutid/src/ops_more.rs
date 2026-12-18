@@ -1346,19 +1346,17 @@ fn format_task(v: &Value) -> String {
         v["id"].as_str().unwrap_or(""),
         v["state"].as_str().unwrap_or("")
     );
-    if let Some(n) = v.get("owner_name").and_then(Value::as_str)
-        && v["state"] != "pending"
-    {
+    if let Some(n) = v.get("owner_name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
         s.push_str(&format!(" held by {n}"));
     }
-    if v["blocked"].as_bool().unwrap_or(false)
-        && let Some(b) = v.get("blocked_by").and_then(Value::as_array)
-    {
-        let ids: Vec<&str> = b.iter().filter_map(Value::as_str).collect();
+    if v["blocked"].as_bool().unwrap_or(false) {
+        let ids: Vec<&str> = v["blocked_by"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
         s.push_str(&format!(" blocked on {}", ids.join(", ")));
-    }
-    if v["mine"].as_bool().unwrap_or(false) {
-        s.push_str("; yours");
     }
     s
 }

@@ -4,4 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "nanduti"
+path = "src/main.rs"
+
 [dependencies]
+libc.workspace = true
+nanduti-core.workspace = true
+nandutid.workspace = true
+nanduti-mcp.workspace = true
+nanduti-tui.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
