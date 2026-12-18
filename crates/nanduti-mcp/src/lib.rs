@@ -125,13 +125,24 @@ impl Server {
             Ok(r) => {
                 let mut out = json!({ "content": [{ "type": "text", "text": r["text"] }] });
                 if let Some(s) = r.get("structured") {
-                    out["structuredContent"] = s.clone();
+                    out["structuredContent"] = fit_schema(&tool["outputSchema"], s.clone());
                 }
                 Ok(out)
             }
             Err(e) => Ok(error_result(&e.message)),
         }
     }
+}
+
+/// Drop fields a closed output schema does not list: a daemon newer than
+/// this process may add some, and clients reject unlisted ones.
+fn fit_schema(schema: &Value, mut v: Value) -> Value {
+    if schema["additionalProperties"] == false
+        && let (Some(props), Some(obj)) = (schema["properties"].as_object(), v.as_object_mut())
+    {
+        obj.retain(|k, _| props.contains_key(k));
+    }
+    v
 }
 
 fn error_result(text: &str) -> Value {
@@ -286,6 +297,18 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn structured_output_keeps_only_schema_fields() {
+        let schema = &tool("message_status")["outputSchema"];
+        let v = fit_schema(
+            schema,
+            json!({ "message_id": 1, "state": "queued", "queue_position": 2, "newer": true }),
+        );
+        assert_eq!(v, json!({ "message_id": 1, "state": "queued", "queue_position": 2 }));
+        let open = json!({ "type": "object" });
+        assert_eq!(fit_schema(&open, json!({ "x": 1 })), json!({ "x": 1 }));
     }
 
     #[test]
