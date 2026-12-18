@@ -110,6 +110,8 @@ pub struct App {
     pub preview: String,
     pub preview_prompt: String,
     preview_id: String,
+    /// The selection moved: fetch its preview after the next frame.
+    pub preview_due: bool,
     pub stats: Value,
     pub split: u16,
     pane_box: (u16, u16),
@@ -146,6 +148,7 @@ impl App {
             preview: String::new(),
             preview_prompt: String::new(),
             preview_id: String::new(),
+            preview_due: false,
             stats: Value::Null,
             split: 45,
             pane_box: (0, 0),
@@ -597,7 +600,7 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help,
             _ => {}
         }
-        self.refresh_preview(false);
+        self.preview_due = true;
     }
 
     fn input_key(&mut self, k: KeyEvent, purpose: Purpose, mut buf: String) -> Mode {
@@ -1088,15 +1091,38 @@ impl App {
         }
     }
 
+    /// How long the drawn screen stays current without input: the next age
+    /// label rollover or flash expiry.
+    pub fn stale_in(&self) -> Option<Duration> {
+        let now = now_ns();
+        let archived: &[Session] = match &self.mode {
+            Mode::Archived { rows, .. } => rows,
+            _ => &[],
+        };
+        let ages = self
+            .snap
+            .sessions
+            .iter()
+            .chain(archived)
+            .filter_map(|s| model::age_changes_in(s.last_status_at, now))
+            .map(|n| Duration::from_nanos(u64::try_from(n).unwrap_or(0)));
+        let flash = self
+            .flash
+            .as_ref()
+            .and_then(|(_, at)| FLASH_FOR.checked_sub(at.elapsed()));
+        ages.chain(flash).min()
+    }
+
     pub fn flash_text(&self) -> Option<&str> {
         self.flash
             .as_ref()
-            .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
+            .filter(|(_, at)| at.elapsed() < FLASH_FOR)
             .map(|(m, _)| m.as_str())
     }
 }
 
 const PAGE: usize = 200;
+const FLASH_FOR: Duration = Duration::from_secs(6);
 
 fn parent(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])

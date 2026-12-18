@@ -898,6 +898,13 @@ pub const SPECS: &[Spec] = &[
         list: false,
     },
     Spec {
+        key: "agent_priority",
+        values: launch::PRIORITIES,
+        default: "nice",
+        row: "agent priority",
+        list: false,
+    },
+    Spec {
         key: "worktree_fetch",
         values: ON_OFF,
         default: "on",

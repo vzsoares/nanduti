@@ -326,6 +326,22 @@ pub fn age(since_ns: i64, now_ns: i64) -> String {
     }
 }
 
+/// Nanoseconds from `now_ns` until `age(since_ns, now_ns)` reads differently.
+pub fn age_changes_in(since_ns: i64, now_ns: i64) -> Option<i64> {
+    if since_ns <= 0 {
+        return None;
+    }
+    const S: i64 = 1_000_000_000;
+    let d = (now_ns - since_ns).max(0);
+    let unit = match d / S {
+        0..60 => S,
+        60..3600 => 60 * S,
+        3600..86400 => 3600 * S,
+        _ => 86400 * S,
+    };
+    Some(unit - d % unit)
+}
+
 /// The diff arguments for a review scope, shared by diffview and git.
 pub fn scope_range(scope: &str, base: &str) -> String {
     match scope {
@@ -471,5 +487,29 @@ mod tests {
         assert_eq!(age(1, 1 + 90 * 1_000_000_000), "1m");
         assert_eq!(scope_range("branch", "main"), "main...HEAD");
         assert_eq!(scope_range("uncommitted", "main"), "");
+    }
+
+    #[test]
+    fn age_changes_when_the_label_does() {
+        const S: i64 = 1_000_000_000;
+        assert_eq!(age_changes_in(0, 5 * S), None);
+        let at = |d: i64| age_changes_in(1, 1 + d);
+        assert_eq!(at(0), Some(S));
+        assert_eq!(at(59 * S + S / 2), Some(S / 2));
+        assert_eq!(at(90 * S), Some(30 * S));
+        for d in [
+            0,
+            3 * S / 2,
+            59 * S,
+            60 * S,
+            3599 * S,
+            3600 * S + 7,
+            86399 * S,
+            90000 * S,
+        ] {
+            let next = at(d).unwrap_or(0);
+            assert_eq!(age(1, 1 + d), age(1, d + next), "stable before the change at {d}");
+            assert_ne!(age(1, 1 + d), age(1, 1 + d + next), "changes at {d}");
+        }
     }
 }

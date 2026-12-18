@@ -1300,7 +1300,8 @@ pub fn start_pane(
     let wrapped = if command.is_empty() {
         String::new()
     } else {
-        launch::wrap_agent(&files, &s.id, plan.launch, &command)
+        let priority = d.store().setting("agent_priority")?.unwrap_or_default();
+        launch::wrap_agent(&files, &s.id, plan.launch, &priority, &command)
     };
     let _ = fs::remove_file(files.agent_file(&s.id));
     let env = launch_env(d, s, plan.launch, profile);

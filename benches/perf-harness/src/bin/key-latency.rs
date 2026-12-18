@@ -25,21 +25,14 @@ fn run() -> Result<(), String> {
     let a = Args::from_env();
     let socket = checked_socket(&a.str_or("--socket", "nanduti-perf"))?;
     let target = a.str_or("--target", "tui");
-    let keys: Vec<String> = a
-        .str_or("--keys", "j,k")
-        .split(',')
-        .map(str::to_string)
-        .collect();
+    let keys: Vec<String> = a.str_or("--keys", "j,k").split(',').map(str::to_string).collect();
     let n: usize = a.num_or("--n", 100);
     let settle = Duration::from_millis(a.num_or("--settle-ms", 30));
     let timeout = Duration::from_millis(a.num_or("--timeout-ms", 2000));
     let gap = Duration::from_millis(a.num_or("--gap-ms", 150));
     let label = a.str_or("--label", &target);
 
-    let pane = tmux_out(
-        &socket,
-        &["display-message", "-p", "-t", &target, "#{pane_id}"],
-    )?;
+    let pane = tmux_out(&socket, &["display-message", "-p", "-t", &target, "#{pane_id}"])?;
     let mut c = Control::attach(&socket, &target)?;
     let prefix = format!("%output {pane} ");
     let load0 = loadavg();

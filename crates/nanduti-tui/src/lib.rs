@@ -77,10 +77,11 @@ fn external(ext: &External, paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-fn drain(rx: &Receiver<Value>, app: &mut App) {
+/// Apply pushed events; false when there were none.
+fn drain(rx: &Receiver<Value>, app: &mut App) -> bool {
     let mut evs: Vec<Value> = rx.try_iter().collect();
     if evs.is_empty() {
-        return;
+        return false;
     }
     if evs.len() > 8 {
         let focus = evs.iter().rev().find(|e| e["event"] == "focus").cloned();
@@ -89,7 +90,7 @@ fn drain(rx: &Receiver<Value>, app: &mut App) {
         if let Some(ev) = focus {
             app.on_event(&ev);
         }
-        return;
+        return true;
     }
     for ev in evs.drain(..) {
         if ev["event"] == "disconnected" {
@@ -98,6 +99,32 @@ fn drain(rx: &Receiver<Value>, app: &mut App) {
         }
         app.on_event(&ev);
     }
+    true
+}
+
+/// Longest wait for terminal input; bounds how late a pushed daemon event shows.
+const EVENT_TICK: Duration = Duration::from_millis(50);
+const STATS_EVERY: Duration = Duration::from_secs(3);
+const PREVIEW_EVERY: Duration = Duration::from_secs(1);
+
+/// Apply every queued terminal event, so a key repeat burst draws once.
+fn keys(app: &mut App) -> Result<(), String> {
+    loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => app.key(k),
+            Ok(_) => {}
+            Err(e) => return Err(format!("read the terminal: {e}")),
+        }
+        if app.pending.is_some() || app.quit || !matches!(event::poll(Duration::ZERO), Ok(true)) {
+            return Ok(());
+        }
+    }
+}
+
+fn preview_changed(app: &mut App, force: bool) -> bool {
+    let before = (app.preview.clone(), app.preview_prompt.clone());
+    app.refresh_preview(force);
+    (app.preview != before.0) || (app.preview_prompt != before.1)
 }
 
 pub fn run(paths: &Paths) -> Result<(), String> {
@@ -113,33 +140,45 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     let mut term = ratatui::init();
     let mut stats_at = Instant::now();
     let mut preview_at = Instant::now();
+    let mut dirty = true;
     let res = loop {
-        let mut pane_box = (0, 0);
-        if let Err(e) = term.draw(|f| {
-            view::draw(f, &app);
-            pane_box = view::preview_box(f.area(), app.split);
-        }) {
-            break Err(format!("draw: {e}"));
+        if dirty {
+            dirty = false;
+            let mut pane_box = (0, 0);
+            if let Err(e) = term.draw(|f| {
+                view::draw(f, &app);
+                pane_box = view::preview_box(f.area(), app.split);
+            }) {
+                break Err(format!("draw: {e}"));
+            }
+            app.publish_pane_size(pane_box);
         }
-        app.publish_pane_size(pane_box);
-        match event::poll(Duration::from_millis(100)) {
-            Ok(true) => match event::read() {
-                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => app.key(k),
-                Ok(_) => {}
-                Err(e) => break Err(format!("read the terminal: {e}")),
-            },
+        if std::mem::take(&mut app.preview_due) && preview_changed(&mut app, false) {
+            dirty = true;
+            continue;
+        }
+        match event::poll(EVENT_TICK) {
+            Ok(true) => {
+                if let Err(e) = keys(&mut app) {
+                    break Err(e);
+                }
+                dirty = true;
+            }
             Ok(false) => {}
             Err(e) => break Err(format!("poll the terminal: {e}")),
         }
-        drain(&rx, &mut app);
-        if stats_at.elapsed() > Duration::from_secs(3) {
+        dirty = drain(&rx, &mut app) || dirty;
+        dirty = app.stale_in().is_some_and(|d| d.is_zero()) || dirty;
+        if stats_at.elapsed() >= STATS_EVERY {
             stats_at = Instant::now();
+            let before = app.stats.clone();
             app.refresh_stats();
+            dirty = app.stats != before || dirty;
         }
-        if preview_at.elapsed() > Duration::from_secs(1) {
+        if preview_at.elapsed() >= PREVIEW_EVERY {
             preview_at = Instant::now();
             if app.selected().is_some_and(|s| s.running) {
-                app.refresh_preview(true);
+                dirty = preview_changed(&mut app, true) || dirty;
             }
         }
         if let Some(ext) = app.pending.take() {
@@ -160,6 +199,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             }
             app.refresh();
             app.refresh_preview(true);
+            dirty = true;
         }
         if app.quit {
             break Ok(());

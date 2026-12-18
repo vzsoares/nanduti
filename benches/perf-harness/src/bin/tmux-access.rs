@@ -19,8 +19,8 @@
 //! pipe-pane helpers.
 
 use perf_harness::{
-    checked_socket, loadavg, own_cpu_secs, parse_cputime, ps_cpu_secs, server_pid, summarize, tmux,
-    tmux_out, Args, Control,
+    checked_socket, loadavg, own_cpu_secs, parse_cputime, ps_cpu_secs, server_pid, summarize, tmux, tmux_out, Args,
+    Control,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -90,9 +90,8 @@ fn run() -> Result<(), String> {
     let secs = Duration::from_secs_f64(a.num_or("--secs", 10.0));
     let names: Vec<String> = (0..sessions).map(|i| format!("lg_{i}")).collect();
     for n in &names {
-        tmux_out(&socket, &["has-session", "-t", n]).map_err(|_| {
-            format!("missing session {n}: run scripts/perf/loadgen.sh up {sessions}")
-        })?;
+        tmux_out(&socket, &["has-session", "-t", n])
+            .map_err(|_| format!("missing session {n}: run scripts/perf/loadgen.sh up {sessions}"))?;
     }
     let spid = server_pid(&socket)?;
     let load = loadavg();
@@ -142,13 +141,7 @@ fn none_mode(spid: u32, secs: Duration) -> Outcome {
     }
 }
 
-fn fork_mode(
-    socket: &str,
-    spid: u32,
-    names: &[String],
-    rounds: usize,
-    interval: Duration,
-) -> Result<Outcome, String> {
+fn fork_mode(socket: &str, spid: u32, names: &[String], rounds: usize, interval: Duration) -> Result<Outcome, String> {
     let meter = Meter::start(spid);
     let mut lat = Vec::new();
     let mut bytes = 0u64;
@@ -192,10 +185,7 @@ fn control_mode(
         let round = Instant::now();
         for n in names {
             let t = Instant::now();
-            let body = c.command(
-                &format!("capture-pane -p -e -t {n}"),
-                Duration::from_secs(10),
-            )?;
+            let body = c.command(&format!("capture-pane -p -e -t {n}"), Duration::from_secs(10))?;
             lat.push(t.elapsed().as_secs_f64() * 1e3);
             bytes += body.iter().map(|l| l.len() as u64 + 1).sum::<u64>();
         }
@@ -211,12 +201,7 @@ fn control_mode(
     })
 }
 
-fn events_mode(
-    socket: &str,
-    spid: u32,
-    names: &[String],
-    secs: Duration,
-) -> Result<Outcome, String> {
+fn events_mode(socket: &str, spid: u32, names: &[String], secs: Duration) -> Result<Outcome, String> {
     let mut clients = Vec::new();
     for n in names {
         clients.push(Control::attach(socket, n)?);
@@ -259,13 +244,7 @@ fn pipe_mode(socket: &str, spid: u32, names: &[String], secs: Duration) -> Resul
         let f = dir.join(format!("{i}.log"));
         tmux_out(
             socket,
-            &[
-                "pipe-pane",
-                "-O",
-                "-t",
-                n,
-                &format!("cat >> '{}'", f.display()),
-            ],
+            &["pipe-pane", "-O", "-t", n, &format!("cat >> '{}'", f.display())],
         )?;
     }
     let meter = Meter::start(spid);
@@ -304,8 +283,7 @@ fn helper_cpu(spid: u32) -> f64 {
             let ppid: u32 = f.next()?.parse().ok()?;
             let time = f.next()?;
             let comm = f.next()?;
-            (ppid == spid && (comm.ends_with("sh") || comm.ends_with("cat")))
-                .then(|| parse_cputime(time))
+            (ppid == spid && (comm.ends_with("sh") || comm.ends_with("cat"))).then(|| parse_cputime(time))
         })
         .sum()
 }

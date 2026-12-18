@@ -38,9 +38,7 @@ pub fn tmux_out(socket: &str, args: &[&str]) -> Result<String, String> {
 
 pub fn server_pid(socket: &str) -> Result<u32, String> {
     let s = tmux_out(socket, &["display-message", "-p", "#{pid}"])?;
-    s.trim()
-        .parse()
-        .map_err(|e| format!("server pid {s:?}: {e}"))
+    s.trim().parse().map_err(|e| format!("server pid {s:?}: {e}"))
 }
 
 /// CPU seconds of a PID from `ps -o time=` (10 ms resolution).
@@ -164,6 +162,27 @@ pub struct Control {
     pub rx: Receiver<Line>,
 }
 
+/// Send each line, stamped on arrival. tmux can split a UTF-8 character
+/// across two `%output` lines, so a line need not be valid UTF-8.
+fn forward_lines(mut r: impl BufRead, tx: &mpsc::Sender<Line>) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let at = Instant::now();
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        if tx.send(Line { at, text }).is_err() {
+            return;
+        }
+    }
+}
+
 impl Control {
     pub fn attach(socket: &str, target: &str) -> Result<Self, String> {
         let mut child = tmux(socket)
@@ -176,20 +195,7 @@ impl Control {
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(text) = line else { break };
-                if tx
-                    .send(Line {
-                        at: Instant::now(),
-                        text,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        thread::spawn(move || forward_lines(BufReader::new(stdout), &tx));
         let mut c = Control { child, stdin, rx };
         c.drain(Duration::from_millis(50));
         Ok(c)
@@ -201,9 +207,7 @@ impl Control {
 
     pub fn send(&mut self, cmd: &str) -> Result<(), String> {
         writeln!(self.stdin, "{cmd}").map_err(|e| format!("control write: {e}"))?;
-        self.stdin
-            .flush()
-            .map_err(|e| format!("control flush: {e}"))
+        self.stdin.flush().map_err(|e| format!("control flush: {e}"))
     }
 
     /// Runs one command and returns its output block (between %begin and %end).
@@ -282,6 +286,15 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_utf8_does_not_stop_the_reader() {
+        let (tx, rx) = mpsc::channel();
+        forward_lines(&b"%output %1 \xf0\x9f\n%output %1 \xac\xb9\n%output %1 ok\n"[..], &tx);
+        let got: Vec<String> = rx.try_iter().map(|l| l.text).collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[2], "%output %1 ok");
+    }
 
     #[test]
     fn cputime_formats() {

@@ -286,12 +286,33 @@ pub fn agent_command(files: &Files, plan: &Plan) -> Result<String> {
     Ok(cmd)
 }
 
+/// The values of the `agent_priority` setting; the first is the default.
+pub const PRIORITIES: &[&str] = &["nice", "utility", "background", "off"];
+
+/// The exec prefix that runs an agent tree at `level`. The tmux server and
+/// the manager keep normal priority, so the UI stays responsive under agent load.
+pub fn priority_prefix(level: &str) -> &'static str {
+    match level {
+        "off" => "",
+        #[cfg(target_os = "macos")]
+        "utility" => "/usr/sbin/taskpolicy -c utility ",
+        #[cfg(target_os = "macos")]
+        "background" => "/usr/sbin/taskpolicy -b ",
+        #[cfg(not(target_os = "macos"))]
+        "utility" => "nice -n 19 ",
+        #[cfg(not(target_os = "macos"))]
+        "background" => "chrt --idle 0 ",
+        _ => "nice -n 10 ",
+    }
+}
+
 /// Wrap the command so the agent's pid lands in `<id>.agent` and `ended`
-/// is appended when it exits.
-pub fn wrap_agent(files: &Files, id: &str, launch: i64, command: &str) -> String {
+/// is appended when it exits. The prefixes exec, so the pid stays the agent's.
+pub fn wrap_agent(files: &Files, id: &str, launch: i64, priority: &str, command: &str) -> String {
     let agent = sh_quote(&files.agent_file(id).to_string_lossy());
+    let prefix = priority_prefix(priority);
     let inner = format!(
-        "export AGENT_MANAGER_AGENT_PID=$$; printf '%s %s %s\\n' \"$$\" {launch} \"$(tty)\" > {agent}; exec {command}"
+        "export AGENT_MANAGER_AGENT_PID=$$; printf '%s %s %s\\n' \"$$\" {launch} \"$(tty)\" > {agent}; exec {prefix}{command}"
     );
     format!("sh -c {}; printf 'ended\\n' >> {agent}", sh_quote(&inner))
 }
@@ -391,6 +412,37 @@ mod tests {
         );
         let mcp: serde_json::Value = serde_json::from_slice(&fs::read(files.mcp_file()).unwrap()).unwrap();
         assert_eq!(mcp["mcpServers"]["agent-manager"]["args"][0], "mcp");
+    }
+
+    #[test]
+    fn wrapped_agent_keeps_its_pid_at_lower_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files {
+            hooks_dir: dir.path(),
+            exe: Path::new("/bin/nanduti"),
+        };
+        let out = dir.path().join("out");
+        let probe = format!(
+            "sh -c {}",
+            sh_quote(&format!("ps -o pid=,nice= -p $$ > {}", out.display()))
+        );
+        for (level, want) in [("nice", 10), ("off", 0)] {
+            let wrapped = wrap_agent(&files, "x", 7, level, &probe);
+            let st = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&wrapped)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            let got = fs::read_to_string(&out).unwrap();
+            let mut f = got.split_whitespace();
+            let (pid, nice) = (f.next().unwrap(), f.next().unwrap());
+            let agent = fs::read_to_string(files.agent_file("x")).unwrap();
+            assert_eq!(agent.split_whitespace().next(), Some(pid), "{level}");
+            assert!(agent.ends_with("ended\n"), "{level}");
+            assert_eq!(nice.parse::<i32>().unwrap(), want, "{level}");
+        }
+        assert_eq!(priority_prefix(PRIORITIES[0]), priority_prefix("anything else"));
     }
 
     #[test]
