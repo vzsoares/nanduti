@@ -1,1 +1,644 @@
+//! The nanduti daemon. It owns the store and one tmux control client, learns
+//! status from hook files through file events, and serves CLI, MCP and TUI
+//! clients over a Unix socket. Steady state starts no child processes.
 
+mod delivery;
+mod mcp;
+mod ops;
+mod ops_more;
+mod upstream;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use nanduti_core::launch::{self, Files};
+use nanduti_core::paths::Paths;
+use nanduti_core::rpc::{Request, RpcError, RpcResult, reply_line};
+use nanduti_core::store::{self, Session, Store, now_ns};
+use nanduti_core::tmux::{self, Control, Server};
+use notify::{RecursiveMode, Watcher};
+use serde_json::{Value, json};
+
+pub use upstream::import_upstream;
+
+const HEARTBEAT_KEY: &str = "poller_heartbeat";
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+const PRUNE_EVERY: Duration = Duration::from_secs(600);
+const INBOX_RETENTION: Duration = Duration::from_secs(24 * 3600);
+const PANE_POLL: Duration = Duration::from_secs(2);
+/// Setting naming agent-manager's hooks dir, watched for adopted sessions.
+pub const ADOPTED_HOOKS_KEY: &str = "nanduti_adopted_hooks_dir";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pane {
+    pub pid: i32,
+    pub path: String,
+}
+
+pub(crate) enum Kick {
+    Tmux(tmux::Event),
+    HookFile(PathBuf),
+    Deliver(String),
+}
+
+/// Pane-rule state for tools without hooks.
+#[derive(Debug, Clone, Default)]
+struct Activity {
+    hash: u64,
+    quiet: u32,
+}
+
+pub struct Daemon {
+    pub paths: Paths,
+    pub exe: PathBuf,
+    hooks: PathBuf,
+    store: Mutex<Store>,
+    server: Server,
+    ctl: RwLock<Option<Arc<Control>>>,
+    panes: Mutex<HashMap<String, Pane>>,
+    subs: Mutex<Vec<Sender<Value>>>,
+    delivering: Mutex<HashSet<String>>,
+    spawn_lock: Mutex<()>,
+    activity: Mutex<HashMap<String, Activity>>,
+    kick: Mutex<Option<Sender<Kick>>>,
+    started: Instant,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Daemon {
+    pub fn new(paths: Paths, exe: PathBuf) -> Result<Arc<Daemon>> {
+        for dir in [paths.home.clone(), paths.hooks_dir(), paths.home.join("tmp")] {
+            fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let store = Store::open(&paths.db()).context("open store")?;
+        for f in ["state.db", "state.db-wal", "state.db-shm"] {
+            let _ = fs::set_permissions(paths.home.join(f), fs::Permissions::from_mode(0o600));
+        }
+        let server = Server {
+            socket: paths.socket_name.clone(),
+        };
+        Ok(Arc::new(Daemon {
+            hooks: paths.hooks_dir(),
+            paths,
+            exe,
+            store: Mutex::new(store),
+            server,
+            ctl: RwLock::new(None),
+            panes: Mutex::new(HashMap::new()),
+            subs: Mutex::new(Vec::new()),
+            delivering: Mutex::new(HashSet::new()),
+            spawn_lock: Mutex::new(()),
+            activity: Mutex::new(HashMap::new()),
+            kick: Mutex::new(None),
+            started: Instant::now(),
+        }))
+    }
+
+    pub fn store(&self) -> MutexGuard<'_, Store> {
+        lock(&self.store)
+    }
+
+    pub fn files(&self) -> Files<'_> {
+        Files {
+            hooks_dir: &self.hooks,
+            exe: &self.exe,
+        }
+    }
+
+    pub fn socket_name(&self) -> &str {
+        &self.server.socket
+    }
+
+    pub(crate) fn ctl(&self) -> RpcResult<Arc<Control>> {
+        if let Some(c) = self.ctl.read().unwrap_or_else(|p| p.into_inner()).as_ref()
+            && c.alive()
+        {
+            return Ok(Arc::clone(c));
+        }
+        self.reconnect().map_err(RpcError::from)
+    }
+
+    fn reconnect(&self) -> Result<Arc<Control>> {
+        let mut slot = self.ctl.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = slot.as_ref()
+            && c.alive()
+        {
+            return Ok(Arc::clone(c));
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctl = Arc::new(Control::connect(&self.server, tx)?);
+        let kick = lock(&self.kick).clone();
+        thread::spawn(move || {
+            for ev in rx {
+                let Some(k) = kick.as_ref() else { break };
+                if k.send(Kick::Tmux(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        setup_server(&ctl);
+        *slot = Some(Arc::clone(&ctl));
+        Ok(ctl)
+    }
+
+    pub(crate) fn tmux(&self, words: &[&str]) -> RpcResult<Vec<String>> {
+        self.ctl()?.run(words).map_err(RpcError::from)
+    }
+
+    /// Refresh the pane map from tmux; returns it.
+    pub(crate) fn refresh_panes(&self) -> RpcResult<HashMap<String, Pane>> {
+        let lines = self.tmux(&[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{window_index}",
+        ])?;
+        let mut first_window: HashMap<String, (i64, Pane)> = HashMap::new();
+        for l in lines {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 5 || f[1] != "0" {
+                continue;
+            }
+            let Some(id) = f[0].strip_prefix(tmux::SESSION_PREFIX) else {
+                continue;
+            };
+            let win: i64 = f[4].parse().unwrap_or(i64::MAX);
+            let pane = Pane {
+                pid: f[2].parse().unwrap_or(0),
+                path: f[3].to_string(),
+            };
+            match first_window.get(id) {
+                Some((w, _)) if *w <= win => {}
+                _ => {
+                    first_window.insert(id.to_string(), (win, pane));
+                }
+            }
+        }
+        let map: HashMap<String, Pane> = first_window.into_iter().map(|(k, (_, p))| (k, p)).collect();
+        *lock(&self.panes) = map.clone();
+        Ok(map)
+    }
+
+    pub(crate) fn panes(&self) -> HashMap<String, Pane> {
+        lock(&self.panes).clone()
+    }
+
+    pub(crate) fn running(&self, id: &str) -> bool {
+        lock(&self.panes).contains_key(id)
+    }
+
+    pub(crate) fn target(id: &str) -> String {
+        format!("{}:^.0", tmux::session_name(id))
+    }
+
+    /// Broadcast an event to subscribers.
+    pub(crate) fn emit(&self, ev: Value) {
+        lock(&self.subs).retain(|s| s.send(ev.clone()).is_ok());
+    }
+
+    pub(crate) fn changed(&self, id: &str) {
+        self.emit(json!({ "event": "changed", "id": id }));
+    }
+
+    pub(crate) fn kick(&self, k: Kick) {
+        if let Some(tx) = lock(&self.kick).as_ref() {
+            let _ = tx.send(k);
+        }
+    }
+
+    /// Whether the agent process in the pane is alive, per `<id>.agent`.
+    pub(crate) fn agent_alive(&self, s: &Session) -> bool {
+        let file = self.agent_file_for(s);
+        let Ok(text) = fs::read_to_string(file) else {
+            // No record (an adopted or old session): trust the pane.
+            return self.running(&s.id);
+        };
+        let mut lines = text.lines();
+        let pid: i32 = lines
+            .next()
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0);
+        let ended = lines.any(|l| l.trim() == "ended");
+        !ended && nanduti_core::sysstat::alive(pid)
+    }
+
+    fn agent_file_for(&self, s: &Session) -> PathBuf {
+        let own = self.files().agent_file(&s.id);
+        if own.exists() {
+            return own;
+        }
+        match self.adopted_hooks_dir() {
+            Some(dir) => dir.join(format!("{}.agent", s.id)),
+            None => own,
+        }
+    }
+
+    pub(crate) fn adopted_hooks_dir(&self) -> Option<PathBuf> {
+        self.store()
+            .setting(ADOPTED_HOOKS_KEY)
+            .ok()
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Set a status and tell subscribers; returns whether it changed.
+    pub(crate) fn set_status(&self, id: &str, status: &str) -> bool {
+        let changed = self.store().set_status(id, status).unwrap_or(false);
+        if changed {
+            self.emit(json!({ "event": "status", "id": id, "status": status }));
+        }
+        changed
+    }
+
+    /// Re-derive a session's status from its pane, agent record and hook file.
+    pub(crate) fn reconcile(&self, s: &Session) {
+        if s.archived {
+            return;
+        }
+        if !self.running(&s.id) {
+            if s.status != "dead" {
+                self.set_status(&s.id, "dead");
+            }
+            return;
+        }
+        if s.is_terminal() || s.tool == "terminal" {
+            if s.status != "idle" {
+                self.set_status(&s.id, "idle");
+            }
+            return;
+        }
+        if !self.agent_alive(s) {
+            if s.status != "dead" && s.status != "starting" {
+                self.set_status(&s.id, "dead");
+            }
+            return;
+        }
+        let tool = launch::tool(&s.tool);
+        if tool.as_ref().is_some_and(|t| t.hooks) {
+            let file = self.status_file_for(s);
+            if let Ok(raw) = fs::read_to_string(&file)
+                && let Some(st) = launch::hook_status(&raw)
+            {
+                self.apply_hook_status(s, st);
+            }
+        }
+    }
+
+    pub(crate) fn status_file_for(&self, s: &Session) -> PathBuf {
+        let own = self.files().status_file(&s.id);
+        if own.exists() {
+            return own;
+        }
+        match self.adopted_hooks_dir() {
+            Some(dir) if dir.join(format!("{}.status", s.id)).exists() => dir.join(format!("{}.status", s.id)),
+            _ => own,
+        }
+    }
+
+    fn apply_hook_status(&self, s: &Session, raw: &str) {
+        let now = now_ns();
+        let status = match raw {
+            "submitted" | "working" => {
+                let _ = self.store().confirm_submitted(&s.id);
+                "working"
+            }
+            other => other,
+        };
+        let rest = launch::DELIVERABLE.contains(&status) || status == "errored";
+        if rest {
+            let _ = self.store().retire_submitted(&s.id, now);
+        }
+        // Finished and seen by the user reads as idle.
+        let status = if status == "finished" && s.acked {
+            "idle"
+        } else {
+            status
+        };
+        self.set_status(&s.id, status);
+        if rest {
+            if !s.after_turn.is_empty() && status != "waiting" {
+                ops::run_after_turn(self, &s.id);
+                return;
+            }
+            self.kick(Kick::Deliver(s.id.clone()));
+        }
+    }
+
+    fn on_hook_file(&self, path: &Path) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let Some((id, ext)) = name.split_once('.') else { return };
+        if ext != "status" && ext != "agent" {
+            return;
+        }
+        let Ok(Some(s)) = self.store().session(id) else { return };
+        if s.archived {
+            return;
+        }
+        if ext == "agent" {
+            self.reconcile(&s);
+            return;
+        }
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                if let Some(st) = launch::hook_status(&raw) {
+                    self.apply_hook_status(&s, st);
+                }
+            }
+            Err(_) => self.reconcile(&s),
+        }
+    }
+
+    fn on_sessions_changed(&self) {
+        if self.refresh_panes().is_err() {
+            return;
+        }
+        let rows = self.store().sessions(false).unwrap_or_default();
+        for s in rows {
+            let running = self.running(&s.id);
+            if !running && s.status != "dead" {
+                self.set_status(&s.id, "dead");
+                self.changed(&s.id);
+            }
+        }
+        self.emit(json!({ "event": "sessions" }));
+    }
+
+    fn heartbeat(&self) {
+        let _ = self.store().set_setting(HEARTBEAT_KEY, &now_ns().to_string());
+        let _ = self.store().set_setting("poller_socket", &self.server.socket);
+    }
+
+    /// Pane-rule status for tools without hooks: output that moves is work,
+    /// a quiet pane is the end of a turn.
+    fn poll_pane_tools(&self) -> bool {
+        let rows: Vec<Session> = self
+            .store()
+            .sessions(false)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| {
+                !s.is_terminal()
+                    && launch::tool(&s.tool).is_some_and(|t| !t.hooks && !t.command.is_empty())
+                    && self.running(&s.id)
+            })
+            .collect();
+        for s in &rows {
+            if !self.agent_alive(s) {
+                self.reconcile(s);
+                continue;
+            }
+            let Ok(lines) = self.tmux(&["capture-pane", "-p", "-t", &Daemon::target(&s.id)]) else {
+                continue;
+            };
+            let text = lines.join("\n");
+            let hash = fnv(text.trim_end());
+            let mut acts = lock(&self.activity);
+            let a = acts.entry(s.id.clone()).or_default();
+            if a.hash != hash {
+                a.hash = hash;
+                a.quiet = 0;
+                drop(acts);
+                if !text.trim().is_empty() && s.status != "working" {
+                    self.set_status(&s.id, "working");
+                }
+            } else {
+                a.quiet += 1;
+                let quiet = a.quiet;
+                drop(acts);
+                if quiet >= 2 && (s.status == "working" || s.status == "starting") {
+                    let st = launch::tool(&s.tool).map(|t| t.default_status).unwrap_or("finished");
+                    let fresh = Session {
+                        status: s.status.clone(),
+                        ..s.clone()
+                    };
+                    self.apply_hook_status(&fresh, st);
+                }
+            }
+        }
+        !rows.is_empty()
+    }
+}
+
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Server-wide options and keys, set once per control connection.
+fn setup_server(ctl: &Control) {
+    let cmds: &[&[&str]] = &[
+        &["set-option", "-q", "-s", "extended-keys", "on"],
+        &["set-option", "-q", "-s", "extended-keys-format", "csi-u"],
+        &["set-window-option", "-g", "pane-base-index", "0"],
+        &["set-option", "-g", "status-right", " ctrl+q: back to nanduti "],
+        &["set-option", "-g", "status-style", "bg=colour236,fg=colour249"],
+        &[
+            "bind-key",
+            "-n",
+            "C-q",
+            "if-shell",
+            "-F",
+            "#{m:am_*,#{session_name}}",
+            "detach-client",
+            "send-keys C-q",
+        ],
+        &["bind-key", "-T", "prefix", "d", "detach-client"],
+    ];
+    for c in cmds {
+        let _ = ctl.run(c);
+    }
+}
+
+/// Hold the single-instance lock for the daemon's lifetime.
+fn single_instance(paths: &Paths) -> Result<fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.home.join("daemon.lock"))?;
+    // SAFETY: flock on an owned, open descriptor.
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if r != 0 {
+        return Err(anyhow!(
+            "another nanduti daemon is already running for {}",
+            paths.home.display()
+        ));
+    }
+    Ok(f)
+}
+
+/// Run the daemon until the socket listener fails.
+pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
+    fs::create_dir_all(&paths.home)?;
+    let _lock = single_instance(&paths)?;
+    let d = Daemon::new(paths, exe)?;
+    let (tx, rx) = mpsc::channel();
+    *lock(&d.kick) = Some(tx.clone());
+    d.reconnect().context("connect to tmux")?;
+    d.on_sessions_changed();
+    for s in d.store().sessions(false).unwrap_or_default() {
+        d.reconcile(&s);
+    }
+    d.heartbeat();
+
+    let watch_tx = tx.clone();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            for p in ev.paths {
+                let _ = watch_tx.send(Kick::HookFile(p));
+            }
+        }
+    })?;
+    watcher.watch(&d.paths.hooks_dir(), RecursiveMode::NonRecursive)?;
+    if let Some(dir) = d.adopted_hooks_dir()
+        && dir.is_dir()
+    {
+        watcher.watch(&dir, RecursiveMode::NonRecursive)?;
+    }
+
+    let sock = d.paths.daemon_socket();
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+    let accept = Arc::clone(&d);
+    thread::Builder::new().name("accept".into()).spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let d = Arc::clone(&accept);
+            let _ = thread::Builder::new()
+                .name("conn".into())
+                .spawn(move || serve(&d, conn));
+        }
+    })?;
+    // Messages queued while no daemon ran.
+    for id in d.store().sessions_with_mail().unwrap_or_default() {
+        d.kick(Kick::Deliver(id));
+    }
+    eprintln!(
+        "nanduti daemon ready on {} (tmux -L {})",
+        sock.display(),
+        d.socket_name()
+    );
+    main_loop(&d, rx);
+    drop(watcher);
+    Ok(())
+}
+
+fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
+    let mut last_beat = Instant::now();
+    let mut last_prune = Instant::now() - PRUNE_EVERY;
+    let mut pane_tools = true;
+    loop {
+        let wait = if pane_tools { PANE_POLL } else { HEARTBEAT_EVERY };
+        match rx.recv_timeout(wait) {
+            Ok(Kick::Tmux(tmux::Event::SessionsChanged | tmux::Event::WindowClosed(_))) => d.on_sessions_changed(),
+            Ok(Kick::Tmux(tmux::Event::Exited)) => {
+                thread::sleep(Duration::from_millis(500));
+                if d.reconnect().is_ok() {
+                    d.on_sessions_changed();
+                }
+            }
+            Ok(Kick::HookFile(p)) => d.on_hook_file(&p),
+            Ok(Kick::Deliver(id)) => delivery::try_deliver(d, &id),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if pane_tools {
+            pane_tools = d.poll_pane_tools();
+        }
+        if last_beat.elapsed() >= HEARTBEAT_EVERY {
+            last_beat = Instant::now();
+            d.heartbeat();
+            pane_tools = d.poll_pane_tools();
+            delivery::retry_held(d);
+        }
+        if last_prune.elapsed() >= PRUNE_EVERY {
+            last_prune = Instant::now();
+            let cutoff = now_ns() - store::ns(INBOX_RETENTION);
+            let _ = d.store().prune_inbox(cutoff);
+        }
+    }
+}
+
+fn serve(d: &Arc<Daemon>, conn: UnixStream) {
+    let Ok(write) = conn.try_clone() else { return };
+    let mut write = write;
+    let reader = BufReader::new(conn);
+    for line in reader.lines() {
+        let Ok(line) = line else { return };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = write.write_all(reply_line(&Err(RpcError::new(format!("bad request: {e}")))).as_bytes());
+                continue;
+            }
+        };
+        if req.method == "subscribe" {
+            subscribe(d, write);
+            return;
+        }
+        let res = dispatch(d, &req);
+        if write.write_all(reply_line(&res).as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+fn subscribe(d: &Arc<Daemon>, mut write: UnixStream) {
+    let (tx, rx) = mpsc::channel();
+    lock(&d.subs).push(tx);
+    if write
+        .write_all(reply_line(&Ok(json!({ "subscribed": true }))).as_bytes())
+        .is_err()
+    {
+        return;
+    }
+    for ev in rx {
+        let mut line = ev.to_string();
+        line.push('\n');
+        if write.write_all(line.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+pub(crate) fn subscribe_internal(d: &Daemon) -> Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    lock(&d.subs).push(tx);
+    rx
+}
+
+fn dispatch(d: &Arc<Daemon>, req: &Request) -> RpcResult {
+    let ctx = ops::Ctx::new(d, req)?;
+    let p = &req.params;
+    match req.method.as_str() {
+        "ping" => Ok(json!({ "pong": true, "uptime_s": d.started.elapsed().as_secs(), "pid": std::process::id() })),
+        "tool" => mcp::call(d, &ctx, p),
+        "instructions" => Ok(json!({ "proactive": ops::proactive(d) })),
+        "upstream_import" => upstream::import_rpc(d, p),
+        m => ops::cli(d, &ctx, m, p),
+    }
+}

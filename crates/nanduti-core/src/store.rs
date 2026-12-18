@@ -179,6 +179,7 @@ pub struct Session {
     pub effort: String,
     pub environment: String,
     pub after_turn: String,
+    pub after_turn_at: i64,
     pub spawned_by: String,
     pub sort_order: i64,
     pub kind: String,
@@ -187,21 +188,22 @@ pub struct Session {
 }
 
 impl Session {
+    /// Terminals are rows of the shell tool; `kind` marks nanduti-made ones.
     pub fn is_terminal(&self) -> bool {
-        self.kind == KIND_TERMINAL
+        self.kind == KIND_TERMINAL || self.tool == KIND_TERMINAL
     }
 }
 
 const SESSION_COLS: &str = "id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
 agent_session_id, retired_agent_session_id, released_agent_session_id, agent_launched_at, worktree_repo, \
 worktree_branch, parent_id, launch_prompt, last_prompt, tmux_socket, model, effort, environment, after_turn, \
-spawned_by, sort_order, kind, agent_pid, opened_without_session";
+spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at";
 
 /// Same columns with the large text fields blanked, for list views.
 const SESSION_COLS_LIGHT: &str = "id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
 agent_session_id, retired_agent_session_id, released_agent_session_id, agent_launched_at, worktree_repo, \
 worktree_branch, parent_id, '', substr(last_prompt, 1, 200), tmux_socket, model, effort, environment, after_turn, \
-spawned_by, sort_order, kind, agent_pid, opened_without_session";
+spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at";
 
 fn session_row(r: &Row) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -234,6 +236,7 @@ fn session_row(r: &Row) -> rusqlite::Result<Session> {
         kind: r.get(26)?,
         agent_pid: r.get(27)?,
         opened_without_session: r.get::<_, i64>(28)? != 0,
+        after_turn_at: decode_time(r.get(29)?),
     })
 }
 
@@ -262,21 +265,24 @@ pub struct InboxMessage {
     pub claimed_at: i64,
     pub delivered_at: i64,
     pub dropped_at: i64,
+    pub unsubmitted_at: i64,
     pub submitted_at: i64,
     pub read_at: i64,
 }
 
 impl InboxMessage {
-    /// queued, held, delivered, dropped or answered.
+    /// The stored state; `held` is decided by the caller from the target.
     pub fn status(&self) -> &'static str {
-        if self.dropped_at > 0 {
+        if self.unsubmitted_at > 0 {
+            "unsubmitted"
+        } else if self.dropped_at > 0 {
             "dropped"
         } else if self.read_at > 0 {
             "answered"
+        } else if self.submitted_at > 0 {
+            "submitted"
         } else if self.delivered_at > 0 {
             "delivered"
-        } else if self.claimed_at > 0 {
-            "held"
         } else {
             "queued"
         }
@@ -295,12 +301,13 @@ fn inbox_row(r: &Row) -> rusqlite::Result<InboxMessage> {
         claimed_at: r.get(7)?,
         delivered_at: r.get(8)?,
         dropped_at: r.get(9)?,
-        submitted_at: r.get(10)?,
-        read_at: r.get(11)?,
+        unsubmitted_at: r.get(10)?,
+        submitted_at: r.get(11)?,
+        read_at: r.get(12)?,
     })
 }
 
-const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, submitted_at, read_at";
+const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at";
 
 #[derive(Debug, Clone, Copy)]
 pub struct InboxLimits {
@@ -348,6 +355,10 @@ pub struct Store {
     pub conn: Connection,
 }
 
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
 pub fn not_found(what: &str, id: &str) -> RpcError {
     RpcError::new(format!("no {what} {id}"))
 }
@@ -386,11 +397,14 @@ impl Store {
     // ---- sessions ----
 
     pub fn insert_session(&self, s: &Session) -> rusqlite::Result<()> {
-        let order: i64 = self
-            .conn
-            .query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM sessions", [], |r| {
-                r.get(0)
-            })?;
+        let order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM sessions WHERE group_name = ?1 AND parent_id = ?2",
+            params![s.group, s.parent_id],
+            |r| r.get(0),
+        )?;
+        if !s.group.is_empty() {
+            self.ensure_group(&s.group)?;
+        }
         self.conn.execute(
             "INSERT INTO sessions (id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
              agent_session_id, agent_launched_at, worktree_repo, worktree_branch, parent_id, launch_prompt, tmux_socket, \
@@ -425,9 +439,11 @@ impl Store {
     /// Sessions, not archived unless asked. Large text columns stay out.
     pub fn sessions(&self, include_archived: bool) -> rusqlite::Result<Vec<Session>> {
         let sql = if include_archived {
-            format!("SELECT {SESSION_COLS_LIGHT} FROM sessions ORDER BY archived, sort_order, created_at")
+            format!("SELECT {SESSION_COLS_LIGHT} FROM sessions ORDER BY group_name, sort_order, created_at")
         } else {
-            format!("SELECT {SESSION_COLS_LIGHT} FROM sessions WHERE archived = 0 ORDER BY sort_order, created_at")
+            format!(
+                "SELECT {SESSION_COLS_LIGHT} FROM sessions WHERE archived = 0 ORDER BY group_name, sort_order, created_at"
+            )
         };
         let mut st = self.conn.prepare_cached(&sql)?;
         st.query_map([], session_row)?.collect()
@@ -445,6 +461,14 @@ impl Store {
     pub fn session(&self, id: &str) -> rusqlite::Result<Option<Session>> {
         let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1");
         self.conn.query_row(&sql, [id], session_row).optional()
+    }
+
+    pub fn snapshot(&self, id: &str) -> rusqlite::Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT snapshot FROM sessions WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default())
     }
 
     pub fn require_session(&self, id: &str) -> RpcResult<Session> {
@@ -520,7 +544,7 @@ impl Store {
     /// Live (not archived) sessions with this name in this group.
     pub fn live_named(&self, name: &str, group: &str) -> rusqlite::Result<Vec<String>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id FROM sessions WHERE name = ?1 AND group_name = ?2 AND archived = 0 AND status != 'dead' AND kind = ''",
+            "SELECT id FROM sessions WHERE name = ?1 AND group_name = ?2 AND archived = 0 AND status != 'dead' AND kind = '' AND tool != 'terminal'",
         )?;
         st.query_map(params![name, group], |r| r.get(0))?.collect()
     }
@@ -590,21 +614,34 @@ impl Store {
         Ok(())
     }
 
-    /// Delete the group and its subgroups; their sessions move to the parent.
-    pub fn delete_group(&self, name: &str) -> rusqlite::Result<usize> {
-        let parent = name.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+    /// Delete the group and its subgroups; their sessions move to the root.
+    /// Returns the removed group names and the moved session ids.
+    pub fn delete_group(&self, name: &str) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
         let tx = self.conn.unchecked_transaction()?;
-        let like = format!("{name}/%");
+        let like = format!("{}/%", like_escape(name));
+        let removed: Vec<String> = {
+            let mut st =
+                tx.prepare("SELECT name FROM groups WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\' ORDER BY name")?;
+            st.query_map(params![name, like], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let moved: Vec<String> = {
+            let mut st = tx.prepare(
+                "SELECT id FROM sessions WHERE (group_name = ?1 OR group_name LIKE ?2 ESCAPE '\\') ORDER BY group_name, sort_order, created_at",
+            )?;
+            st.query_map(params![name, like], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
         tx.execute(
-            "UPDATE sessions SET group_name = ?3 WHERE group_name = ?1 OR group_name LIKE ?2",
-            params![name, like, parent],
+            "UPDATE sessions SET group_name = '' WHERE group_name = ?1 OR group_name LIKE ?2 ESCAPE '\\'",
+            params![name, like],
         )?;
-        let n = tx.execute(
-            "DELETE FROM groups WHERE name = ?1 OR name LIKE ?2",
+        tx.execute(
+            "DELETE FROM groups WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
             params![name, like],
         )?;
         tx.commit()?;
-        Ok(n)
+        Ok((removed, moved))
     }
 
     pub fn set_group_archived(&self, name: &str, archived: bool) -> rusqlite::Result<usize> {
@@ -616,14 +653,14 @@ impl Store {
 
     pub fn rename_group(&self, from: &str, to: &str) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        let like = format!("{from}/%");
+        let like = format!("{}/%", like_escape(from));
         let cut = from.len() as i64 + 1;
         tx.execute(
-            "UPDATE groups SET name = ?2 || substr(name, ?3) WHERE name = ?1 OR name LIKE ?4",
+            "UPDATE groups SET name = ?2 || substr(name, ?3) WHERE name = ?1 OR name LIKE ?4 ESCAPE '\\'",
             params![from, to, cut, like],
         )?;
         tx.execute(
-            "UPDATE sessions SET group_name = ?2 || substr(group_name, ?3) WHERE group_name = ?1 OR group_name LIKE ?4",
+            "UPDATE sessions SET group_name = ?2 || substr(group_name, ?3) WHERE group_name = ?1 OR group_name LIKE ?4 ESCAPE '\\'",
             params![from, to, cut, like],
         )?;
         tx.commit()
@@ -730,7 +767,7 @@ impl Store {
         let n = self.conn.execute(
             "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6
-             WHERE (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0 AND dropped_at = 0) < ?7
+             WHERE (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0) < ?7
                AND (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND sent_at >= ?8) < ?9
                AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?5 AND sent_at >= ?10)",
             params![
@@ -753,7 +790,7 @@ impl Store {
             self.conn.query_row(sql, p, |r| r.get(0))
         };
         if count(
-            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0 AND dropped_at = 0",
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0",
             &[&m.session_id],
         )? >= limits.queue_cap
         {
@@ -784,49 +821,100 @@ impl Store {
     /// The oldest undelivered, undropped message for a session.
     pub fn head_message(&self, session_id: &str) -> rusqlite::Result<Option<InboxMessage>> {
         let sql = format!(
-            "SELECT {INBOX_COLS} FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0 AND dropped_at = 0 ORDER BY id LIMIT 1"
+            "SELECT {INBOX_COLS} FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0 ORDER BY id LIMIT 1"
         );
         self.conn.query_row(&sql, [session_id], inbox_row).optional()
     }
 
     /// Sessions with undelivered messages.
     pub fn sessions_with_mail(&self) -> rusqlite::Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT DISTINCT session_id FROM session_inbox WHERE delivered_at = 0 AND dropped_at = 0",
-        )?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT DISTINCT session_id FROM session_inbox WHERE delivered_at = 0")?;
         st.query_map([], |r| r.get(0))?.collect()
     }
 
     pub fn queued_counts(&self) -> rusqlite::Result<BTreeMap<String, i64>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT session_id, COUNT(*) FROM session_inbox WHERE delivered_at = 0 AND dropped_at = 0 GROUP BY session_id",
+            "SELECT session_id, COUNT(*) FROM session_inbox WHERE delivered_at = 0 GROUP BY session_id",
         )?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
-    pub fn mark_message(&self, id: i64, column: InboxColumn, at: i64) -> rusqlite::Result<usize> {
-        let sql = format!("UPDATE session_inbox SET {} = ?2 WHERE id = ?1", column.name());
-        self.conn.execute(&sql, params![id, at])
+    /// Claim at most once: only an unclaimed, undelivered row.
+    pub fn claim_message(&self, id: i64, at: i64) -> rusqlite::Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE session_inbox SET claimed_at = ?2 WHERE id = ?1 AND claimed_at = 0 AND delivered_at = 0",
+            params![id, at],
+        )? > 0)
+    }
+
+    pub fn mark_delivered(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET delivered_at = ?2 WHERE id = ?1 AND delivered_at = 0",
+            params![id, at],
+        )
+    }
+
+    /// Typed and Enter pressed; delivered once the recipient reports a turn.
+    pub fn mark_submitted(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET delivered_at = ?2, submitted_at = ?2 WHERE id = ?1 AND delivered_at = 0",
+            params![id, at],
+        )
+    }
+
+    /// The recipient started a turn: submitted messages count as delivered.
+    pub fn confirm_submitted(&self, session_id: &str) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET submitted_at = 0 WHERE session_id = ?1 AND submitted_at != 0",
+            [session_id],
+        )
+    }
+
+    /// The recipient came to rest without a turn on a submitted message.
+    pub fn retire_submitted(&self, session_id: &str, at: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET dropped_at = ?2, unsubmitted_at = ?2, submitted_at = 0 WHERE session_id = ?1 AND submitted_at != 0",
+            params![session_id, at],
+        )
+    }
+
+    pub fn mark_dropped(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET delivered_at = ?2, dropped_at = ?2 WHERE id = ?1 AND delivered_at = 0",
+            params![id, at],
+        )
+    }
+
+    pub fn mark_unsubmitted(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET delivered_at = ?2, dropped_at = ?2, unsubmitted_at = ?2 WHERE id = ?1 AND delivered_at = 0",
+            params![id, at],
+        )
+    }
+
+    /// Messages still in the recipient's queue, this one included.
+    pub fn queued_count(&self, session_id: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND (delivered_at = 0 OR submitted_at != 0)",
+            [session_id],
+            |r| r.get(0),
+        )
     }
 
     /// The recipient answered the sender: messages from that sender count as read.
     pub fn mark_read(&self, recipient: &str, sender: &str, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE session_inbox SET read_at = ?3 WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at > 0 AND read_at = 0",
+            "UPDATE session_inbox SET read_at = ?3 WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at > 0 AND dropped_at = 0 AND read_at = 0",
             params![recipient, sender, at],
         )
     }
 
-    pub fn drop_queued(&self, session_id: &str, at: i64) -> rusqlite::Result<usize> {
-        self.conn.execute(
-            "UPDATE session_inbox SET dropped_at = ?2 WHERE session_id = ?1 AND delivered_at = 0 AND dropped_at = 0",
-            params![session_id, at],
-        )
-    }
-
+    /// Delivered rows older than `before` age out; undelivered ones stay.
     pub fn prune_inbox(&self, before: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "DELETE FROM session_inbox WHERE sent_at < ?1 AND (delivered_at > 0 OR dropped_at > 0)",
+            "DELETE FROM session_inbox WHERE delivered_at != 0 AND delivered_at < ?1",
             [before],
         )
     }
@@ -997,25 +1085,6 @@ impl SessionIntColumn {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum InboxColumn {
-    Claimed,
-    Delivered,
-    Dropped,
-    Submitted,
-}
-
-impl InboxColumn {
-    fn name(self) -> &'static str {
-        match self {
-            InboxColumn::Claimed => "claimed_at",
-            InboxColumn::Delivered => "delivered_at",
-            InboxColumn::Dropped => "dropped_at",
-            InboxColumn::Submitted => "submitted_at",
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,7 +1171,9 @@ mod tests {
         let e = s.enqueue(&msg("r", "z", "x", t), DEFAULT_INBOX_LIMITS).unwrap_err();
         assert_eq!(e.message, ERR_INBOX_FULL);
         let head = s.head_message("r").unwrap().unwrap();
-        s.mark_message(head.id, InboxColumn::Delivered, t).unwrap();
+        assert!(s.claim_message(head.id, t).unwrap());
+        assert!(!s.claim_message(head.id, t).unwrap());
+        s.mark_delivered(head.id, t).unwrap();
         assert!(s.enqueue(&msg("r", "z", "x", t), DEFAULT_INBOX_LIMITS).is_ok());
         assert_eq!(s.message(head.id).unwrap().unwrap().status(), "delivered");
     }
@@ -1121,18 +1192,25 @@ mod tests {
     }
 
     #[test]
-    fn groups_nest_and_delete_moves_sessions_up() {
+    fn groups_nest_and_delete_moves_sessions_to_root() {
         let s = Store::open_memory().unwrap();
         s.ensure_group("a/b/c").unwrap();
         assert_eq!(s.groups().unwrap().len(), 3);
         let mut x = sess("x", "x");
         x.group = "a/b/c".into();
         s.insert_session(&x).unwrap();
-        s.delete_group("a/b").unwrap();
-        assert_eq!(s.groups().unwrap().len(), 1);
-        assert_eq!(s.session("x").unwrap().unwrap().group, "a");
+        s.ensure_group("a_b").unwrap();
+        let (removed, moved) = s.delete_group("a/b").unwrap();
+        assert_eq!(removed, vec!["a/b".to_string(), "a/b/c".to_string()]);
+        assert_eq!(moved, vec!["x".to_string()]);
+        assert_eq!(s.groups().unwrap().len(), 2);
+        assert_eq!(s.session("x").unwrap().unwrap().group, "");
+        let mut y = sess("y", "y");
+        y.group = "a".into();
+        s.insert_session(&y).unwrap();
         s.rename_group("a", "z").unwrap();
-        assert_eq!(s.session("x").unwrap().unwrap().group, "z");
+        assert_eq!(s.session("y").unwrap().unwrap().group, "z");
+        assert!(s.group("a_b").unwrap().is_some());
     }
 
     #[test]

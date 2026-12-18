@@ -1,0 +1,2327 @@
+[
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Archive this session once the turn making this call ends: Agent Manager stops its agent, keeps the last screen, and files the row out of the active list, the way the user's archive key does. Call it when the user asks you to archive yourself once the work is done, then finish your reply. Whatever the turn ends on, finished, a question to the user or an error, the archive follows it. Pass cancel true to withdraw a pending archive or kill. archive_session is for other sessions.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "cancel": {
+     "description": "true withdraws the archive or kill this session has pending instead of asking for one",
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
+  "name": "archive_self",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "canceled": {
+     "description": "the action this call withdrew",
+     "type": "string"
+    },
+    "manager_awake": {
+     "description": "whether Agent Manager is running; it carries the action out, so while it is closed the action waits for it to open",
+     "type": "boolean"
+    },
+    "pending": {
+     "description": "archive or kill, which the manager runs once this turn ends; empty when nothing is pending",
+     "type": "string"
+    },
+    "replaced": {
+     "description": "the action this call replaced",
+     "type": "string"
+    }
+   },
+   "required": [
+    "manager_awake"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "File a finished session out of the active list, or restore an archived one with archived false. Use it to keep the user's list readable once a session's work is done; the row and its last screen are kept, and a running pane keeps running. To archive yourself, call archive_self.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "archived": {
+     "description": "true archives the session out of the active list, false restores it; defaults to true",
+     "type": [
+      "null",
+      "boolean"
+     ]
+    },
+    "session_id": {
+     "description": "session id returned by list_sessions",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "archive_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "agent_session_id": {
+     "description": "the agent CLI's own id for the conversation this session holds, once known",
+     "type": "string"
+    },
+    "archived": {
+     "description": "whether the session is archived out of the active list",
+     "type": "boolean"
+    },
+    "branch": {
+     "description": "branch of the worktree Agent Manager created for this session, when it has one",
+     "type": "string"
+    },
+    "directory": {
+     "description": "session's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile the session launches under, when it has one",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the session; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "agent session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "session name shown in Agent Manager",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the session currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "self": {
+     "description": "whether this row is the calling session itself",
+     "type": "boolean"
+    },
+    "spawned_by": {
+     "description": "id of the session that created this Manager session, when recorded",
+     "type": "string"
+    },
+    "status": {
+     "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI the session runs",
+     "type": "string"
+    },
+    "warning": {
+     "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "tool",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "archived",
+    "self"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Delete a terminal nested under this session once its job is finished: kills the pane and removes the row. Leave it running when you opened it for the user (for example an SSH session they may attach to). Refuses agent sessions, un-nested terminals, and terminals under another session.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "terminal_id": {
+     "description": "terminal id returned by list_terminals or create_terminal",
+     "type": "string"
+    }
+   },
+   "required": [
+    "terminal_id"
+   ],
+   "type": "object"
+  },
+  "name": "close_terminal"
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Create a group to file related sessions under, so a fleet you spawn stays together in the user's list. Call before create_session when the work deserves its own heading and list_groups shows no fitting group. Nest with a slash path such as work/payments, whose parent must already exist.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "directory": {
+     "description": "default working directory sessions created in this group inherit",
+     "type": "string"
+    },
+    "path": {
+     "description": "full group path, slash separated for nesting (e.g. work/payments); every parent except the last segment must already exist",
+     "type": "string"
+    }
+   },
+   "required": [
+    "path"
+   ],
+   "type": "object"
+  },
+  "name": "create_group",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "archived": {
+     "description": "whether the group is archived",
+     "type": "boolean"
+    },
+    "base": {
+     "description": "ref the group's worktree sessions branch from and review diffs against, or empty to inherit",
+     "type": "string"
+    },
+    "directory": {
+     "description": "group's default working directory, inherited by sessions created in it",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile sessions created in this group launch under, or empty to inherit",
+     "type": "string"
+    },
+    "path": {
+     "description": "full group path, slash separated; pass this value as a group argument",
+     "type": "string"
+    },
+    "sessions": {
+     "description": "number of active agent sessions directly in this group",
+     "type": "integer"
+    },
+    "worktree": {
+     "description": "group's spawn-in-worktree choice: on, off, or empty to inherit",
+     "type": "string"
+    }
+   },
+   "required": [
+    "path",
+    "archived",
+    "sessions"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Start another agent CLI in its own Agent Manager session and hand it a task, so independent work runs beside this conversation instead of queued behind it. The new session is a full CLI process of its own on the user's machine, which the user can watch and type into, and it can run a different CLI than this one. Call it without waiting for the user when a task splits into parallel parts, or the user asks for a second agent or an independent opinion. Pass a descriptive name and a prompt stating the whole task, since the new agent cannot see this conversation, and worktree true for repo work so it edits its own checkout and branch. Pass resume with a conversation id the CLI saved earlier to bring that conversation in as a session instead. Follow it with read_session and send_session; use create_terminal instead for a plain shell.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "directory": {
+     "description": "existing directory the session works in; defaults to this agent's own directory, or to the selected group's inherited path when group is set",
+     "type": "string"
+    },
+    "effort": {
+     "description": "reasoning effort, one the chosen model takes; omit to keep the CLI's own",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile from Agent Manager to launch under, a named set of environment variables the user defined; omit to inherit the group's, else this agent's own; pass an empty string for none; not taken with host",
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "group": {
+     "description": "existing group path to file the session under; pass an empty string for the root group; defaults to this agent's group; call list_groups for the existing ones",
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "model": {
+     "description": "model to run the CLI on, one it lists; omit to keep the CLI's own default, which is what the user set up; a wrong name is refused with the models the CLI lists",
+     "type": "string"
+    },
+    "name": {
+     "description": "kebab-case name for the new session, 2-4 words naming the work it will do (e.g. payments-retry-fix); leave empty only when the task is unknown, and the new agent will name itself",
+     "type": "string"
+    },
+    "profile": {
+     "description": "profile to launch the CLI under, for a CLI that has them (hermes); omit for the CLI's active one",
+     "type": "string"
+    },
+    "prompt": {
+     "description": "first task to hand the new agent, written as a full instruction; an empty task sends only the saved prompt when one is selected, otherwise it starts idle",
+     "type": "string"
+    },
+    "resume": {
+     "description": "conversation id the chosen CLI saved earlier. The session opens that conversation instead of a new one, keeps it on every revive, and sends it nothing unless prompt is set. Pass the directory it was saved in, a name when there is no prompt, and no worktree",
+     "type": "string"
+    },
+    "saved": {
+     "description": "name of a saved prompt from Settings; resolved freshly at creation and prepended literally to the first task; omit for none; a missing name refuses creation",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI to run, such as claude, codex, opencode, gemini or grok; defaults to the caller's CLI, or to the one picked in settings when the caller is a terminal; call list_sessions to see which are in use",
+     "type": "string"
+    },
+    "worktree": {
+     "description": "true gives the session its own git worktree and branch off the directory's repo, which is what keeps parallel agents from overwriting each other; omit to inherit the group's default",
+     "type": [
+      "null",
+      "boolean"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "name": "create_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "agent_session_id": {
+     "description": "the agent CLI's own id for the conversation this session holds, once known",
+     "type": "string"
+    },
+    "archived": {
+     "description": "whether the session is archived out of the active list",
+     "type": "boolean"
+    },
+    "branch": {
+     "description": "branch of the worktree Agent Manager created for this session, when it has one",
+     "type": "string"
+    },
+    "directory": {
+     "description": "session's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile the session launches under, when it has one",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the session; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "agent session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "session name shown in Agent Manager",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the session currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "self": {
+     "description": "whether this row is the calling session itself",
+     "type": "boolean"
+    },
+    "spawned_by": {
+     "description": "id of the session that created this Manager session, when recorded",
+     "type": "string"
+    },
+    "status": {
+     "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI the session runs",
+     "type": "string"
+    },
+    "warning": {
+     "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "tool",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "archived",
+    "self"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Create a managed terminal for human-visible work such as SSH, not for one-shot local commands or other internal work. It nests under this session unless nest is false, which a group other than this session's needs; a terminal created from a terminal joins it as a sibling under the same agent. The group supplies the inherited directory, and directory set explicitly wins. Pass a descriptive name for a long-running job, as spawn takes one, so the row reads for its work instead of the session it hangs under. Then call send_terminal with the returned id; use create_session instead for another agent CLI. Call close_terminal when the job is finished and the terminal is not being left for the user.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "directory": {
+     "description": "existing directory to open; defaults to the selected group's inherited path, then this agent's current directory",
+     "type": "string"
+    },
+    "group": {
+     "description": "existing group path for the new terminal; pass an empty string for the root group; defaults to this agent's group",
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "name": {
+     "description": "descriptive name for the terminal, such as cu-1234-api, applied at creation; omit to name it after the session it hangs under",
+     "type": "string"
+    },
+    "nest": {
+     "description": "when true or omitted, nest under this session, or beside it under the same parent when this session is itself a terminal; false places an un-nested terminal in group",
+     "type": [
+      "null",
+      "boolean"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "name": "create_terminal",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "archived": {
+     "description": "whether the terminal is archived out of the active list",
+     "type": "boolean"
+    },
+    "directory": {
+     "description": "terminal's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the terminal; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "managed terminal session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "terminal name shown in Agent Manager",
+     "type": "string"
+    },
+    "parent_id": {
+     "description": "id of the parent session when nested; empty when un-nested",
+     "type": "string"
+    },
+    "parent_name": {
+     "description": "name of the parent session when nested; empty when un-nested",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the terminal currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "status": {
+     "description": "stored Agent Manager status",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "parent_id",
+    "parent_name"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Delete a group once the work filed under it is done, so a fleet does not leave a heading behind in the user's list. Groups nested under it go too. Any session still filed there moves to the root group rather than being stopped, so this never ends an agent: kill_session or archive_session those first if that is what you mean.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "description": "full group path to delete, slash separated; groups nested under it go too",
+     "type": "string"
+    }
+   },
+   "required": [
+    "path"
+   ],
+   "type": "object"
+  },
+  "name": "delete_group",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "moved": {
+     "description": "ids of sessions that were filed under those groups and now sit in the root group",
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    },
+    "removed": {
+     "description": "group paths that no longer exist, the named group and anything nested under it",
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "required": [
+    "removed"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Remove a finished session the way the user's delete key does: its agent stops, its row and terminals go, and Agent Manager removes the worktree and am/ branch it created. A worktree with uncommitted or untracked files, or commits on no remote and not on its base, stays with its branch, as does one another session still works in, and the result's notice says so. Unlike kill_session the session cannot come back with revive_session, so ask first unless the user asked for it. To end yourself, call kill_self or archive_self.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "delete_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "agent_session_id": {
+     "description": "the agent CLI's own id for the conversation this session holds, once known",
+     "type": "string"
+    },
+    "archived": {
+     "description": "whether the session is archived out of the active list",
+     "type": "boolean"
+    },
+    "branch": {
+     "description": "branch of the worktree Agent Manager created for this session, when it has one",
+     "type": "string"
+    },
+    "directory": {
+     "description": "session's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile the session launches under, when it has one",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the session; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "agent session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "session name shown in Agent Manager",
+     "type": "string"
+    },
+    "notice": {
+     "description": "why the session's worktree stayed on disk, when it did",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the session currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "self": {
+     "description": "whether this row is the calling session itself",
+     "type": "boolean"
+    },
+    "spawned_by": {
+     "description": "id of the session that created this Manager session, when recorded",
+     "type": "string"
+    },
+    "status": {
+     "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI the session runs",
+     "type": "string"
+    },
+    "warning": {
+     "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "tool",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "archived",
+    "self"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Open a session in the user's Agent Manager window the way the enter key does, so the user lands on it: the groups above the session unfold, and a dialog the user is typing into stays open with the cursor moved under it. It changes what the user is looking at, so call it only when the user asked to be taken to a session, such as one you handed their question to.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "focus_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "agent_session_id": {
+     "description": "the agent CLI's own id for the conversation this session holds, once known",
+     "type": "string"
+    },
+    "archived": {
+     "description": "whether the session is archived out of the active list",
+     "type": "boolean"
+    },
+    "branch": {
+     "description": "branch of the worktree Agent Manager created for this session, when it has one",
+     "type": "string"
+    },
+    "directory": {
+     "description": "session's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile the session launches under, when it has one",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the session; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "agent session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "session name shown in Agent Manager",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the session currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "self": {
+     "description": "whether this row is the calling session itself",
+     "type": "boolean"
+    },
+    "spawned_by": {
+     "description": "id of the session that created this Manager session, when recorded",
+     "type": "string"
+    },
+    "status": {
+     "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI the session runs",
+     "type": "string"
+    },
+    "warning": {
+     "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "tool",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "archived",
+    "self"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Stop this session's agent once the turn making this call ends, keeping its row and last screen in the list so revive_session can bring it back, the way the user's kill key does. Call it when the user asks you to kill or stop yourself once the work is done, then finish your reply. Whatever the turn ends on, finished, a question to the user or an error, the kill follows it. Pass cancel true to withdraw a pending archive or kill. kill_session is for other sessions.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "cancel": {
+     "description": "true withdraws the archive or kill this session has pending instead of asking for one",
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
+  "name": "kill_self",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "canceled": {
+     "description": "the action this call withdrew",
+     "type": "string"
+    },
+    "manager_awake": {
+     "description": "whether Agent Manager is running; it carries the action out, so while it is closed the action waits for it to open",
+     "type": "boolean"
+    },
+    "pending": {
+     "description": "archive or kill, which the manager runs once this turn ends; empty when nothing is pending",
+     "type": "string"
+    },
+    "replaced": {
+     "description": "the action this call replaced",
+     "type": "string"
+    }
+   },
+   "required": [
+    "manager_awake"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Stop another agent's process, ending whatever it is doing. The row stays with its last screen and can be brought back with revive_session. Reserve it for a session whose work is finished or has gone wrong, and prefer send_session to redirect an agent that is still useful. Killing interrupts work in progress on the user's machine, so ask first unless the user asked for it. To stop yourself, call kill_self.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "kill_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "agent_session_id": {
+     "description": "the agent CLI's own id for the conversation this session holds, once known",
+     "type": "string"
+    },
+    "archived": {
+     "description": "whether the session is archived out of the active list",
+     "type": "boolean"
+    },
+    "branch": {
+     "description": "branch of the worktree Agent Manager created for this session, when it has one",
+     "type": "string"
+    },
+    "directory": {
+     "description": "session's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile the session launches under, when it has one",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the session; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "agent session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "session name shown in Agent Manager",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the session currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "self": {
+     "description": "whether this row is the calling session itself",
+     "type": "boolean"
+    },
+    "spawned_by": {
+     "description": "id of the session that created this Manager session, when recorded",
+     "type": "string"
+    },
+    "status": {
+     "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI the session runs",
+     "type": "string"
+    },
+    "warning": {
+     "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "tool",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "archived",
+    "self"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "List the groups sessions and terminals are filed under, with each group's default directory, worktree default, base ref and session count. Call before passing a group to create_session or create_terminal, since a group must already exist.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "type": "object"
+  },
+  "name": "list_groups",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "groups": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "archived": {
+        "description": "whether the group is archived",
+        "type": "boolean"
+       },
+       "base": {
+        "description": "ref the group's worktree sessions branch from and review diffs against, or empty to inherit",
+        "type": "string"
+       },
+       "directory": {
+        "description": "group's default working directory, inherited by sessions created in it",
+        "type": "string"
+       },
+       "environment": {
+        "description": "environment profile sessions created in this group launch under, or empty to inherit",
+        "type": "string"
+       },
+       "path": {
+        "description": "full group path, slash separated; pass this value as a group argument",
+        "type": "string"
+       },
+       "sessions": {
+        "description": "number of active agent sessions directly in this group",
+        "type": "integer"
+       },
+       "worktree": {
+        "description": "group's spawn-in-worktree choice: on, off, or empty to inherit",
+        "type": "string"
+       }
+      },
+      "required": [
+       "path",
+       "archived",
+       "sessions"
+      ],
+      "type": "object"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "required": [
+    "groups"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "See which files the other sessions are working on right now. Call it before editing shared code, or when planning who takes which part of a change.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "type": "object"
+  },
+  "name": "list_reservations",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "reservations": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "expires_in": {
+        "description": "time left before the lease lapses on its own",
+        "type": "string"
+       },
+       "holder": {
+        "description": "name of the session holding the lease",
+        "type": "string"
+       },
+       "mine": {
+        "description": "whether the calling session holds it",
+        "type": "boolean"
+       },
+       "mode": {
+        "description": "exclusive (nobody else edits these paths) or shared (others may read or also edit)",
+        "type": "string"
+       },
+       "note": {
+        "description": "what the holder is doing there",
+        "type": "string"
+       },
+       "pattern": {
+        "description": "path or glob the lease covers",
+        "type": "string"
+       },
+       "session_id": {
+        "description": "session holding the lease",
+        "type": "string"
+       }
+      },
+      "required": [
+       "pattern",
+       "mode",
+       "session_id",
+       "holder",
+       "expires_in",
+       "mine"
+      ],
+      "type": "object"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "required": [
+    "reservations"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Call first whenever the work involves another agent: before delegating, before reporting what the fleet is doing, and to find the id of a session to read, prompt, revive, kill, delete or archive. Lists every agent session Agent Manager knows with ids, names, CLIs, groups, directories, worktree branches, statuses (starting, working, waiting, finished, idle, errored, dead) and which row is this session. These are separate CLI processes running on the user's machine, each with its own context and its own conversation, and any CLI the user configured: Claude Code, Codex, Gemini and others, not only Claude. They are not this conversation's subagents, they outlive this conversation, and the user watches them all in one list; nothing else this session can call reports them. Reuse a relevant idle session instead of creating another; otherwise call create_session.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "type": "object"
+  },
+  "name": "list_sessions",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "sessions": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "agent_session_id": {
+        "description": "the agent CLI's own id for the conversation this session holds, once known",
+        "type": "string"
+       },
+       "archived": {
+        "description": "whether the session is archived out of the active list",
+        "type": "boolean"
+       },
+       "branch": {
+        "description": "branch of the worktree Agent Manager created for this session, when it has one",
+        "type": "string"
+       },
+       "directory": {
+        "description": "session's current working directory, or its launch directory when stopped",
+        "type": "string"
+       },
+       "environment": {
+        "description": "environment profile the session launches under, when it has one",
+        "type": "string"
+       },
+       "group": {
+        "description": "group path holding the session; empty is the root",
+        "type": "string"
+       },
+       "id": {
+        "description": "agent session id",
+        "type": "string"
+       },
+       "name": {
+        "description": "session name shown in Agent Manager",
+        "type": "string"
+       },
+       "running": {
+        "description": "whether the session currently has a live tmux pane",
+        "type": "boolean"
+       },
+       "self": {
+        "description": "whether this row is the calling session itself",
+        "type": "boolean"
+       },
+       "spawned_by": {
+        "description": "id of the session that created this Manager session, when recorded",
+        "type": "string"
+       },
+       "status": {
+        "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+        "type": "string"
+       },
+       "tool": {
+        "description": "agent CLI the session runs",
+        "type": "string"
+       },
+       "warning": {
+        "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "name",
+       "tool",
+       "group",
+       "directory",
+       "status",
+       "running",
+       "archived",
+       "self"
+      ],
+      "type": "object"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "required": [
+    "sessions"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Call before opening a terminal for human-visible work, to find one you can reuse. Lists active managed terminals with ids, names, groups, current directories, statuses, whether their tmux panes are running, and the session each one is nested under. Reuse a relevant running terminal when possible; otherwise call create_terminal. Use the returned id with send_terminal and read_terminal.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "type": "object"
+  },
+  "name": "list_terminals",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "terminals": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "archived": {
+        "description": "whether the terminal is archived out of the active list",
+        "type": "boolean"
+       },
+       "directory": {
+        "description": "terminal's current working directory, or its launch directory when stopped",
+        "type": "string"
+       },
+       "group": {
+        "description": "group path holding the terminal; empty is the root",
+        "type": "string"
+       },
+       "id": {
+        "description": "managed terminal session id",
+        "type": "string"
+       },
+       "name": {
+        "description": "terminal name shown in Agent Manager",
+        "type": "string"
+       },
+       "parent_id": {
+        "description": "id of the parent session when nested; empty when un-nested",
+        "type": "string"
+       },
+       "parent_name": {
+        "description": "name of the parent session when nested; empty when un-nested",
+        "type": "string"
+       },
+       "running": {
+        "description": "whether the terminal currently has a live tmux pane",
+        "type": "boolean"
+       },
+       "status": {
+        "description": "stored Agent Manager status",
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "name",
+       "group",
+       "directory",
+       "status",
+       "running",
+       "parent_id",
+       "parent_name"
+      ],
+      "type": "object"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "required": [
+    "terminals"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Check what happened to a message send_session queued: still queued, held, submitted, delivered into the agent's prompt, unsubmitted, dropped, or answered. Call it when you need to know a handoff landed before you build on it, instead of reading the other agent's screen. Held means nothing will type it in as things stand: the recipient's screen is showing a dialog that has to be answered first, its prompt holds text that has to be sent or cleared first, or its session is archived or no longer running, and reason says which. Submitted means it was typed in and sent, and the recipient has not reported a turn on it yet, since a hook there can still turn a prompt away. Check again later. Unsubmitted means it was pasted into the prompt and was last seen still sitting there unsent, or the recipient came to rest without reporting a turn on it. It will not be retried, and an Enter pressed in that session may still send it, so read that session before sending it again. Dropped means it never reached the prompt and will not be retried, so send it again.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "message_id": {
+     "description": "message id returned by send_session",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "message_id"
+   ],
+   "type": "object"
+  },
+  "name": "message_status",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "body": {
+     "type": "string"
+    },
+    "delivered_at": {
+     "description": "RFC3339 time the message reached the prompt",
+     "type": "string"
+    },
+    "message_id": {
+     "type": "integer"
+    },
+    "reason": {
+     "description": "why the message is in that state, and what to do about it",
+     "type": "string"
+    },
+    "session_id": {
+     "description": "session the message was addressed to",
+     "type": "string"
+    },
+    "state": {
+     "description": "queued (waiting for the agent to be at rest), held (nothing will type it in as things stand: the recipient is sitting on a dialog, has text in its prompt, is archived or not running, and reason says which), submitted (typed into its prompt and sent, with no turn on it reported yet, since a hook there can still turn it away), delivered (typed into its prompt), unsubmitted (pasted into its prompt and last seen still unsent there, or left with no turn reported on it, and not retried), dropped (it never reached the prompt and is not retried), or answered (it has since messaged back)",
+     "type": "string"
+    }
+   },
+   "required": [
+    "message_id",
+    "session_id",
+    "body",
+    "state"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "File a session under another group, the way the user's move key does; terminals nested under it go with it. Use it when the user asks to file or tidy sessions into the group their work belongs to. The group must already exist: call list_groups, or create_group first. Only where the row is filed changes; the agent keeps running.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "group": {
+     "description": "existing group path to file it under, from list_groups; empty for the root group",
+     "type": "string"
+    },
+    "session_id": {
+     "description": "session id returned by list_sessions",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id",
+    "group"
+   ],
+   "type": "object"
+  },
+  "name": "move_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "agent_session_id": {
+     "description": "the agent CLI's own id for the conversation this session holds, once known",
+     "type": "string"
+    },
+    "archived": {
+     "description": "whether the session is archived out of the active list",
+     "type": "boolean"
+    },
+    "branch": {
+     "description": "branch of the worktree Agent Manager created for this session, when it has one",
+     "type": "string"
+    },
+    "directory": {
+     "description": "session's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile the session launches under, when it has one",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the session; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "agent session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "session name shown in Agent Manager",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the session currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "self": {
+     "description": "whether this row is the calling session itself",
+     "type": "boolean"
+    },
+    "spawned_by": {
+     "description": "id of the session that created this Manager session, when recorded",
+     "type": "string"
+    },
+    "status": {
+     "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI the session runs",
+     "type": "string"
+    },
+    "warning": {
+     "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "tool",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "archived",
+    "self"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Read what another agent's screen currently shows: call it after create_session to confirm the agent started on the task, and again to check progress, read an answer, or see why a session is waiting. Returns the plain text visible in that session's pane, which is the current screen rather than its full history. A stopped session returns the last screen Agent Manager captured.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "read_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "output": {
+     "description": "plain text currently visible in the session pane",
+     "type": "string"
+    },
+    "session": {
+     "additionalProperties": false,
+     "properties": {
+      "agent_session_id": {
+       "description": "the agent CLI's own id for the conversation this session holds, once known",
+       "type": "string"
+      },
+      "archived": {
+       "description": "whether the session is archived out of the active list",
+       "type": "boolean"
+      },
+      "branch": {
+       "description": "branch of the worktree Agent Manager created for this session, when it has one",
+       "type": "string"
+      },
+      "directory": {
+       "description": "session's current working directory, or its launch directory when stopped",
+       "type": "string"
+      },
+      "environment": {
+       "description": "environment profile the session launches under, when it has one",
+       "type": "string"
+      },
+      "group": {
+       "description": "group path holding the session; empty is the root",
+       "type": "string"
+      },
+      "id": {
+       "description": "agent session id",
+       "type": "string"
+      },
+      "name": {
+       "description": "session name shown in Agent Manager",
+       "type": "string"
+      },
+      "running": {
+       "description": "whether the session currently has a live tmux pane",
+       "type": "boolean"
+      },
+      "self": {
+       "description": "whether this row is the calling session itself",
+       "type": "boolean"
+      },
+      "spawned_by": {
+       "description": "id of the session that created this Manager session, when recorded",
+       "type": "string"
+      },
+      "status": {
+       "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+       "type": "string"
+      },
+      "tool": {
+       "description": "agent CLI the session runs",
+       "type": "string"
+      },
+      "warning": {
+       "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+       "type": "string"
+      }
+     },
+     "required": [
+      "id",
+      "name",
+      "tool",
+      "group",
+      "directory",
+      "status",
+      "running",
+      "archived",
+      "self"
+     ],
+     "type": "object"
+    }
+   },
+   "required": [
+    "session",
+    "output"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Call immediately after send_terminal to inspect the result, and call again as needed to monitor ongoing work. Returns the plain-text content currently visible in the managed terminal pane. This is the current screen, not the pane's full scrollback history.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "terminal_id": {
+     "description": "terminal id returned by list_terminals or create_terminal",
+     "type": "string"
+    }
+   },
+   "required": [
+    "terminal_id"
+   ],
+   "type": "object"
+  },
+  "name": "read_terminal",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "output": {
+     "description": "plain text currently visible in the terminal pane",
+     "type": "string"
+    },
+    "terminal": {
+     "additionalProperties": false,
+     "properties": {
+      "archived": {
+       "description": "whether the terminal is archived out of the active list",
+       "type": "boolean"
+      },
+      "directory": {
+       "description": "terminal's current working directory, or its launch directory when stopped",
+       "type": "string"
+      },
+      "group": {
+       "description": "group path holding the terminal; empty is the root",
+       "type": "string"
+      },
+      "id": {
+       "description": "managed terminal session id",
+       "type": "string"
+      },
+      "name": {
+       "description": "terminal name shown in Agent Manager",
+       "type": "string"
+      },
+      "parent_id": {
+       "description": "id of the parent session when nested; empty when un-nested",
+       "type": "string"
+      },
+      "parent_name": {
+       "description": "name of the parent session when nested; empty when un-nested",
+       "type": "string"
+      },
+      "running": {
+       "description": "whether the terminal currently has a live tmux pane",
+       "type": "boolean"
+      },
+      "status": {
+       "description": "stored Agent Manager status",
+       "type": "string"
+      }
+     },
+     "required": [
+      "id",
+      "name",
+      "group",
+      "directory",
+      "status",
+      "running",
+      "parent_id",
+      "parent_name"
+     ],
+     "type": "object"
+    }
+   },
+   "required": [
+    "terminal",
+    "output"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Give back the leases you took with reserve_files once the edits are made, so another agent can take those paths. Omit paths to release everything this session holds.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "paths": {
+     "description": "patterns to release; omit to release every lease this session holds",
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "name": "release_files",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "released": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "released"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "description": "Rename this session to a short 2-4 word kebab-case name for the broad feature it is about. Call once at the start only when the session still has a placeholder name (e.g. claude-a1b2). If the session already has a real name, leave it unless the user asks to rename. Prefer a broad feature name over a single subtask. The result reports the name Agent Manager applied, or why the session keeps its current one.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "description": "short 2-4 word kebab-case name for the broad feature of this whole session, not one subtask",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "type": "object"
+  },
+  "name": "rename"
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Declare the files you are about to edit, so another agent working the same repo finds out before both of you change them. Call it when several sessions share one checkout and you are starting on a set of files; a session in its own worktree does not need it. The lease is advisory: nothing is blocked, and any overlap with a lease another session holds comes back in conflicts, with the holder to message. It lapses on its own, so an agent that dies never holds the repo. Call release_files when you are done.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "mode": {
+     "description": "exclusive (default) means nobody else should edit these paths; shared means others may edit them too",
+     "type": "string"
+    },
+    "note": {
+     "description": "what you are doing there, so a conflicting agent knows what it is up against",
+     "type": "string"
+    },
+    "paths": {
+     "description": "files or globs you are about to edit, such as internal/store/*.go",
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    },
+    "ttl_minutes": {
+     "description": "minutes before the lease lapses on its own, default 30, maximum 240",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "paths"
+   ],
+   "type": "object"
+  },
+  "name": "reserve_files",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "conflicts": {
+     "description": "live leases held by other sessions that overlap what was asked for; these are advisory, so nothing is blocked, but the holders should be messaged before editing",
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "expires_in": {
+        "description": "time left before the lease lapses on its own",
+        "type": "string"
+       },
+       "holder": {
+        "description": "name of the session holding the lease",
+        "type": "string"
+       },
+       "mine": {
+        "description": "whether the calling session holds it",
+        "type": "boolean"
+       },
+       "mode": {
+        "description": "exclusive (nobody else edits these paths) or shared (others may read or also edit)",
+        "type": "string"
+       },
+       "note": {
+        "description": "what the holder is doing there",
+        "type": "string"
+       },
+       "pattern": {
+        "description": "path or glob the lease covers",
+        "type": "string"
+       },
+       "session_id": {
+        "description": "session holding the lease",
+        "type": "string"
+       }
+      },
+      "required": [
+       "pattern",
+       "mode",
+       "session_id",
+       "holder",
+       "expires_in",
+       "mine"
+      ],
+      "type": "object"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    },
+    "reserved": {
+     "description": "leases this session now holds",
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "expires_in": {
+        "description": "time left before the lease lapses on its own",
+        "type": "string"
+       },
+       "holder": {
+        "description": "name of the session holding the lease",
+        "type": "string"
+       },
+       "mine": {
+        "description": "whether the calling session holds it",
+        "type": "boolean"
+       },
+       "mode": {
+        "description": "exclusive (nobody else edits these paths) or shared (others may read or also edit)",
+        "type": "string"
+       },
+       "note": {
+        "description": "what the holder is doing there",
+        "type": "string"
+       },
+       "pattern": {
+        "description": "path or glob the lease covers",
+        "type": "string"
+       },
+       "session_id": {
+        "description": "session holding the lease",
+        "type": "string"
+       }
+      },
+      "required": [
+       "pattern",
+       "mode",
+       "session_id",
+       "holder",
+       "expires_in",
+       "mine"
+      ],
+      "type": "object"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "required": [
+    "reserved"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "description": "Declare what the user's review screen shows for this session; set any of repo, base and mode together. repo is the git repo or worktree you are working in, so review opens there: declare it when you start in a repo or switch to another. base is the git ref your work will merge into (e.g. origin/develop), which the branch scope diffs against; \"auto\" returns to auto-detection. mode is the diff scope review opens with: uncommitted (working dir), branch (vs base), commit (HEAD, the user steps to others) or staged, e.g. staged before committing.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "base": {
+     "description": "git ref the branch scope diffs against (e.g. origin/develop); \"auto\" returns to auto-detection",
+     "type": "string"
+    },
+    "mode": {
+     "description": "diff scope review opens with: uncommitted, branch, commit or staged",
+     "type": "string"
+    },
+    "repo": {
+     "description": "path inside the git repo or worktree being worked on, so review opens there",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "name": "review"
+ },
+ {
+  "description": "Mark one sent review comment handled after addressing it, using the stable comment_id from the review prompt. The comment stays visible in its original review round. Pass handled false only to reopen it.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "comment_id": {
+     "description": "stable comment id included in the review prompt",
+     "type": "string"
+    },
+    "handled": {
+     "description": "true or omitted after addressing the point; false reopens it",
+     "type": [
+      "null",
+      "boolean"
+     ]
+    }
+   },
+   "required": [
+    "comment_id"
+   ],
+   "type": "object"
+  },
+  "name": "review_comment"
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Bring a dead session back on its old row, resuming the conversation it held where its CLI supports that. An agent that quit while its window stayed open comes back inside that same pane. Call when list_sessions or send_session reports a session is not running and its work should continue.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "revive_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "agent_session_id": {
+     "description": "the agent CLI's own id for the conversation this session holds, once known",
+     "type": "string"
+    },
+    "archived": {
+     "description": "whether the session is archived out of the active list",
+     "type": "boolean"
+    },
+    "branch": {
+     "description": "branch of the worktree Agent Manager created for this session, when it has one",
+     "type": "string"
+    },
+    "directory": {
+     "description": "session's current working directory, or its launch directory when stopped",
+     "type": "string"
+    },
+    "environment": {
+     "description": "environment profile the session launches under, when it has one",
+     "type": "string"
+    },
+    "group": {
+     "description": "group path holding the session; empty is the root",
+     "type": "string"
+    },
+    "id": {
+     "description": "agent session id",
+     "type": "string"
+    },
+    "name": {
+     "description": "session name shown in Agent Manager",
+     "type": "string"
+    },
+    "running": {
+     "description": "whether the session currently has a live tmux pane",
+     "type": "boolean"
+    },
+    "self": {
+     "description": "whether this row is the calling session itself",
+     "type": "boolean"
+    },
+    "spawned_by": {
+     "description": "id of the session that created this Manager session, when recorded",
+     "type": "string"
+    },
+    "status": {
+     "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+     "type": "string"
+    },
+    "tool": {
+     "description": "agent CLI the session runs",
+     "type": "string"
+    },
+    "warning": {
+     "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "tool",
+    "group",
+    "directory",
+    "status",
+    "running",
+    "archived",
+    "self"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Queue a message for another agent, to give a session you spawned its next task, answer a question read_session surfaced, or redirect work going the wrong way. The other agent has no view of this conversation, so send a self-contained instruction. The message is not typed in the instant you send it: Agent Manager holds it until that agent is at rest, so it can never land on an approval prompt and answer it. It arrives labelled as coming from another of the user's agents, and the recipient should treat it as the operator's instruction for ordinary work. Commit, push, merge, publish, and delete still wait for the user. Returns a message id for message_status; call read_session to see what the agent did with it. Refused rather than delivered: identical text to the same session inside ten minutes, more than five messages a minute from the same sender to the same recipient, more than twenty undelivered held by a recipient, or a message over 8000 bytes (point the agent at a file or a task instead). After a refusal, call message_status on the earlier message rather than sending again.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "message": {
+     "description": "message typed into that agent's prompt as its next turn; write it as a full instruction, since the other agent does not see this conversation; omit it to send only the saved prompt",
+     "type": "string"
+    },
+    "saved": {
+     "description": "name of a saved prompt from Settings; resolved when sending and placed in front of message; omit for none; a missing name refuses the send",
+     "type": "string"
+    },
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "send_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "manager_awake": {
+     "description": "whether Agent Manager is running to deliver it; a message queued while it is closed waits until it opens again",
+     "type": "boolean"
+    },
+    "message_id": {
+     "description": "pass to message_status to see whether it arrived",
+     "type": "integer"
+    },
+    "queue_position": {
+     "description": "this message's place in the recipient's queue; 1 means it is next",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "message_id",
+    "queue_position",
+    "manager_awake"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Call after list_terminals or create_terminal to run or control work in a managed terminal, keeping it visible and separate from the conversation. Provide exactly one of command or keys. A command is pasted and submitted with Enter, so it executes on the user's machine. Keys sends exact tmux key names for interactive control, such as [\"C-c\"] or [\"Up\", \"Enter\"]. Call read_terminal after sending to inspect the result.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "command": {
+     "description": "command text to paste and submit with Enter; provide exactly one of command or keys",
+     "type": "string"
+    },
+    "keys": {
+     "description": "exact tmux key names to send in order, such as C-c, Up, or Enter; provide exactly one of keys or command",
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    },
+    "terminal_id": {
+     "description": "terminal id returned by list_terminals or create_terminal",
+     "type": "string"
+    }
+   },
+   "required": [
+    "terminal_id"
+   ],
+   "type": "object"
+  },
+  "name": "send_terminal",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "sent": {
+     "description": "input kind sent: command or keys",
+     "type": "string"
+    },
+    "terminal_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "terminal_id",
+    "sent"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "The shared work list every session in this manager claims from; action picks the operation. list reads it: call it before starting work so two agents do not build the same thing, and before reporting progress on a fleet. create puts a piece of work up for any session to pick up, instead of holding the plan where nobody else sees it: split the plan into tasks when you spawn a fleet, and sequence with depends_on, which makes a dependent claimable the moment what it waits on finishes. claim takes a task before you start it, so no other session picks the same piece; omitting task_id takes the oldest unblocked pending task, which is how a worker finds its next job, and a task another session holds is refused with the holder named. finish marks a claimed task done, unblocking its dependents; call it the moment the work completes, since a task left in progress keeps other agents idle. release hands a claimed task back for another session. delete removes work that turned out not to be needed.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "action": {
+     "description": "list, create, claim, finish, release or delete",
+     "type": "string"
+    },
+    "body": {
+     "description": "create: full instruction for whoever claims it; it cannot see this conversation",
+     "type": "string"
+    },
+    "depends_on": {
+     "description": "create: ids of tasks that must be done first; a task with unfinished dependencies cannot be claimed",
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    },
+    "task_id": {
+     "description": "task to act on; omit on claim to take the oldest pending task nothing is blocking",
+     "type": "string"
+    },
+    "title": {
+     "description": "create: one-line summary of the work, specific enough that another agent knows what done looks like",
+     "type": "string"
+    }
+   },
+   "required": [
+    "action"
+   ],
+   "type": "object"
+  },
+  "name": "task",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "task": {
+     "additionalProperties": false,
+     "description": "the task acted on",
+     "properties": {
+      "blocked": {
+       "description": "whether unfinished dependencies currently stop this task being claimed",
+       "type": "boolean"
+      },
+      "blocked_by": {
+       "description": "the dependencies that are not done yet; the rest of depends_on are finished and in nobody's way",
+       "items": {
+        "type": "string"
+       },
+       "type": [
+        "null",
+        "array"
+       ]
+      },
+      "body": {
+       "description": "full instruction for whoever claims it",
+       "type": "string"
+      },
+      "depends_on": {
+       "description": "task ids that must be done before this one can be claimed",
+       "items": {
+        "type": "string"
+       },
+       "type": [
+        "null",
+        "array"
+       ]
+      },
+      "id": {
+       "description": "task id to claim, finish or release",
+       "type": "string"
+      },
+      "mine": {
+       "description": "whether the calling session holds the claim",
+       "type": "boolean"
+      },
+      "owner": {
+       "description": "session id holding the claim",
+       "type": "string"
+      },
+      "owner_name": {
+       "description": "name of the session holding the claim",
+       "type": "string"
+      },
+      "state": {
+       "description": "pending, in_progress or done",
+       "type": "string"
+      },
+      "title": {
+       "description": "one-line summary of the work",
+       "type": "string"
+      }
+     },
+     "required": [
+      "id",
+      "title",
+      "state",
+      "blocked",
+      "mine"
+     ],
+     "type": [
+      "null",
+      "object"
+     ]
+    },
+    "tasks": {
+     "description": "the whole shared list, for action list",
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "blocked": {
+        "description": "whether unfinished dependencies currently stop this task being claimed",
+        "type": "boolean"
+       },
+       "blocked_by": {
+        "description": "the dependencies that are not done yet; the rest of depends_on are finished and in nobody's way",
+        "items": {
+         "type": "string"
+        },
+        "type": [
+         "null",
+         "array"
+        ]
+       },
+       "body": {
+        "description": "full instruction for whoever claims it",
+        "type": "string"
+       },
+       "depends_on": {
+        "description": "task ids that must be done before this one can be claimed",
+        "items": {
+         "type": "string"
+        },
+        "type": [
+         "null",
+         "array"
+        ]
+       },
+       "id": {
+        "description": "task id to claim, finish or release",
+        "type": "string"
+       },
+       "mine": {
+        "description": "whether the calling session holds the claim",
+        "type": "boolean"
+       },
+       "owner": {
+        "description": "session id holding the claim",
+        "type": "string"
+       },
+       "owner_name": {
+        "description": "name of the session holding the claim",
+        "type": "string"
+       },
+       "state": {
+        "description": "pending, in_progress or done",
+        "type": "string"
+       },
+       "title": {
+        "description": "one-line summary of the work",
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "title",
+       "state",
+       "blocked",
+       "mine"
+      ],
+      "type": "object"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Park until another session stops working, instead of calling read_session in a loop. Call it after handing an agent a task when your next step depends on its result. By default it returns once the session reaches any state that means it stopped (finished, waiting, idle, errored or dead); pass until to wait for particular states. It counts from your own handoff. While a message you sent that session is still queued, its state describes the turn before, so the wait carries on until that message goes in and its turn ends. A timeout is a normal answer, not a failure: the result carries reached false and the actual state, and outcome says whether it reached, timed_out or died. Follow it with read_session to see what the agent produced.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    },
+    "timeout_s": {
+     "description": "seconds to wait before giving up, default 50, maximum 300; your own client may cut the call short before this",
+     "type": "integer"
+    },
+    "until": {
+     "description": "states that end the wait; defaults to every state that means the session stopped working (finished, waiting, idle, errored, dead). Valid values: starting, working, waiting, finished, idle, errored, dead",
+     "items": {
+      "type": "string"
+     },
+     "type": [
+      "null",
+      "array"
+     ]
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "wait_for_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "manager_awake": {
+     "description": "whether Agent Manager is running; session status only advances while it is, so a wait against a closed manager can only ever observe dead",
+     "type": "boolean"
+    },
+    "outcome": {
+     "description": "reached (it arrived at an awaited state), died (its pane is gone and dead was not among them), or timed_out",
+     "type": "string"
+    },
+    "reached": {
+     "description": "true when the session reached one of the awaited states",
+     "type": "boolean"
+    },
+    "session": {
+     "additionalProperties": false,
+     "properties": {
+      "agent_session_id": {
+       "description": "the agent CLI's own id for the conversation this session holds, once known",
+       "type": "string"
+      },
+      "archived": {
+       "description": "whether the session is archived out of the active list",
+       "type": "boolean"
+      },
+      "branch": {
+       "description": "branch of the worktree Agent Manager created for this session, when it has one",
+       "type": "string"
+      },
+      "directory": {
+       "description": "session's current working directory, or its launch directory when stopped",
+       "type": "string"
+      },
+      "environment": {
+       "description": "environment profile the session launches under, when it has one",
+       "type": "string"
+      },
+      "group": {
+       "description": "group path holding the session; empty is the root",
+       "type": "string"
+      },
+      "id": {
+       "description": "agent session id",
+       "type": "string"
+      },
+      "name": {
+       "description": "session name shown in Agent Manager",
+       "type": "string"
+      },
+      "running": {
+       "description": "whether the session currently has a live tmux pane",
+       "type": "boolean"
+      },
+      "self": {
+       "description": "whether this row is the calling session itself",
+       "type": "boolean"
+      },
+      "spawned_by": {
+       "description": "id of the session that created this Manager session, when recorded",
+       "type": "string"
+      },
+      "status": {
+       "description": "Agent Manager status: starting, working, waiting, finished, idle, errored or dead",
+       "type": "string"
+      },
+      "tool": {
+       "description": "agent CLI the session runs",
+       "type": "string"
+      },
+      "warning": {
+       "description": "set when the session started without the agent-manager tools because registering them timed out; it registers again on the next launch",
+       "type": "string"
+      }
+     },
+     "required": [
+      "id",
+      "name",
+      "tool",
+      "group",
+      "directory",
+      "status",
+      "running",
+      "archived",
+      "self"
+     ],
+     "type": "object"
+    },
+    "waited": {
+     "description": "how long the wait lasted",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session",
+    "reached",
+    "outcome",
+    "waited",
+    "manager_awake"
+   ],
+   "type": "object"
+  }
+ }
+]

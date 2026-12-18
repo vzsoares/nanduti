@@ -105,6 +105,51 @@ fn memory() -> (u64, u64) {
     (total, total.saturating_sub(field("MemAvailable:")))
 }
 
+/// The parent pid, or 0 when unknown.
+#[cfg(target_os = "macos")]
+pub fn ppid(pid: i32) -> i32 {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: info is a zeroed proc_bsdinfo of the size passed.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if n != size {
+        0
+    } else {
+        i32::try_from(info.pbi_ppid).unwrap_or(0)
+    }
+}
+
+/// The parent pid, or 0 when unknown.
+#[cfg(target_os = "linux")]
+pub fn ppid(pid: i32) -> i32 {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit_once(')')
+                .and_then(|(_, r)| r.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// `pid` and its ancestors, nearest first, up to init.
+pub fn ancestry(pid: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut p = pid;
+    while p > 1 && out.len() < 128 {
+        out.push(p);
+        p = ppid(p);
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 fn one(pid: i32) -> Proc {
     let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
@@ -228,6 +273,17 @@ mod tests {
         let h = host();
         assert!(h.cpus >= 1);
         assert!(h.mem_total > 0);
+    }
+
+    #[test]
+    fn ancestry_reaches_parent() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        let chain = ancestry(me);
+        assert_eq!(chain[0], me);
+        assert_eq!(
+            chain.get(1).copied(),
+            Some(i32::try_from(std::os::unix::process::parent_id()).unwrap())
+        );
     }
 
     #[test]

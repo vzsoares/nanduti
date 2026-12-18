@@ -22,15 +22,43 @@ pub struct Caller {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The client's pid; the daemon walks its ancestry to a pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    /// `CLAUDE_CODE_SESSION_ID`, looked up in conversation_owners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// `$TMUX` and `$TMUX_PANE`, for terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
 }
 
 impl Caller {
     pub fn from_env() -> Caller {
         Caller {
-            session_id: std::env::var("AGENT_MANAGER_SESSION_ID").ok().filter(|s| !s.is_empty()),
+            session_id: env_nonempty("AGENT_MANAGER_SESSION_ID"),
             cwd: std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()),
+            pid: Some(std::process::id().try_into().unwrap_or(0)),
+            conversation: env_nonempty("CLAUDE_CODE_SESSION_ID"),
+            tmux: env_nonempty("TMUX"),
+            pane: env_nonempty("TMUX_PANE"),
         }
     }
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|s| !s.is_empty())
+}
+
+/// Env a daemon must not inherit from the session that happened to start it.
+pub fn inherited_session_env(key: &str) -> bool {
+    key.starts_with("AGENT_MANAGER_")
+        || key.starts_with("CLAUDE")
+        || key == "ZEN_ROLE"
+        || key == "TMUX"
+        || key == "TMUX_PANE"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,10 +216,14 @@ fn start_daemon(paths: &Paths) -> RpcResult<()> {
         .map_err(|e| RpcError::new(format!("daemon log: {e}")))?;
     let log2 = log.try_clone().map_err(|e| RpcError::new(e.to_string()))?;
     let mut cmd = Command::new(exe);
+    for (k, _) in std::env::vars_os() {
+        if inherited_session_env(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
     cmd.arg("daemon")
         .env("NANDUTI_HOME", &paths.home)
         .env("NANDUTI_TMUX_SOCKET", &paths.socket_name)
-        .env_remove("AGENT_MANAGER_SESSION_ID")
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log2);

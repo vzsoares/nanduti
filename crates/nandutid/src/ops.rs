@@ -1,0 +1,1791 @@
+//! Session commands shared by the CLI and the MCP bridge. Every handler
+//! returns `{json, text}`: the structured result and the human line.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nanduti_core::git;
+use nanduti_core::launch::{self, Plan};
+use nanduti_core::rpc::{Request, RpcError, RpcResult};
+use nanduti_core::store::{
+    DEFAULT_INBOX_LIMITS, InboxMessage, Session, SessionColumn, SessionIntColumn, Store, now_ns,
+};
+use nanduti_core::sysstat;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{Daemon, Kick, Pane, delivery, lock, ops_more};
+
+pub const NO_CALLER: &str = "not inside an Agent Manager session or terminal (this process does not run in a pane Agent Manager runs, and AGENT_MANAGER_SESSION_ID is unset or was inherited by a process outside one, such as a daemon)";
+pub const MAX_MESSAGE_BYTES: usize = 8000;
+const MAX_SENDER_NAME: usize = 64;
+const RESTING: &[&str] = &["finished", "waiting", "idle", "errored", "dead"];
+const WAIT_DEFAULT: Duration = Duration::from_secs(50);
+const WAIT_MAX: Duration = Duration::from_secs(300);
+pub const AGENT_TOOLS: &[&str] = &["claude", "pi"];
+
+/// Which surface's command names go into error text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Vocab {
+    Cli,
+    Mcp,
+}
+
+impl Vocab {
+    pub fn term(self, key: &str) -> &'static str {
+        let cli = self == Vocab::Cli;
+        match key {
+            "list_sessions" => pick(cli, "agent-manager sessions", "list_sessions"),
+            "list_terminals" => pick(cli, "agent-manager terminal list", "list_terminals"),
+            "list_groups" => pick(cli, "agent-manager groups", "list_groups"),
+            "create_group" => pick(cli, "agent-manager create-group", "create_group"),
+            "create_terminal" => pick(cli, "agent-manager terminal create", "create_terminal"),
+            "spawn_tool" => pick(cli, "agent-manager spawn --tool", "create_session tool"),
+            "revive" => pick(cli, "agent-manager revive", "revive_session"),
+            "restore" => pick(cli, "agent-manager archive --restore", "archive_session archived false"),
+            "send" => pick(cli, "agent-manager send", "send_session"),
+            "read" => pick(cli, "agent-manager read", "read_session"),
+            "archive_self" => pick(cli, "agent-manager archive-self", "archive_self"),
+            "kill_self" => pick(cli, "agent-manager kill-self", "kill_self"),
+            _ => "",
+        }
+    }
+}
+
+fn pick(cli: bool, a: &'static str, b: &'static str) -> &'static str {
+    if cli { a } else { b }
+}
+
+/// The request's caller, resolved once.
+pub struct Ctx {
+    pub caller: Option<String>,
+    pub cwd: Option<String>,
+    pub vocab: Vocab,
+}
+
+impl Ctx {
+    pub fn new(d: &Daemon, req: &Request) -> RpcResult<Ctx> {
+        let vocab = if req.method == "tool" { Vocab::Mcp } else { Vocab::Cli };
+        Ok(Ctx {
+            caller: resolve_caller(d, req),
+            cwd: req.caller.cwd.clone(),
+            vocab,
+        })
+    }
+
+    pub fn t(&self, key: &str) -> &'static str {
+        self.vocab.term(key)
+    }
+
+    fn checked_id(&self) -> RpcResult<Option<&str>> {
+        match self.caller.as_deref() {
+            None | Some("") => Ok(None),
+            Some(id) if id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => Ok(Some(id)),
+            Some(id) => Err(RpcError::new(format!("invalid session id {}", go_quote(id)))),
+        }
+    }
+
+    /// The calling session, required.
+    pub fn require(&self, d: &Daemon) -> RpcResult<Session> {
+        let id = self.checked_id()?.ok_or_else(|| RpcError::new(NO_CALLER))?;
+        d.store()
+            .session(id)?
+            .ok_or_else(|| RpcError::new(format!("calling session {id} no longer exists")))
+    }
+
+    /// The calling session if there is one.
+    pub fn optional(&self, d: &Daemon) -> RpcResult<Option<Session>> {
+        match self.checked_id()? {
+            None => Ok(None),
+            Some(id) => d
+                .store()
+                .session(id)?
+                .map(Some)
+                .ok_or_else(|| RpcError::new(format!("calling session {id} no longer exists"))),
+        }
+    }
+
+    /// The MCP gate: a well-formed caller id, whether or not its row exists.
+    pub fn require_caller(&self, _d: &Daemon) -> RpcResult<()> {
+        self.checked_id()?.map(|_| ()).ok_or_else(|| RpcError::new(NO_CALLER))
+    }
+
+    pub fn caller_id(&self) -> &str {
+        self.caller.as_deref().unwrap_or("")
+    }
+}
+
+/// Ancestry to a pane, then the conversation owner, then the env, then the
+/// pane named by `$TMUX_PANE`. No process is started.
+fn resolve_caller(d: &Daemon, req: &Request) -> Option<String> {
+    let c = &req.caller;
+    if let Some(pid) = c.pid.filter(|p| *p > 1) {
+        let by_pid: HashMap<i32, String> = d.panes().into_iter().map(|(id, p)| (p.pid, id)).collect();
+        for p in sysstat::ancestry(pid) {
+            if let Some(id) = by_pid.get(&p) {
+                return Some(id.clone());
+            }
+        }
+    }
+    if let Some(conv) = c.conversation.as_deref()
+        && let Ok(Some(id)) = d.store().session_by_conversation(conv)
+    {
+        return Some(id);
+    }
+    if let Some(id) = c.session_id.clone() {
+        return Some(id);
+    }
+    let (Some(tmux), Some(pane)) = (c.tmux.as_deref(), c.pane.as_deref()) else {
+        return None;
+    };
+    let sock = tmux.split(',').next().unwrap_or("");
+    let lines = d
+        .tmux(&["display-message", "-p", "-t", pane, "#{socket_path}\t#{session_name}"])
+        .ok()?;
+    let (path, name) = lines.first()?.split_once('\t')?;
+    if path != sock {
+        return None;
+    }
+    name.strip_prefix("am_").map(str::to_string)
+}
+
+/// Go's %q for the plain strings these errors quote.
+pub fn go_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn out(json: Value, text: impl Into<String>) -> RpcResult {
+    Ok(json!({ "json": json, "text": text.into() }))
+}
+
+pub fn params<T: for<'de> Deserialize<'de>>(p: &Value) -> RpcResult<T> {
+    let v = if p.is_null() { json!({}) } else { p.clone() };
+    serde_json::from_value(v).map_err(|e| RpcError::new(format!("bad parameters: {e}")))
+}
+
+/// Random lowercase hex from the OS.
+pub fn rand_hex(n: usize) -> String {
+    use std::io::Read;
+    let mut buf = vec![0u8; n.div_ceil(2)];
+    if fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_err()
+    {
+        let t = now_ns().to_le_bytes();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = t[i % t.len()] ^ (i as u8).wrapping_mul(31);
+        }
+    }
+    let mut s: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    s.truncate(n);
+    s
+}
+
+pub fn uuid_v4() -> String {
+    let h = rand_hex(32);
+    let v = u8::from_str_radix(&h[16..17], 16).unwrap_or(0);
+    let variant = ["8", "9", "a", "b"][usize::from(v & 3)];
+    format!(
+        "{}-{}-4{}-{}{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        variant,
+        &h[17..20],
+        &h[20..32]
+    )
+}
+
+pub fn proactive(d: &Daemon) -> bool {
+    d.store().setting("coordination").ok().flatten().as_deref() == Some("proactive")
+}
+
+/// The daemon answering is the manager, so it is always awake.
+pub fn manager_awake(_d: &Daemon) -> bool {
+    true
+}
+
+// ---- session views ----
+
+pub fn session_json(d: &Daemon, s: &Session, is_self: bool, panes: &HashMap<String, Pane>) -> Value {
+    let pane = panes.get(&s.id);
+    let mut v = json!({
+        "id": s.id,
+        "name": s.name,
+        "tool": s.tool,
+        "group": s.group,
+        "directory": pane.map(|p| p.path.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| s.cwd.clone()),
+        "status": s.status,
+        "running": pane.is_some(),
+        "archived": s.archived,
+    });
+    let m = v.as_object_mut().expect("object literal");
+    for (k, val) in [
+        ("branch", &s.worktree_branch),
+        ("environment", &s.environment),
+        ("agent_session_id", &s.agent_session_id),
+        ("spawned_by", &s.spawned_by),
+    ] {
+        if !val.is_empty() {
+            m.insert(k.into(), json!(val));
+        }
+    }
+    m.insert("self".into(), json!(is_self));
+    let _ = d;
+    v
+}
+
+pub fn view(d: &Daemon, s: &Session, is_self: bool) -> Value {
+    session_json(d, s, is_self, &d.panes())
+}
+
+fn s_field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+pub fn format_session(v: &Value) -> String {
+    let group = match s_field(v, "group") {
+        "" => "root",
+        g => g,
+    };
+    let mut s = format!(
+        "{} (id {}) running {} in {} at {}",
+        s_field(v, "name"),
+        s_field(v, "id"),
+        s_field(v, "tool"),
+        group,
+        s_field(v, "directory")
+    );
+    for (k, label) in [
+        ("branch", " on branch "),
+        ("environment", " under environment "),
+        ("agent_session_id", " on conversation "),
+    ] {
+        let val = s_field(v, k);
+        if !val.is_empty() {
+            s.push_str(label);
+            s.push_str(val);
+        }
+    }
+    let sp = s_field(v, "spawned_by");
+    if !sp.is_empty() {
+        s.push_str("; spawned by ");
+        s.push_str(sp);
+    }
+    let w = s_field(v, "warning");
+    if !w.is_empty() {
+        s.push_str("\nwarning: ");
+        s.push_str(w);
+    }
+    s
+}
+
+pub fn format_list(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "no agent sessions".into();
+    }
+    rows.iter()
+        .map(|v| {
+            let mut l = format!(
+                "- {}; status={}; running={}",
+                format_session(v),
+                s_field(v, "status"),
+                v["running"].as_bool().unwrap_or(false)
+            );
+            if v["archived"].as_bool().unwrap_or(false) {
+                l.push_str("; archived");
+            }
+            if v["self"].as_bool().unwrap_or(false) {
+                l.push_str("; this session");
+            }
+            l
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The agent session a command targets.
+pub fn agent(d: &Daemon, ctx: &Ctx, id: &str) -> RpcResult<Session> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(RpcError::new(format!(
+            "session_id is empty; call {} to get one",
+            ctx.t("list_sessions")
+        )));
+    }
+    let s = d.store().session(id)?.ok_or_else(|| {
+        RpcError::new(format!(
+            "session {id} does not exist; call {} for current ids",
+            ctx.t("list_sessions")
+        ))
+    })?;
+    if s.is_terminal() {
+        return Err(RpcError::new(format!(
+            "session {id} is a terminal, not an agent; use the terminal tools for it"
+        )));
+    }
+    Ok(s)
+}
+
+// ---- dispatch ----
+
+pub fn cli(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
+    match method {
+        "sessions" => sessions(d, ctx, p),
+        "send" => send(d, ctx, p),
+        "read" => read(d, ctx, p),
+        "wait" => wait(d, ctx, p),
+        "message-status" => message_status(d, ctx, p),
+        "spawn" => spawn(d, ctx, p),
+        "archive" => archive(d, ctx, p),
+        "kill" => kill_cmd(d, ctx, p),
+        "revive" => revive(d, ctx, p),
+        "delete" => delete(d, ctx, p),
+        "rename" => rename_self(d, ctx, p),
+        "rename-session" => rename_session(d, ctx, p),
+        "archive-self" => after_turn(d, ctx, p, "archive"),
+        "kill-self" => after_turn(d, ctx, p, "kill"),
+        "move" => move_session(d, ctx, p),
+        "focus" => focus(d, ctx, p),
+        "track-conversation" => track_conversation(d, p),
+        other => ops_more::cli(d, ctx, other, p),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ListArgs {
+    all: bool,
+    limit: Option<i64>,
+    offset: i64,
+}
+
+fn sessions(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: ListArgs = params(p)?;
+    let me = ctx.caller_id().to_string();
+    let rows = {
+        let st = d.store();
+        let mut rows = st.sessions(false)?;
+        if a.all {
+            rows.extend(st.archived_sessions(a.limit.unwrap_or(i64::MAX), a.offset)?);
+        }
+        rows
+    };
+    let panes = d.panes();
+    let list: Vec<Value> = rows
+        .iter()
+        .filter(|s| !s.is_terminal())
+        .map(|s| session_json(d, s, s.id == me, &panes))
+        .collect();
+    let text = format_list(&list);
+    out(Value::Array(list), text)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SendArgs {
+    session_id: String,
+    message: String,
+    saved: String,
+    from: Option<String>,
+}
+
+pub fn fingerprint(body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    Sha256::digest(collapsed.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn expand_saved(d: &Daemon, saved: &str, text: &str) -> RpcResult<String> {
+    let text = text.trim();
+    if saved.is_empty() {
+        return Ok(text.to_string());
+    }
+    let preset = d
+        .store()
+        .preset(saved)
+        .map_err(|e| RpcError::new(format!("reading saved prompts: {e}")))?
+        .ok_or_else(|| RpcError::new(format!("saved prompt {} does not exist", go_quote(saved))))?;
+    Ok(with_instructions(&preset, text))
+}
+
+pub fn with_instructions(instructions: &str, task: &str) -> String {
+    match (instructions.is_empty(), task.is_empty()) {
+        (true, _) => task.to_string(),
+        (_, true) => instructions.to_string(),
+        _ => format!("{instructions}\n\n{task}"),
+    }
+}
+
+fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: SendArgs = params(p)?;
+    let body = expand_saved(d, &a.saved, &a.message)?;
+    if body.is_empty() {
+        return Err(RpcError::new("message is empty"));
+    }
+    if body.len() > MAX_MESSAGE_BYTES {
+        return Err(RpcError::new(format!(
+            "message is {} bytes, over the {MAX_MESSAGE_BYTES} byte limit; shorten it to the instruction and point the agent at a file or a task for the detail",
+            body.len()
+        )));
+    }
+    let (sender_id, sender_name) = match &a.from {
+        Some(from) => {
+            if let Some(me) = ctx.optional(d)? {
+                return Err(RpcError::new(format!(
+                    "a sender name is for a caller with no session on this machine; this runs as session {}, which is the sender",
+                    me.id
+                )));
+            }
+            if from.is_empty() {
+                return Err(RpcError::new("sender name is empty"));
+            }
+            if from.len() > MAX_SENDER_NAME {
+                return Err(RpcError::new(format!(
+                    "sender name is {} bytes, over the {MAX_SENDER_NAME} byte limit",
+                    from.len()
+                )));
+            }
+            if from.chars().any(char::is_control) {
+                return Err(RpcError::new(format!(
+                    "sender name {} holds a control character",
+                    go_quote(from)
+                )));
+            }
+            (String::new(), from.clone())
+        }
+        None => {
+            let me = ctx.require(d)?;
+            (me.id, me.name)
+        }
+    };
+    let target = agent(d, ctx, &a.session_id)?;
+    if target.id == sender_id {
+        return Err(RpcError::new("a session cannot message itself"));
+    }
+    deliverable(d, ctx, &target)?;
+    let now = now_ns();
+    let msg = InboxMessage {
+        session_id: target.id.clone(),
+        sender_id: sender_id.clone(),
+        sender_name,
+        fingerprint: fingerprint(&body),
+        body,
+        sent_at: now,
+        ..Default::default()
+    };
+    let (id, pos) = {
+        let st = d.store();
+        let id = st.enqueue(&msg, DEFAULT_INBOX_LIMITS)?;
+        if !sender_id.is_empty() {
+            st.mark_read(&sender_id, &target.id, now)?;
+        }
+        (id, st.queued_count(&target.id)?)
+    };
+    d.kick(Kick::Deliver(target.id.clone()));
+    d.changed(&target.id);
+    let awake = manager_awake(d);
+    let mut text = format!(
+        "queued message {id} for session {} at position {pos}",
+        a.session_id.trim()
+    );
+    if !awake {
+        text.push_str("; Agent Manager is not running, so it waits until the user opens it");
+    }
+    out(
+        json!({ "message_id": id, "queue_position": pos, "manager_awake": awake }),
+        text,
+    )
+}
+
+fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
+    if !d.running(&s.id) {
+        return Err(RpcError::new(format!(
+            "session {} is not running; revive it with {} first",
+            s.id,
+            ctx.t("revive")
+        )));
+    }
+    if s.archived {
+        return Err(RpcError::new(format!(
+            "session {} is archived, so Agent Manager no longer polls it; restore it with {} first",
+            s.id,
+            ctx.t("restore")
+        )));
+    }
+    if launch::tool(&s.tool).is_none() {
+        return Err(RpcError::new(format!(
+            "session {} gives Agent Manager no way to tell when it is ready to read a message: {} is not a CLI it supports",
+            s.id,
+            go_quote(&s.tool)
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReadArgs {
+    session_id: String,
+    styled: bool,
+}
+
+pub fn screen(d: &Daemon, id: &str, styled: bool) -> RpcResult<Option<String>> {
+    if !d.running(id) {
+        return Ok(None);
+    }
+    let target = Daemon::target(id);
+    let mut words = vec!["capture-pane", "-p", "-t", &target];
+    if styled {
+        words.insert(1, "-e");
+    }
+    Ok(Some(d.tmux(&words)?.join("\n")))
+}
+
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match it.peek() {
+            Some('[') => {
+                it.next();
+                for c in it.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                it.next();
+                while let Some(c) = it.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' && it.peek() == Some(&'\\') {
+                        it.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                it.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn read(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: ReadArgs = params(p)?;
+    ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    let raw = match screen(d, &target.id, a.styled)? {
+        Some(s) => s,
+        None => {
+            let snap = d.store().snapshot(&target.id)?;
+            if snap.is_empty() {
+                return Err(RpcError::new(format!(
+                    "session {} is not running and has no captured screen",
+                    target.id
+                )));
+            }
+            snap
+        }
+    };
+    let text = if a.styled { raw } else { strip_ansi(&raw) };
+    let text = text.trim_end_matches(['\r', '\n']).to_string();
+    let v = view(d, &target, target.id == ctx.caller_id());
+    let shown = if text.is_empty() {
+        "session screen is empty".to_string()
+    } else {
+        text.clone()
+    };
+    out(json!({ "session": v, "output": text }), shown)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WaitArgs {
+    session_id: String,
+    until: Option<Vec<String>>,
+    timeout: Option<String>,
+    timeout_s: Option<i64>,
+}
+
+/// Go's `time.ParseDuration` for the units a person types.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    if s == "0" {
+        return Some(Duration::ZERO);
+    }
+    let mut total = 0f64;
+    let mut rest = s;
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let num: f64 = rest[..end].parse().ok()?;
+        rest = &rest[end..];
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let mult = match &rest[..unit_end] {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total += num * mult;
+        rest = &rest[unit_end..];
+    }
+    Some(Duration::from_secs_f64(total))
+}
+
+/// Go's `Duration.String()` for whole seconds.
+pub fn go_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs == 0 {
+        return "0s".into();
+    }
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}h{m}m{s}s")
+    } else if m > 0 {
+        format!("{m}m{s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn wait(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: WaitArgs = params(p)?;
+    let mut until: Vec<String> = Vec::new();
+    for raw in a.until.unwrap_or_default() {
+        for part in raw.split(',') {
+            let s = part.trim().to_lowercase();
+            if s.is_empty() {
+                continue;
+            }
+            if !launch::STATUSES.contains(&s.as_str()) {
+                return Err(RpcError::new(format!(
+                    "unknown state {}; valid states are dead, errored, finished, idle, starting, waiting, working",
+                    go_quote(&s)
+                )));
+            }
+            if !until.contains(&s) {
+                until.push(s);
+            }
+        }
+    }
+    if until.is_empty() {
+        until = RESTING.iter().map(|s| s.to_string()).collect();
+    }
+    let timeout = match (a.timeout_s, a.timeout.as_deref()) {
+        (Some(s), _) => {
+            if !(0..=300).contains(&s) {
+                return Err(RpcError::new(format!(
+                    "timeout {} is outside 0 to 5m0s; wait again when this one returns",
+                    go_duration(Duration::from_secs(s.unsigned_abs()))
+                )));
+            }
+            Duration::from_secs(s.unsigned_abs())
+        }
+        (None, Some(t)) => {
+            let dur = parse_duration(t).ok_or_else(|| {
+                RpcError::new(format!(
+                    "invalid value {} for flag -timeout: parse error; usage: agent-manager wait <session-id> [--until <state>] [--timeout <duration>] [--json]",
+                    go_quote(t)
+                ))
+            })?;
+            if t.trim_start().starts_with('-') || dur > WAIT_MAX {
+                return Err(RpcError::new(format!(
+                    "timeout {} is outside 0 to 5m0s; wait again when this one returns",
+                    t.trim()
+                )));
+            }
+            dur
+        }
+        (None, None) => WAIT_DEFAULT,
+    };
+    ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    if target.id == ctx.caller_id() {
+        return Err(RpcError::new(
+            "a session cannot wait on itself; it is the one making this call",
+        ));
+    }
+    if target.archived {
+        return Err(RpcError::new(format!(
+            "session {} is archived, so its status no longer advances; restore it with {} first",
+            target.id,
+            ctx.t("restore")
+        )));
+    }
+    let events = crate::subscribe_internal(d);
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let me = ctx.caller_id().to_string();
+    let (outcome, row) = loop {
+        let row = d.store().require_session(&target.id)?;
+        let running = d.running(&row.id);
+        let state = if running {
+            row.status.clone()
+        } else {
+            "dead".to_string()
+        };
+        if until.contains(&state) && !(running && awaits_delivery(d, &me, &row)) {
+            break ("reached", Session { status: state, ..row });
+        }
+        if !running {
+            break ("died", Session { status: state, ..row });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break ("timed_out", Session { status: state, ..row });
+        }
+        let _ = events.recv_timeout((deadline - now).min(Duration::from_secs(2)));
+    };
+    let waited = go_duration(Duration::from_secs_f64(start.elapsed().as_secs_f64().round()));
+    let awake = manager_awake(d);
+    let v = view(d, &row, false);
+    let mut text = format!("{} is {} after {waited}", format_session(&v), row.status);
+    match outcome {
+        "timed_out" => text = format!("timed out: {text}"),
+        "died" => text = format!("the session died before reaching any awaited state: {text}"),
+        _ => {}
+    }
+    if !awake {
+        text.push_str("; Agent Manager is not running, so this status is the last one it recorded");
+    }
+    out(
+        json!({ "session": v, "reached": outcome == "reached", "outcome": outcome, "waited": waited, "manager_awake": awake }),
+        text,
+    )
+}
+
+/// The caller still has a message on its way to `s`, so its rest is stale.
+fn awaits_delivery(d: &Daemon, caller: &str, s: &Session) -> bool {
+    if caller.is_empty() {
+        return false;
+    }
+    d.store()
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND \
+             ((delivered_at = 0) OR (delivered_at > ?3 AND dropped_at = 0)))",
+            rusqlite::params![s.id, caller, s.last_status_at],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StatusArgs {
+    message_id: Value,
+}
+
+fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: StatusArgs = params(p)?;
+    let id = match &a.message_id {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        let shown = a
+            .message_id
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| a.message_id.to_string());
+        RpcError::new(format!(
+            "message id {} is not a number; agent-manager send prints the id it queued",
+            go_quote(&shown)
+        ))
+    })?;
+    let me = ctx.require(d)?;
+    let m = d.store().message(id)?.filter(|m| m.sender_id == me.id).ok_or_else(|| {
+        RpcError::new(format!(
+            "message {id} was not sent by this session, or has aged out of the log"
+        ))
+    })?;
+    let mut state = m.status().to_string();
+    let mut reason = match state.as_str() {
+        "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, or saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
+        "dropped" => "Agent Manager could not type it into the pane, and never retries a message; send it again".to_string(),
+        "submitted" => "Agent Manager typed it into the prompt and pressed Enter, and the session has not reported a turn on it yet. A hook there can still turn it away. It reads delivered once the session reports that turn, and unsubmitted if the session comes to rest without one".to_string(),
+        _ => String::new(),
+    };
+    if state == "queued" {
+        let held = delivery::held_reason(d, &m.session_id, ctx);
+        if !held.is_empty() {
+            state = "held".into();
+            reason = held;
+        }
+    }
+    let mut v = json!({ "message_id": m.id, "session_id": m.session_id, "body": m.body, "state": state });
+    let mut text = format!("message {} to session {} is {state}", m.id, m.session_id);
+    if state == "delivered" || state == "answered" {
+        let at = rfc3339(m.delivered_at);
+        text.push_str(&format!(" (delivered {at})"));
+        v["delivered_at"] = json!(at);
+    }
+    if !reason.is_empty() {
+        text.push_str(": ");
+        text.push_str(&reason);
+        v["reason"] = json!(reason);
+    }
+    out(v, text)
+}
+
+/// RFC 3339 in the local zone, seconds precision.
+pub fn rfc3339(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let t: libc::time_t = secs;
+    // SAFETY: tm is a zeroed out-struct; localtime_r is thread safe.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    let off = tm.tm_gmtoff;
+    let sign = if off < 0 { '-' } else { '+' };
+    let off = off.abs();
+    let zone = if off == 0 {
+        "Z".to_string()
+    } else {
+        format!("{sign}{:02}:{:02}", off / 3600, (off % 3600) / 60)
+    };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{zone}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// `2006-01-02 15:04` in the local zone.
+pub fn local_minute(ns: i64) -> String {
+    let full = rfc3339(ns);
+    format!("{} {}", &full[0..10], &full[11..16])
+}
+
+// ---- spawn ----
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SpawnArgs {
+    pub name: String,
+    pub prompt: String,
+    pub saved: String,
+    pub tool: String,
+    pub model: String,
+    pub effort: String,
+    pub profile: String,
+    pub environment: Option<String>,
+    pub group: Option<String>,
+    pub directory: String,
+    pub worktree: Option<bool>,
+    pub resume: String,
+}
+
+pub fn trim_group(g: &str) -> String {
+    g.trim_matches(|c: char| c == '/' || c.is_whitespace()).to_string()
+}
+
+pub fn expand_dir(raw: &str, base: Option<&str>) -> RpcResult<PathBuf> {
+    let mut p = if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        PathBuf::from(format!("{home}{}", &raw[1..]))
+    } else {
+        PathBuf::from(raw)
+    };
+    if p.is_relative() {
+        let b = base
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        p = b.join(p);
+    }
+    let meta = fs::metadata(&p).map_err(|e| RpcError::new(format!("directory {}: {e}", p.display())))?;
+    if !meta.is_dir() {
+        return Err(RpcError::new(format!("{} is not a directory", p.display())));
+    }
+    Ok(p)
+}
+
+/// The nearest group on `path`'s chain where `f` is set.
+pub fn inherit(st: &Store, group: &str, f: impl Fn(&nanduti_core::store::Group) -> String) -> RpcResult<String> {
+    let mut g = group.to_string();
+    while !g.is_empty() {
+        if let Some(row) = st.group(&g)? {
+            let v = f(&row);
+            if !v.is_empty() {
+                return Ok(v);
+            }
+        }
+        g = g.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+    }
+    Ok(String::new())
+}
+
+pub fn check_group(st: &Store, ctx: &Ctx, g: &str) -> RpcResult<()> {
+    if g.is_empty() {
+        return Ok(());
+    }
+    match st.group(g)? {
+        None => Err(RpcError::new(format!(
+            "group {} does not exist; call {} for the existing ones or {} to add it",
+            go_quote(g),
+            ctx.t("list_groups"),
+            ctx.t("create_group")
+        ))),
+        Some(row) if row.archived => Err(RpcError::new(format!(
+            "group {} is archived; restore it in Agent Manager first",
+            go_quote(g)
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+pub fn check_env(st: &Store, name: &str) -> RpcResult<BTreeMap<String, String>> {
+    if name.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if let Some(vars) = st.env_profile(name)? {
+        return Ok(vars);
+    }
+    let names: Vec<String> = st.env_profiles()?.into_iter().map(|(n, _)| n).collect();
+    if names.is_empty() {
+        Err(RpcError::new(format!(
+            "environment {} does not exist, and none is defined; create one with agent-manager env set",
+            go_quote(name)
+        )))
+    } else {
+        Err(RpcError::new(format!(
+            "environment {} does not exist; defined are {}",
+            go_quote(name),
+            names.join(", ")
+        )))
+    }
+}
+
+pub fn pane_size(d: &Daemon) -> Option<(String, String)> {
+    let v = d.store().setting("pane_size").ok().flatten()?;
+    let (w, h) = v.split_once('x')?;
+    let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
+    (w > 0 && h > 0).then(|| (w.to_string(), h.to_string()))
+}
+
+fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: SpawnArgs = params(p)?;
+    let caller = ctx.optional(d)?;
+    let caller_agent = caller.as_ref().filter(|c| !c.is_terminal());
+    let tool_name = if !a.tool.is_empty() {
+        a.tool.clone()
+    } else if let Some(c) = caller_agent {
+        c.tool.clone()
+    } else {
+        default_tool(d)?
+    };
+    let tool = launch::tool(&tool_name).ok_or_else(|| {
+        RpcError::new(format!(
+            "tool {} is not configured; configured tools are {}",
+            go_quote(&tool_name),
+            AGENT_TOOLS.join(", ")
+        ))
+    })?;
+    if tool.command.is_empty() {
+        return Err(RpcError::new(format!(
+            "tool {} opens a shell, not an agent; use {} for that",
+            go_quote(&tool_name),
+            ctx.t("create_terminal")
+        )));
+    }
+    let _spawning = lock(&d.spawn_lock);
+    let (group, explicit_group) = match &a.group {
+        Some(g) => (trim_group(g), true),
+        None => (caller.as_ref().map(|c| c.group.clone()).unwrap_or_default(), false),
+    };
+    let (dir, env_name, env_vars, preset_prompt, want_worktree, base) = {
+        let st = d.store();
+        check_group(&st, ctx, &group)?;
+        let dir = if !a.directory.is_empty() {
+            expand_dir(&a.directory, ctx.cwd.as_deref())?
+        } else {
+            let from_group = if explicit_group {
+                inherit(&st, &group, |g| g.path.clone())?
+            } else {
+                String::new()
+            };
+            if !from_group.is_empty() {
+                expand_dir(&from_group, None)?
+            } else if let Some(c) = &caller {
+                let pane_cwd = d.panes().get(&c.id).map(|p| p.path.clone()).unwrap_or_default();
+                let cwd = if pane_cwd.is_empty() {
+                    ctx.cwd.clone().unwrap_or_else(|| c.cwd.clone())
+                } else {
+                    pane_cwd
+                };
+                PathBuf::from(cwd)
+            } else {
+                PathBuf::from(ctx.cwd.clone().unwrap_or_else(|| ".".into()))
+            }
+        };
+        let env_name = match &a.environment {
+            Some(e) => e.trim().to_string(),
+            None => {
+                let g = inherit(&st, &group, |g| g.environment.clone())?;
+                if g.is_empty() {
+                    caller.as_ref().map(|c| c.environment.clone()).unwrap_or_default()
+                } else {
+                    g
+                }
+            }
+        };
+        let env_vars = check_env(&st, &env_name)?;
+        drop(st);
+        let prompt = expand_saved(d, &a.saved, &a.prompt)?;
+        let st = d.store();
+        let want = match a.worktree {
+            Some(w) => w,
+            None => match inherit(&st, &group, |g| g.worktree.clone())?.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => st.setting("worktree_default")?.as_deref() == Some("on"),
+            },
+        };
+        let base = inherit(&st, &group, |g| g.base.clone())?;
+        (dir, env_name, env_vars, prompt, want, base)
+    };
+    let id = new_id(d)?;
+    let named = !a.name.trim().is_empty();
+    let name = if named {
+        a.name.trim().to_string()
+    } else {
+        format!("{}-{}", tool.name, &id[..4])
+    };
+    if named && !d.store().live_named(&name, &group)?.is_empty() {
+        let other = d.store().live_named(&name, &group)?.remove(0);
+        return Err(RpcError::new(format!(
+            "a session named {} already runs in {} (id {other}); message it with {} or pick another name",
+            go_quote(&name),
+            if group.is_empty() { "the root group" } else { &group },
+            ctx.t("send")
+        )));
+    }
+    let mut warning = String::new();
+    let mut cwd = dir.clone();
+    let (mut wt_repo, mut wt_branch) = (String::new(), String::new());
+    if want_worktree {
+        match git::repo_root(&dir) {
+            Ok(root) => {
+                let base = if base.is_empty() {
+                    git::default_base(&root)
+                } else {
+                    base
+                };
+                if d.store().setting("worktree_fetch")?.as_deref() != Some("off") {
+                    git::fetch_base(&root, &base);
+                }
+                let (path, branch) = git::add_worktree(&root, &name, &base).map_err(|e| {
+                    RpcError::new(format!(
+                        "{} cannot host a worktree: {e:#}; pass worktree false to spawn there anyway",
+                        dir.display()
+                    ))
+                })?;
+                cwd = path;
+                wt_repo = root.to_string_lossy().into_owned();
+                wt_branch = branch;
+            }
+            Err(e) if a.worktree == Some(true) => {
+                return Err(RpcError::new(format!(
+                    "{} cannot host a worktree: {e:#}; pass worktree false to spawn there anyway",
+                    dir.display()
+                )));
+            }
+            Err(_) => {
+                warning = format!(
+                    "{} is not inside a git repository, so this session works there without a worktree",
+                    dir.display()
+                )
+            }
+        }
+    }
+    let conversation = if a.resume.is_empty() {
+        uuid_v4()
+    } else {
+        a.resume.clone()
+    };
+    let now = now_ns();
+    let row = Session {
+        id: id.clone(),
+        name,
+        tool: tool.name.to_string(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        group,
+        status: "starting".into(),
+        created_at: now,
+        agent_session_id: conversation.clone(),
+        worktree_repo: wt_repo.clone(),
+        worktree_branch: wt_branch,
+        launch_prompt: preset_prompt.clone(),
+        tmux_socket: d.socket_name().to_string(),
+        model: a.model.clone(),
+        effort: a.effort.clone(),
+        environment: env_name,
+        spawned_by: caller_agent.map(|c| c.id.clone()).unwrap_or_default(),
+        ..Default::default()
+    };
+    d.store().insert_session(&row)?;
+    let plan = Plan {
+        id: id.clone(),
+        tool,
+        prompt: launch::compose_prompt(named, &preset_prompt),
+        conversation,
+        resume: !a.resume.is_empty(),
+        model: a.model,
+        effort: a.effort,
+        launch: now,
+    };
+    if let Err(e) = start_pane(d, &row, &plan, &env_vars, false) {
+        let _ = d.store().delete_session(&id);
+        if !wt_repo.is_empty() {
+            let _ = git::remove_worktree_if_clean(Path::new(&wt_repo), &cwd, &row.worktree_branch);
+        }
+        return Err(e);
+    }
+    {
+        let st = d.store();
+        st.set_int(&id, SessionIntColumn::AgentLaunchedAt, now)?;
+        st.conn.execute(
+            "INSERT OR IGNORE INTO conversation_owners (conversation_id, session_id) VALUES (?1, ?2)",
+            rusqlite::params![row.agent_session_id, id],
+        )?;
+    }
+    let _ = d.refresh_panes();
+    let fresh = d.store().require_session(&id)?;
+    let mut v = view(d, &fresh, false);
+    v["running"] = json!(true);
+    if !warning.is_empty() {
+        v["warning"] = json!(warning);
+    }
+    d.emit(json!({ "event": "sessions" }));
+    let text = format!("created {}", format_session(&v));
+    out(v, text)
+}
+
+pub fn default_tool(d: &Daemon) -> RpcResult<String> {
+    let st = d.store();
+    let hidden: Vec<String> = st
+        .setting("hidden_tools")?
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(t) = st
+        .setting("default_tool")?
+        .filter(|t| !t.is_empty() && !hidden.contains(t))
+    {
+        return Ok(t);
+    }
+    AGENT_TOOLS
+        .iter()
+        .find(|t| !hidden.iter().any(|h| h == *t))
+        .map(|t| t.to_string())
+        .ok_or_else(|| {
+            RpcError::new(format!(
+                "every agent CLI is turned off for new sessions in settings; name one with agent-manager spawn --tool (configured tools are {})",
+                AGENT_TOOLS.join(", ")
+            ))
+        })
+}
+
+pub fn new_id(d: &Daemon) -> RpcResult<String> {
+    for _ in 0..16 {
+        let id = rand_hex(8);
+        if d.store().session(&id)?.is_none() {
+            return Ok(id);
+        }
+    }
+    Err(RpcError::new("could not mint a free session id"))
+}
+
+/// The pane env for a launch.
+fn launch_env(
+    d: &Daemon,
+    s: &Session,
+    plan_launch: i64,
+    profile: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = profile.clone();
+    env.insert("AGENT_MANAGER_SESSION_ID".into(), s.id.clone());
+    env.insert("AGENT_MANAGER_LAUNCH".into(), plan_launch.to_string());
+    if launch::tool(&s.tool).is_some_and(|t| t.hooks) {
+        env.insert(
+            "AGENT_MANAGER_STATUS_FILE".into(),
+            d.files().status_file(&s.id).to_string_lossy().into_owned(),
+        );
+    }
+    env
+}
+
+/// Write the launch script and open (or reuse) the pane.
+pub fn start_pane(
+    d: &Daemon,
+    s: &Session,
+    plan: &Plan,
+    profile: &BTreeMap<String, String>,
+    in_existing: bool,
+) -> RpcResult<()> {
+    let files = d.files();
+    let command = launch::agent_command(&files, plan)?;
+    let wrapped = if command.is_empty() {
+        String::new()
+    } else {
+        launch::wrap_agent(&files, &s.id, plan.launch, &command)
+    };
+    let _ = fs::remove_file(files.agent_file(&s.id));
+    let env = launch_env(d, s, plan.launch, profile);
+    let body = launch::script(&env, &wrapped);
+    let tmp = d.paths.home.join("tmp");
+    if in_existing {
+        let path = launch::write_script(&tmp, &format!("am-relaunch-{}-{}.sh", s.id, rand_hex(6)), &body)?;
+        let line = format!("exec sh {}", launch::sh_quote(&path.to_string_lossy()));
+        d.tmux(&["send-keys", "-t", &Daemon::target(&s.id), "-l", "--", &line])?;
+        d.tmux(&["send-keys", "-t", &Daemon::target(&s.id), "Enter"])?;
+        return Ok(());
+    }
+    let path = launch::write_script(&tmp, &format!("am-launch-{}.sh", s.id), &body)?;
+    let name = nanduti_core::tmux::session_name(&s.id);
+    let cmd = format!("exec sh {}", launch::sh_quote(&path.to_string_lossy()));
+    let mut words: Vec<&str> = vec!["new-session", "-d", "-s", &name, "-c", &s.cwd];
+    let size = pane_size(d);
+    if let Some((w, h)) = &size {
+        words.extend(["-x", w, "-y", h]);
+    }
+    words.push(&cmd);
+    if let Err(e) = d.tmux(&words) {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    let label = if s.group.is_empty() {
+        s.name.clone()
+    } else {
+        format!("{} · {}", s.group, s.name)
+    };
+    let label: String = label
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace('#', "##");
+    let _ = d.tmux(&["set-option", "-t", &name, "status-left-length", "80"]);
+    let _ = d.tmux(&["set-option", "-t", &name, "status-left", &format!(" {label} ")]);
+    Ok(())
+}
+
+// ---- lifecycle ----
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct IdArgs {
+    session_id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ArchiveArgs {
+    session_id: String,
+    archived: Option<bool>,
+    restore: bool,
+}
+
+pub fn capture_snapshot(d: &Daemon, id: &str) {
+    if let Ok(Some(text)) = screen(d, id, true) {
+        let _ = d.store().set_field(id, SessionColumn::Snapshot, &text);
+    }
+}
+
+fn archive(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: ArchiveArgs = params(p)?;
+    let archived = a.archived.unwrap_or(!a.restore);
+    ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    if archived && target.id == ctx.caller_id() {
+        return Err(RpcError::new(format!(
+            "a session archives itself with {}, which waits for this turn to end",
+            ctx.t("archive_self")
+        )));
+    }
+    set_archived(d, &target, archived)?;
+    let row = d.store().require_session(&target.id)?;
+    let v = view(d, &row, false);
+    let verb = if archived { "archived" } else { "restored" };
+    let text = format!("{verb} {}", format_session(&v));
+    out(v, text)
+}
+
+pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
+    if archived && d.running(&s.id) {
+        capture_snapshot(d, &s.id);
+    }
+    let st = d.store();
+    st.set_archived(&s.id, archived)?;
+    st.conn.execute(
+        "UPDATE sessions SET archived = ?2 WHERE parent_id = ?1",
+        rusqlite::params![s.id, archived as i64],
+    )?;
+    if !archived {
+        let mut g = s.group.clone();
+        while !g.is_empty() {
+            st.set_group_archived(&g, false)?;
+            g = g.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+        }
+    }
+    drop(st);
+    d.changed(&s.id);
+    if !archived {
+        let row = d.store().require_session(&s.id)?;
+        d.reconcile(&row);
+    }
+    Ok(())
+}
+
+pub fn kill_session(d: &Daemon, s: &Session) -> RpcResult<()> {
+    if d.running(&s.id) {
+        capture_snapshot(d, &s.id);
+        let _ = d.tmux(&["kill-session", "-t", &nanduti_core::tmux::session_name(&s.id)]);
+    }
+    let _ = fs::remove_file(d.files().status_file(&s.id));
+    lock(&d.panes).remove(&s.id);
+    d.set_status(&s.id, "dead");
+    d.changed(&s.id);
+    Ok(())
+}
+
+fn kill_cmd(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: IdArgs = params(p)?;
+    ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    if target.id == ctx.caller_id() {
+        return Err(RpcError::new(format!(
+            "a session kills itself with {}, which waits for this turn to end",
+            ctx.t("kill_self")
+        )));
+    }
+    kill_session(d, &target)?;
+    let row = d.store().require_session(&target.id)?;
+    let mut v = view(d, &row, false);
+    v["running"] = json!(false);
+    v["status"] = json!("dead");
+    let text = format!("killed {}", format_session(&v));
+    out(v, text)
+}
+
+pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {
+    if s.archived {
+        return Err(RpcError::new(format!(
+            "session {} is archived; restore it before reviving",
+            s.name
+        )));
+    }
+    let tool =
+        launch::tool(&s.tool).ok_or_else(|| RpcError::new(format!("tool {} is no longer configured", s.tool)))?;
+    if tool.command.is_empty() {
+        return Err(RpcError::new(format!(
+            "{} is a shell; its pane is already open",
+            s.name
+        )));
+    }
+    if !Path::new(&s.cwd).is_dir() {
+        return Err(RpcError::new(format!("working directory no longer exists: {}", s.cwd)));
+    }
+    let running = d.running(&s.id);
+    if running && d.agent_alive(s) {
+        return Err(RpcError::new(format!(
+            "session {} is still running; revive brings back an agent that exited",
+            s.id
+        )));
+    }
+    let profile = check_env(&d.store(), &s.environment)?;
+    let now = now_ns();
+    let plan = Plan {
+        id: s.id.clone(),
+        tool,
+        prompt: String::new(),
+        conversation: s.agent_session_id.clone(),
+        resume: !s.agent_session_id.is_empty(),
+        model: s.model.clone(),
+        effort: s.effort.clone(),
+        launch: now,
+    };
+    let plan = if plan.conversation.is_empty() {
+        Plan {
+            prompt: String::new(),
+            ..plan
+        }
+    } else {
+        plan
+    };
+    {
+        let st = d.store();
+        st.set_int(&s.id, SessionIntColumn::AgentLaunchedAt, now)?;
+        st.set_status(&s.id, "starting")?;
+        st.set_int(&s.id, SessionIntColumn::Acked, 0)?;
+        st.set_field(&s.id, SessionColumn::TmuxSocket, d.socket_name())?;
+    }
+    start_pane(d, s, &plan, &profile, running)?;
+    let _ = d.refresh_panes();
+    d.changed(&s.id);
+    Ok(())
+}
+
+fn revive(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: IdArgs = params(p)?;
+    ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    revive_session(d, &target)?;
+    let row = d.store().require_session(&target.id)?;
+    let mut v = view(d, &row, false);
+    v["running"] = json!(true);
+    let text = format!("revived {}", format_session(&v));
+    out(v, text)
+}
+
+/// Remove a session for good: pane, nested terminals, hook files, row, and
+/// its worktree when nothing is left in it. Returns the worktree notice.
+pub fn delete_session(d: &Daemon, s: &Session) -> RpcResult<String> {
+    let children: Vec<Session> = d
+        .store()
+        .sessions(true)?
+        .into_iter()
+        .filter(|c| c.parent_id == s.id)
+        .collect();
+    for c in children.iter().chain(std::iter::once(s)) {
+        if d.running(&c.id) {
+            let _ = d.tmux(&["kill-session", "-t", &nanduti_core::tmux::session_name(&c.id)]);
+        }
+        for f in d.files().session_files(&c.id) {
+            let _ = fs::remove_file(f);
+        }
+        let st = d.store();
+        st.delete_session(&c.id)?;
+        st.conn.execute(
+            "UPDATE tasks SET state = 'pending', owner_session_id = '', updated_at = ?2 WHERE owner_session_id = ?1 AND state = 'in_progress'",
+            rusqlite::params![c.id, now_ns()],
+        )?;
+        drop(st);
+        lock(&d.panes).remove(&c.id);
+    }
+    let mut notice = String::new();
+    if !s.worktree_branch.is_empty() && !s.worktree_repo.is_empty() {
+        let shared: bool =
+            d.store()
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE cwd = ?1)", [&s.cwd], |r| {
+                    r.get(0)
+                })?;
+        if !shared
+            && let Some(n) =
+                git::remove_worktree_if_clean(Path::new(&s.worktree_repo), Path::new(&s.cwd), &s.worktree_branch)
+        {
+            notice = n;
+        }
+    }
+    d.emit(json!({ "event": "sessions" }));
+    Ok(notice)
+}
+
+fn delete(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: IdArgs = params(p)?;
+    let caller = ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    if let Some(c) = &caller
+        && (c.id == target.id || c.parent_id == target.id)
+    {
+        return Err(RpcError::new(format!(
+            "a session cannot delete itself; end it with {} or {}, which wait for this turn to end",
+            ctx.t("archive_self"),
+            ctx.t("kill_self")
+        )));
+    }
+    let mut v = view(d, &target, false);
+    let notice = delete_session(d, &target)?;
+    v["running"] = json!(false);
+    let mut text = format!("deleted {}", format_session(&v));
+    if !notice.is_empty() {
+        text.push('\n');
+        text.push_str(&notice);
+        v["notice"] = json!(notice);
+    }
+    out(v, text)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RenameArgs {
+    session_id: String,
+    name: String,
+}
+
+pub fn normalize_name(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+pub fn rename(d: &Daemon, s: &Session, name: &str) -> RpcResult<String> {
+    let name = normalize_name(name);
+    if name.is_empty() {
+        return Err(RpcError::new("name cannot be empty"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(RpcError::new("a session name cannot contain control characters"));
+    }
+    d.store().set_field(&s.id, SessionColumn::Name, &name)?;
+    let label = if s.group.is_empty() {
+        name.clone()
+    } else {
+        format!("{} · {name}", s.group)
+    };
+    let _ = d.tmux(&[
+        "set-option",
+        "-t",
+        &nanduti_core::tmux::session_name(&s.id),
+        "status-left",
+        &format!(" {} ", label.replace('#', "##")),
+    ]);
+    d.changed(&s.id);
+    Ok(name)
+}
+
+fn rename_self(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: RenameArgs = params(p)?;
+    if a.name.trim().is_empty() {
+        return Err(RpcError::new("name is empty"));
+    }
+    let me = ctx.require(d)?;
+    let applied = rename(d, &me, &a.name)?;
+    out(Value::Null, format!("session renamed to {applied}"))
+}
+
+fn rename_session(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: RenameArgs = params(p)?;
+    if let Some(me) = ctx.optional(d)? {
+        return Err(RpcError::new(format!(
+            "renaming is for the user's rename key on another machine; session {} names itself with agent-manager rename",
+            me.id
+        )));
+    }
+    let target = agent(d, ctx, &a.session_id)?;
+    rename(d, &target, &a.name)?;
+    let row = d.store().require_session(&target.id)?;
+    let v = view(d, &row, false);
+    let text = format!("renamed {}", format_session(&v));
+    out(v, text)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CancelArgs {
+    cancel: bool,
+}
+
+fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
+    let a: CancelArgs = params(p)?;
+    let me = ctx.require(d)?;
+    if me.is_terminal() {
+        return Err(RpcError::new("this session is a terminal, which has no turns to end"));
+    }
+    let awake = manager_awake(d);
+    let st = d.store();
+    if a.cancel {
+        if me.after_turn.is_empty() {
+            return out(json!({ "manager_awake": awake }), "no archive or kill was pending");
+        }
+        st.set_field(&me.id, SessionColumn::AfterTurn, "")?;
+        st.set_int(&me.id, SessionIntColumn::AfterTurnAt, 0)?;
+        let text = format!(
+            "canceled the pending {}; this session stays as it is when the turn ends",
+            me.after_turn
+        );
+        return out(json!({ "canceled": me.after_turn, "manager_awake": awake }), text);
+    }
+    let now = now_ns();
+    st.conn.execute(
+        "UPDATE sessions SET after_turn = ?2, after_turn_at = ?3, status = 'working', last_status_at = ?3 WHERE id = ?1",
+        rusqlite::params![me.id, action, now],
+    )?;
+    drop(st);
+    d.changed(&me.id);
+    let mut v = json!({ "pending": action, "manager_awake": awake });
+    let past = if action == "archive" { "archived" } else { "killed" };
+    let mut text = format!("this session is {past} once the current turn ends, so finish your reply now");
+    if !me.after_turn.is_empty() && me.after_turn != action {
+        v["replaced"] = json!(me.after_turn);
+        text.push_str(&format!("; this replaces the pending {}", me.after_turn));
+    }
+    if !awake {
+        text.push_str("; Agent Manager is not running, so it happens once the user opens it");
+    }
+    out(v, text)
+}
+
+/// The turn that asked to end has ended: archive or kill it and its terminals.
+pub fn run_after_turn(d: &Daemon, id: &str) {
+    let Ok(Some(s)) = d.store().session(id) else { return };
+    if s.after_turn.is_empty() {
+        return;
+    }
+    // A request from a run that a revive or restart already ended.
+    if s.after_turn_at < s.agent_launched_at {
+        let _ = d.store().set_field(id, SessionColumn::AfterTurn, "");
+        return;
+    }
+    let children: Vec<Session> = d
+        .store()
+        .sessions(false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.parent_id == s.id)
+        .collect();
+    for c in children.iter().chain(std::iter::once(&s)) {
+        let _ = kill_session(d, c);
+        if s.after_turn == "archive" {
+            let _ = d.store().set_archived(&c.id, true);
+        }
+    }
+    let st = d.store();
+    let _ = st.set_field(id, SessionColumn::AfterTurn, "");
+    let _ = st.set_int(id, SessionIntColumn::AfterTurnAt, 0);
+    drop(st);
+    d.emit(json!({ "event": "sessions" }));
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MoveArgs {
+    session_id: String,
+    group: String,
+}
+
+fn move_session(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: MoveArgs = params(p)?;
+    ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    let group = trim_group(&a.group);
+    if group != target.group {
+        let st = d.store();
+        check_group(&st, ctx, &group)?;
+        let order: i64 = st.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM sessions WHERE group_name = ?1 AND parent_id = ''",
+            [&group],
+            |r| r.get(0),
+        )?;
+        st.conn.execute(
+            "UPDATE sessions SET group_name = ?2, sort_order = ?3 WHERE id = ?1",
+            rusqlite::params![target.id, group, order],
+        )?;
+        st.conn.execute(
+            "UPDATE sessions SET group_name = ?2 WHERE parent_id = ?1",
+            rusqlite::params![target.id, group],
+        )?;
+    }
+    let row = d.store().require_session(&target.id)?;
+    let v = view(d, &row, row.id == ctx.caller_id());
+    d.emit(json!({ "event": "sessions" }));
+    let text = format!("moved {}", format_session(&v));
+    out(v, text)
+}
+
+fn focus(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: IdArgs = params(p)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    d.emit(json!({ "event": "focus", "id": target.id }));
+    let v = view(d, &target, false);
+    let text = format!("focused {}", format_session(&v));
+    out(v, text)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TrackArgs {
+    session_id: String,
+    tool: String,
+    conversation: String,
+    source: String,
+    launch: i64,
+    from_agent: bool,
+}
+
+/// A hook reported the conversation the agent is on.
+fn track_conversation(d: &Daemon, p: &Value) -> RpcResult {
+    let a: TrackArgs = params(p)?;
+    if a.session_id.is_empty() || a.conversation.is_empty() {
+        return out(json!({ "followed": false }), "");
+    }
+    let Some(s) = d.store().session(&a.session_id)? else {
+        return out(json!({ "followed": false }), "");
+    };
+    if !a.tool.is_empty() && a.tool != s.tool {
+        return out(json!({ "followed": false }), "");
+    }
+    let st = d.store();
+    if !(a.from_agent || a.source == "clear")
+        || (s.agent_launched_at != 0 && a.launch != 0 && a.launch < s.agent_launched_at)
+    {
+        st.conn.execute(
+            "INSERT OR IGNORE INTO conversation_owners (conversation_id, session_id) VALUES (?1, ?2)",
+            rusqlite::params![a.conversation, s.id],
+        )?;
+        return out(json!({ "followed": false }), "");
+    }
+    if s.released_agent_session_id == a.conversation {
+        return out(json!({ "followed": false }), "");
+    }
+    st.conn.execute(
+        "UPDATE sessions SET released_agent_session_id = agent_session_id, released_launch = agent_launched_at, agent_session_id = '' \
+         WHERE agent_session_id = ?1 AND id != ?2",
+        rusqlite::params![a.conversation, s.id],
+    )?;
+    let followed = st.follow_conversation(&s.id, &a.conversation)?;
+    drop(st);
+    if followed {
+        d.changed(&s.id);
+    }
+    out(json!({ "followed": followed }), "")
+}

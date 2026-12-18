@@ -1,7 +1,23 @@
 [package]
 name = "nandutid"
+description = "The nanduti daemon: owns the store and the tmux server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+libc.workspace = true
+nanduti-core.workspace = true
+notify.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

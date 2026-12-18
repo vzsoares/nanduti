@@ -1,0 +1,420 @@
+//! How an agent is launched in its pane: hook settings, MCP config, the
+//! launch script and the agent command line. Same files and env names as
+//! agent-manager v0.50.0, so the dotfiles shim and role.py keep working.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::json;
+
+pub const STATUSES: &[&str] = &["starting", "working", "waiting", "finished", "idle", "errored", "dead"];
+
+/// States a session is at rest in: a message may be typed in.
+pub const DELIVERABLE: &[&str] = &["idle", "finished", "waiting"];
+
+/// A word a hook writes into the status file.
+pub fn hook_status(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "submitted" => Some("submitted"),
+        "working" => Some("working"),
+        "waiting" => Some("waiting"),
+        "finished" => Some("finished"),
+        "errored" => Some("errored"),
+        "idle" => Some("idle"),
+        _ => None,
+    }
+}
+
+/// Shell single quote.
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tool {
+    pub name: &'static str,
+    pub command: &'static str,
+    pub session_id_flag: &'static str,
+    pub resume_by_id: &'static str,
+    pub model_flag: &'static str,
+    pub effort_flag: &'static str,
+    /// Status comes from claude hooks rather than the pane.
+    pub hooks: bool,
+    pub default_status: &'static str,
+}
+
+pub const CLAUDE: Tool = Tool {
+    name: "claude",
+    command: "claude",
+    session_id_flag: "--session-id",
+    resume_by_id: "claude --resume {id}",
+    model_flag: "--model",
+    effort_flag: "--effort",
+    hooks: true,
+    default_status: "idle",
+};
+
+pub const PI: Tool = Tool {
+    name: "pi",
+    command: "pi",
+    session_id_flag: "--session-id",
+    resume_by_id: "pi --session {id}",
+    model_flag: "--model",
+    effort_flag: "--thinking",
+    hooks: false,
+    default_status: "finished",
+};
+
+pub const TERMINAL: Tool = Tool {
+    name: "terminal",
+    command: "",
+    session_id_flag: "",
+    resume_by_id: "",
+    model_flag: "",
+    effort_flag: "",
+    hooks: false,
+    default_status: "idle",
+};
+
+pub fn tool(name: &str) -> Option<Tool> {
+    match name {
+        "claude" => Some(CLAUDE),
+        "pi" => Some(PI),
+        "terminal" | "shell" => Some(TERMINAL),
+        _ => None,
+    }
+}
+
+pub const RENAME_DIRECTIVE: &str = "First, run this exact shell command once, replacing <name> with a short 2-4 word kebab-case name that describes the task: agent-manager rename \"<name>\". Then do the task:";
+pub const RENAME_AVAILABLE_NOTE: &str = "This session is already named. You can rename it later with agent-manager rename \"<name>\" only if the user asks. Do not rename it now. Then do the task:";
+
+/// The prompt as typed on the command line: the naming note, then the text.
+pub fn compose_prompt(named: bool, prompt: &str) -> String {
+    if prompt.is_empty() {
+        return String::new();
+    }
+    if prompt.starts_with('/') {
+        return prompt.to_string();
+    }
+    let note = if named { RENAME_AVAILABLE_NOTE } else { RENAME_DIRECTIVE };
+    format!("{note}\n\n{prompt}")
+}
+
+pub struct Files<'a> {
+    pub hooks_dir: &'a Path,
+    pub exe: &'a Path,
+}
+
+impl Files<'_> {
+    pub fn status_file(&self, id: &str) -> PathBuf {
+        self.hooks_dir.join(format!("{id}.status"))
+    }
+
+    pub fn settings_file(&self, id: &str) -> PathBuf {
+        self.hooks_dir.join(format!("{id}.settings.json"))
+    }
+
+    pub fn agent_file(&self, id: &str) -> PathBuf {
+        self.hooks_dir.join(format!("{id}.agent"))
+    }
+
+    pub fn mcp_file(&self) -> PathBuf {
+        self.hooks_dir.join("mcp-claude.json")
+    }
+
+    pub fn pi_extension(&self) -> PathBuf {
+        self.hooks_dir.join("agent-manager-pi.ts")
+    }
+
+    /// Every per-session file, for pruning on delete.
+    pub fn session_files(&self, id: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(dir) = fs::read_dir(self.hooks_dir) {
+            let prefix = format!("{id}.");
+            for e in dir.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                    out.push(e.path());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn settings_json(&self, id: &str, launch: i64) -> serde_json::Value {
+        let status = |word: &str| json!([{ "type": "command", "command": format!("printf {word} > \"$AGENT_MANAGER_STATUS_FILE\"") }]);
+        let exe = sh_quote(&self.exe.to_string_lossy());
+        json!({
+            "env": {
+                "AGENT_MANAGER_SESSION_ID": id,
+                "AGENT_MANAGER_LAUNCH": launch.to_string(),
+                "AGENT_MANAGER_STATUS_FILE": self.status_file(id).to_string_lossy(),
+            },
+            "hooks": {
+                "UserPromptSubmit": [{ "matcher": "", "hooks": status("submitted") }],
+                "PreToolUse": [{ "matcher": "*", "hooks": status("working") }],
+                "PostToolUse": [{ "matcher": "*", "hooks": status("working") }],
+                "Notification": [{ "matcher": "permission_prompt|elicitation_dialog", "hooks": status("waiting") }],
+                "Stop": [{ "matcher": "", "hooks": status("finished") }],
+                "StopFailure": [{ "matcher": "", "hooks": status("errored") }],
+                "SessionStart": [
+                    { "matcher": "startup|resume|clear", "hooks": status("idle") },
+                    { "hooks": [{ "type": "command", "command": format!("exec {exe} track-conversation --tool claude --key session_id --source source") }] }
+                ],
+                "SessionEnd": [{ "hooks": [{ "type": "command", "command": "rm -f \"$AGENT_MANAGER_STATUS_FILE\"" }] }]
+            }
+        })
+    }
+
+    pub fn mcp_json(&self) -> serde_json::Value {
+        json!({
+            "mcpServers": {
+                "agent-manager": {
+                    "command": self.exe.to_string_lossy(),
+                    "args": ["mcp"],
+                    "env": { "AGENT_MANAGER_SESSION_ID": "${AGENT_MANAGER_SESSION_ID}" }
+                }
+            }
+        })
+    }
+
+    pub fn pi_extension_source(&self) -> String {
+        let exe = serde_json::to_string(&self.exe.to_string_lossy()).unwrap_or_else(|_| "\"nanduti\"".into());
+        format!(
+            "import {{ execFileSync }} from \"node:child_process\";\n\
+             export default function (pi: any) {{\n  pi.on(\"session_start\", async (_event: any, ctx: any) => {{\n    \
+             if (!ctx.hasUI) return;\n    try {{\n      execFileSync({exe}, [\"track-conversation\", \"--tool\", \"pi\", \"--spawned\", \"--id\", ctx.sessionManager.getSessionId()]);\n    \
+             }} catch {{}}\n  }});\n}}\n"
+        )
+    }
+}
+
+/// Write `content` to `path` only when it differs, via a temp file.
+pub fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
+    if fs::read(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    let dir = path.parent().context("no parent dir")?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+    ));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub struct Plan {
+    pub id: String,
+    pub tool: Tool,
+    pub prompt: String,
+    pub conversation: String,
+    pub resume: bool,
+    pub model: String,
+    pub effort: String,
+    pub launch: i64,
+}
+
+/// The agent command line, before the pid wrapper.
+pub fn agent_command(files: &Files, plan: &Plan) -> Result<String> {
+    let t = &plan.tool;
+    if t.command.is_empty() {
+        return Ok(String::new());
+    }
+    let mut cmd = if plan.resume && !plan.conversation.is_empty() && !t.resume_by_id.is_empty() {
+        t.resume_by_id.replace("{id}", &sh_quote(&plan.conversation))
+    } else {
+        let mut c = t.command.to_string();
+        if !plan.prompt.is_empty() {
+            c.push(' ');
+            c.push_str(&sh_quote(&plan.prompt));
+        }
+        if !plan.conversation.is_empty() && !t.session_id_flag.is_empty() {
+            c.push_str(&format!(" {} {}", t.session_id_flag, plan.conversation));
+        }
+        c
+    };
+    if !plan.model.is_empty() {
+        cmd.push_str(&format!(" {} {}", t.model_flag, sh_quote(&plan.model)));
+    }
+    if !plan.effort.is_empty() {
+        cmd.push_str(&format!(" {} {}", t.effort_flag, sh_quote(&plan.effort)));
+    }
+    if t.name == "claude" {
+        write_if_changed(&files.mcp_file(), files.mcp_json().to_string().as_bytes())?;
+        cmd.push_str(&format!(
+            " --mcp-config {}",
+            sh_quote(&files.mcp_file().to_string_lossy())
+        ));
+        let settings = serde_json::to_string_pretty(&files.settings_json(&plan.id, plan.launch))?;
+        let _ = fs::remove_file(files.status_file(&plan.id));
+        write_if_changed(&files.settings_file(&plan.id), settings.as_bytes())?;
+        cmd.push_str(&format!(
+            " --settings {}",
+            sh_quote(&files.settings_file(&plan.id).to_string_lossy())
+        ));
+    } else if t.name == "pi" {
+        write_if_changed(&files.pi_extension(), files.pi_extension_source().as_bytes())?;
+        cmd.push_str(&format!(" -e {}", sh_quote(&files.pi_extension().to_string_lossy())));
+    }
+    Ok(cmd)
+}
+
+/// Wrap the command so the agent's pid lands in `<id>.agent` and `ended`
+/// is appended when it exits.
+pub fn wrap_agent(files: &Files, id: &str, launch: i64, command: &str) -> String {
+    let agent = sh_quote(&files.agent_file(id).to_string_lossy());
+    let inner = format!(
+        "export AGENT_MANAGER_AGENT_PID=$$; printf '%s %s %s\\n' \"$$\" {launch} \"$(tty)\" > {agent}; exec {command}"
+    );
+    format!("sh -c {}; printf 'ended\\n' >> {agent}", sh_quote(&inner))
+}
+
+pub const RELAUNCH_HINT: &str = "agent-manager: agent exited - revive it in Agent Manager to relaunch it here.";
+
+/// The launch script body; it deletes itself first.
+pub fn script(env: &BTreeMap<String, String>, command: &str) -> String {
+    let mut s = String::from("#!/bin/sh\n'rm' -f -- \"$0\"\ntrap : INT\nset -m\n");
+    s.push_str("for key in $AGENT_MANAGER_ENV_KEYS; do unset \"$key\"; done\n");
+    for (k, v) in env {
+        s.push_str(&format!("export {k}={}\n", sh_quote(v)));
+    }
+    let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+    s.push_str(&format!(
+        "export AGENT_MANAGER_ENV_KEYS={}\n",
+        sh_quote(&keys.join(" "))
+    ));
+    if !command.is_empty() {
+        s.push_str(command);
+        s.push('\n');
+        s.push_str(&format!("printf '%s\\n' {}\n", sh_quote(RELAUNCH_HINT)));
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    s.push_str(&format!("exec {}\n", sh_quote(&shell)));
+    s
+}
+
+pub fn write_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o700)
+        .open(&path)?;
+    f.write_all(body.as_bytes())?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    Ok(path)
+}
+
+/// Validate an env profile key.
+pub fn valid_env_key(k: &str) -> bool {
+    let mut chars = k.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !k.starts_with("AGENT_MANAGER_")
+}
+
+/// Strip C0/C1 controls except newline and tab.
+pub fn sanitize(body: &str) -> String {
+    body.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !(c.is_control()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_command_has_settings_and_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files {
+            hooks_dir: dir.path(),
+            exe: Path::new("/bin/nanduti"),
+        };
+        let plan = Plan {
+            id: "abcd1234".into(),
+            tool: CLAUDE,
+            prompt: "hi 'there'".into(),
+            conversation: "uuid-1".into(),
+            resume: false,
+            model: "opus".into(),
+            effort: "high".into(),
+            launch: 0,
+        };
+        let cmd = agent_command(&files, &plan).unwrap();
+        assert!(cmd.starts_with(
+            "claude 'hi '\\''there'\\''' --session-id uuid-1 --model 'opus' --effort 'high' --mcp-config '"
+        ));
+        assert!(cmd.ends_with(&format!("--settings '{}/abcd1234.settings.json'", dir.path().display())));
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("abcd1234.settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["env"]["AGENT_MANAGER_SESSION_ID"], "abcd1234");
+        assert!(
+            settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("printf finished")
+        );
+        let mcp: serde_json::Value = serde_json::from_slice(&fs::read(files.mcp_file()).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["agent-manager"]["args"][0], "mcp");
+    }
+
+    #[test]
+    fn resume_uses_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files {
+            hooks_dir: dir.path(),
+            exe: Path::new("/bin/nanduti"),
+        };
+        let plan = Plan {
+            id: "x".into(),
+            tool: PI,
+            prompt: String::new(),
+            conversation: "c1".into(),
+            resume: true,
+            model: String::new(),
+            effort: "low".into(),
+            launch: 5,
+        };
+        let cmd = agent_command(&files, &plan).unwrap();
+        assert!(cmd.starts_with("pi --session 'c1' --thinking 'low' -e '"));
+    }
+
+    #[test]
+    fn script_exports_literally_and_unsets_previous() {
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), "/a:$HOME/b".to_string());
+        env.insert("ZEN_ROLE".to_string(), "worker".to_string());
+        let s = script(&env, "claude");
+        assert!(s.contains("export PATH='/a:$HOME/b'\n"));
+        assert!(s.contains("export AGENT_MANAGER_ENV_KEYS='PATH ZEN_ROLE'\n"));
+        assert!(s.contains("for key in $AGENT_MANAGER_ENV_KEYS"));
+    }
+
+    #[test]
+    fn prompt_note() {
+        assert!(compose_prompt(true, "do x").starts_with("This session is already named."));
+        assert!(compose_prompt(false, "do x").contains("agent-manager rename"));
+        assert_eq!(compose_prompt(true, "/clear"), "/clear");
+        assert_eq!(compose_prompt(true, ""), "");
+    }
+
+    #[test]
+    fn env_keys_and_sanitize() {
+        assert!(valid_env_key("ZEN_ROLE"));
+        assert!(!valid_env_key("AGENT_MANAGER_X"));
+        assert!(!valid_env_key("1A"));
+        assert_eq!(sanitize("a\u{1b}[1mb\n\tc\u{9b}"), "a[1mb\n\tc");
+    }
+}
