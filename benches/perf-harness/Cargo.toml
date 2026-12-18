@@ -1,0 +1,15 @@
+[package]
+name = "perf-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "nanduti perf harness: tmux access-method bench and keypress-to-frame probe. Independent of nanduti code."
+
+# Standalone: never a member of the nanduti workspace.
+[workspace]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = false
