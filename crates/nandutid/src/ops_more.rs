@@ -504,7 +504,7 @@ fn terminal_for(d: &Daemon, ctx: &Ctx, id: &str, drive: bool) -> RpcResult<Sessi
             } else {
                 c.id.clone()
             };
-            if drive && t.parent_id != owner && t.id != c.id {
+            if drive && t.id != c.id && (owner.is_empty() || t.parent_id != owner) {
                 if t.parent_id.is_empty() {
                     return Err(RpcError::new(format!("terminal {id} is not nested under this session")));
                 }
@@ -1992,11 +1992,11 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
     let a: TuiArgs = args(p)?;
     match op {
         "snapshot" => {
-            let rows = d.store().sessions(false)?;
+            let rows = d.reader().sessions(false)?;
             let panes = d.panes();
-            let queued = d.store().queued_counts()?;
+            let queued = d.reader().queued_counts()?;
             let archived: i64 =
-                d.store()
+                d.reader()
                     .conn
                     .query_row("SELECT COUNT(*) FROM sessions WHERE archived = 1", [], |r| r.get(0))?;
             let list: Vec<Value> = rows
@@ -2016,15 +2016,14 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 })
                 .collect();
             let groups: Vec<Value> = {
-                let st = d.store();
+                let st = d.reader();
                 st.groups()?
                     .iter()
                     .map(|g| group_json(&st, g))
                     .collect::<RpcResult<_>>()?
             };
-            let settings = d.store().settings()?;
             out(
-                json!({ "sessions": list, "groups": groups, "archived_count": archived, "settings": settings, "socket": d.socket_name() }),
+                json!({ "sessions": list, "groups": groups, "archived_count": archived, "socket": d.socket_name() }),
                 "",
             )
         }
@@ -2182,13 +2181,13 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             } else {
                 PathBuf::from(&a.repo)
             };
-            let prompt = review_prompt(d, &s, &repo, &a.subject, &a.comments)?;
             if !d.running(&s.id) {
                 return Err(RpcError::new(format!(
                     "session {} is not running; revive it first",
                     s.id
                 )));
             }
+            let prompt = review_prompt(d, &s, &repo, &a.subject, &a.comments)?;
             delivery::paste_and_enter(d, &s.id, &prompt)?;
             d.store().set_field(&s.id, SessionColumn::LastPrompt, &prompt)?;
             out(json!({ "prompt": prompt }), "")
@@ -2342,6 +2341,16 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             out(Value::Null, "")
         }
         "pane-size" => {
+            let valid = a
+                .value
+                .split_once('x')
+                .is_some_and(|(w, h)| w.parse::<u16>().is_ok_and(|w| w > 0) && h.parse::<u16>().is_ok_and(|h| h > 0));
+            if !valid {
+                return Err(RpcError::new(format!(
+                    "pane size {} is not <columns>x<rows>",
+                    go_quote(&a.value)
+                )));
+            }
             d.store().set_setting("pane_size", &a.value)?;
             out(Value::Null, "")
         }

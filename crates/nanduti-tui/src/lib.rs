@@ -83,8 +83,12 @@ fn drain(rx: &Receiver<Value>, app: &mut App) {
         return;
     }
     if evs.len() > 8 {
+        let focus = evs.iter().rev().find(|e| e["event"] == "focus").cloned();
         app.refresh();
         app.refresh_preview(true);
+        if let Some(ev) = focus {
+            app.on_event(&ev);
+        }
         return;
     }
     for ev in evs.drain(..) {
@@ -110,9 +114,14 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     let mut stats_at = Instant::now();
     let mut preview_at = Instant::now();
     let res = loop {
-        if let Err(e) = term.draw(|f| view::draw(f, &app)) {
+        let mut pane_box = (0, 0);
+        if let Err(e) = term.draw(|f| {
+            view::draw(f, &app);
+            pane_box = view::preview_box(f.area(), app.split);
+        }) {
             break Err(format!("draw: {e}"));
         }
+        app.publish_pane_size(pane_box);
         match event::poll(Duration::from_millis(100)) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => app.key(k),

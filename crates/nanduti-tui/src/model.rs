@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 
 use serde::Deserialize;
-use serde_json::Value;
 
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(default)]
@@ -45,17 +44,12 @@ pub struct Snapshot {
     pub sessions: Vec<Session>,
     pub groups: Vec<Group>,
     pub archived_count: i64,
-    pub settings: serde_json::Map<String, Value>,
     pub socket: String,
 }
 
 impl Snapshot {
     pub fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == id)
-    }
-
-    pub fn setting(&self, key: &str) -> &str {
-        self.settings.get(key).and_then(Value::as_str).unwrap_or("")
     }
 }
 

@@ -1,8 +1,11 @@
 [package]
 name = "nanduti-mcp"
+description = "The MCP stdio server for nanduti"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 nanduti-core.workspace = true

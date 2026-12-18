@@ -514,6 +514,9 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                 .opt_str("hooks-dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| up.join("hooks"));
+            // The daemon resolves paths against its own cwd.
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let (source, hooks) = (cwd.join(source), cwd.join(hooks));
             let params = json!({ "source": source, "hooks_dir": if hooks.is_dir() { hooks } else { PathBuf::new() } });
             run(paths, &p, "upstream_import", params)
         }

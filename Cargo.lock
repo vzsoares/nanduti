@@ -743,7 +743,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nanduti-cli"
+name = "nanduti"
 version = "0.1.0"
 dependencies = [
  "libc",

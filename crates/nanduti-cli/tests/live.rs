@@ -4,23 +4,34 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// Timing tests run one at a time so they do not load each other.
-static TIMING: Mutex<()> = Mutex::new(());
+/// Timing tests run alone: their load is the one they generate, not the
+/// rest of the suite's daemons and agents.
+static SUITE: RwLock<()> = RwLock::new(());
 
 struct Env {
     dir: tempfile::TempDir,
     extra: Vec<(String, String)>,
+    _shared: Option<RwLockReadGuard<'static, ()>>,
+    _alone: Option<RwLockWriteGuard<'static, ()>>,
 }
 
 impl Env {
     fn new() -> Env {
+        Env::in_slot(Some(SUITE.read().unwrap_or_else(PoisonError::into_inner)), None)
+    }
+
+    fn timed() -> Env {
+        Env::in_slot(None, Some(SUITE.write().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    fn in_slot(shared: Option<RwLockReadGuard<'static, ()>>, alone: Option<RwLockWriteGuard<'static, ()>>) -> Env {
         let dir = tempfile::Builder::new()
             .prefix("nt")
             .tempdir_in("/tmp")
@@ -28,7 +39,12 @@ impl Env {
         for sub in ["tmux", "home", "work"] {
             std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
         }
-        Env { dir, extra: Vec::new() }
+        Env {
+            dir,
+            extra: Vec::new(),
+            _shared: shared,
+            _alone: alone,
+        }
     }
 
     fn with(mut self, k: &str, v: &str) -> Env {
@@ -212,12 +228,38 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.tmux(&["kill-server"]);
-        if let Ok(pid) = std::fs::read_to_string(self.home().join("daemon.lock"))
-            && let Ok(pid) = pid.trim().parse::<i32>()
-            && pid > 1
-        {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
+        if thread::panicking() {
+            for f in [self.home().join("daemon.log"), self.log()] {
+                let text = std::fs::read_to_string(&f).unwrap_or_default();
+                let tail: Vec<&str> = text.lines().rev().take(30).collect();
+                eprintln!(
+                    "--- {}\n{}",
+                    f.display(),
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+        // A live daemon restarts a killed server, and a client left in a pane
+        // restarts a killed daemon, so repeat until neither comes back.
+        let alive = |pid: &str| {
+            Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        for _ in 0..5 {
+            let pid = std::fs::read_to_string(self.home().join("daemon.lock")).unwrap_or_default();
+            let pid = pid.trim().to_string();
+            let live = pid.parse::<i32>().is_ok_and(|p| p > 1) && alive(&pid);
+            if live {
+                let _ = Command::new("kill").arg(&pid).status();
+                self.until(Duration::from_secs(5), || !alive(&pid));
+            }
+            let _ = self.tmux(&["kill-server"]);
+            if !live {
+                break;
+            }
         }
     }
 }
@@ -271,8 +313,13 @@ fn never_typed_onto_a_permission_prompt() {
     assert!(e.envelopes().is_empty());
     let target_pane = format!("am_{target}:^.0");
     e.tmux(&["send-keys", "-t", &target_pane, "1"]);
-    assert!(e.until(Duration::from_secs(10), || e.status_of(&sender, id)["state"]
-        == "delivered"));
+    assert!(
+        e.until(Duration::from_secs(10), || e.status_of(&sender, id)["state"]
+            == "delivered"),
+        "{}\n{}",
+        e.status_of(&sender, id),
+        std::fs::read_to_string(e.home().join("daemon.log")).unwrap_or_default()
+    );
     assert_eq!(e.envelopes().len(), 1);
 }
 
@@ -432,7 +479,6 @@ fn import_reads_a_copy_and_leaves_the_source_alone() {
 
 #[test]
 fn ten_idle_sessions_start_no_processes() {
-    let _t = TIMING.lock();
     let e = Env::new();
     let ids: Vec<String> = (0..10).map(|i| e.spawn(&format!("idle{i}"), "")).collect();
     for id in &ids {
@@ -465,8 +511,7 @@ fn p95(mut v: Vec<Duration>) -> Duration {
 
 #[test]
 fn sessions_json_stays_fast_with_5000_archived_rows() {
-    let _t = TIMING.lock();
-    let e = Env::new();
+    let e = Env::timed();
     {
         let st = nanduti_core::store::Store::open(&e.home().join("state.db")).expect("open");
         let tx = st.conn.unchecked_transaction().expect("tx");
@@ -496,8 +541,9 @@ fn sessions_json_stays_fast_with_5000_archived_rows() {
     let idle = measure();
     let stop = std::sync::atomic::AtomicBool::new(false);
     let loaded = thread::scope(|s| {
+        // The spec's bar is a load average of 60 or more.
         let cpus = thread::available_parallelism().map(usize::from).unwrap_or(4);
-        for _ in 0..cpus * 4 {
+        for _ in 0..(cpus * 4).max(64) {
             s.spawn(|| {
                 let mut x = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -518,8 +564,7 @@ fn sessions_json_stays_fast_with_5000_archived_rows() {
 
 #[test]
 fn a_status_flip_shows_within_500ms() {
-    let _t = TIMING.lock();
-    let e = Env::new().with("FAKE_CLAUDE_TURN", "3");
+    let e = Env::timed().with("FAKE_CLAUDE_TURN", "3");
     let id = e.spawn("flip", "");
     assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(10)), "idle");
     let pane = format!("am_{id}:^.0");
@@ -760,6 +805,12 @@ fn tui_lists_spawns_and_sends_a_review() {
         screen()
     );
     keys(&["Escape"]);
+    // A key right after Escape can arrive as one Alt sequence.
+    assert!(
+        e.until(Duration::from_secs(5), || !screen().contains("fork the conversation")),
+        "{}",
+        screen()
+    );
 
     keys(&["/"]);
     keys(&["-l", "alp"]);
@@ -897,4 +948,16 @@ fn mcp_over_stdio_from_a_session() {
     assert!(e.until(Duration::from_secs(10), || {
         e.envelopes().iter().any(|t| t.contains("\nfrom mcp\n"))
     }));
+}
+
+#[test]
+fn a_daemon_that_cannot_start_fails_fast() {
+    let e = Env::new();
+    std::fs::write(e.home().join("hooks"), "not a dir").expect("write");
+    let start = Instant::now();
+    let o = e.run(&["sessions"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert!(err.contains("nanduti daemon exited"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
 }

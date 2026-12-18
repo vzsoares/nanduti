@@ -63,6 +63,7 @@ pub struct Daemon {
     pub exe: PathBuf,
     hooks: PathBuf,
     store: Mutex<Store>,
+    reader: Mutex<Store>,
     server: Server,
     ctl: RwLock<Option<Arc<Control>>>,
     panes: Mutex<HashMap<String, Pane>>,
@@ -71,6 +72,9 @@ pub struct Daemon {
     spawn_lock: Mutex<()>,
     activity: Mutex<HashMap<String, Activity>>,
     kick: Mutex<Option<Sender<Kick>>>,
+    /// Prompt count and status file when a message was typed, per session.
+    typed: Mutex<HashMap<String, (u64, delivery::StatusMark)>>,
+    watcher: Mutex<Option<notify::RecommendedWatcher>>,
     started: Instant,
 }
 
@@ -84,6 +88,7 @@ impl Daemon {
             fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         }
         let store = Store::open(&paths.db()).context("open store")?;
+        let reader = Store::open_reader(&paths.db()).context("open store reader")?;
         for f in ["state.db", "state.db-wal", "state.db-shm"] {
             let _ = fs::set_permissions(paths.home.join(f), fs::Permissions::from_mode(0o600));
         }
@@ -95,6 +100,7 @@ impl Daemon {
             paths,
             exe,
             store: Mutex::new(store),
+            reader: Mutex::new(reader),
             server,
             ctl: RwLock::new(None),
             panes: Mutex::new(HashMap::new()),
@@ -103,12 +109,20 @@ impl Daemon {
             spawn_lock: Mutex::new(()),
             activity: Mutex::new(HashMap::new()),
             kick: Mutex::new(None),
+            typed: Mutex::new(HashMap::new()),
+            watcher: Mutex::new(None),
             started: Instant::now(),
         }))
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {
         lock(&self.store)
+    }
+
+    /// For client list reads: background writers hold `store`, and one
+    /// preempted under CPU load would stall every request behind it.
+    pub fn reader(&self) -> MutexGuard<'_, Store> {
+        lock(&self.reader)
     }
 
     pub fn files(&self) -> Files<'_> {
@@ -247,8 +261,19 @@ impl Daemon {
         }
     }
 
+    /// Watch agent-manager's hooks dir, when one is set, for adopted sessions.
+    pub(crate) fn watch_adopted(&self) -> notify::Result<()> {
+        let Some(dir) = self.adopted_hooks_dir().filter(|d| d.is_dir()) else {
+            return Ok(());
+        };
+        match lock(&self.watcher).as_mut() {
+            Some(w) => w.watch(&dir, RecursiveMode::NonRecursive),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn adopted_hooks_dir(&self) -> Option<PathBuf> {
-        self.store()
+        self.reader()
             .setting(ADOPTED_HOOKS_KEY)
             .ok()
             .flatten()
@@ -314,6 +339,7 @@ impl Daemon {
         let now = now_ns();
         let status = match raw {
             "submitted" | "working" => {
+                lock(&self.typed).remove(&s.id);
                 let _ = self.store().confirm_submitted(&s.id);
                 "working"
             }
@@ -321,7 +347,28 @@ impl Daemon {
         };
         let rest = launch::DELIVERABLE.contains(&status) || status == "errored";
         if rest {
-            let _ = self.store().retire_submitted(&s.id, now);
+            // Hook events coalesce, so the turn on a typed message can run
+            // between two reads; one write can also raise repeat events.
+            let typed = lock(&self.typed).remove(&s.id);
+            let now_mark = delivery::status_mark(self, s);
+            let still_rest = now_mark
+                .as_ref()
+                .and_then(|(_, raw)| launch::hook_status(raw))
+                .is_some_and(|st| launch::DELIVERABLE.contains(&st) || st == "errored");
+            match typed {
+                Some((count, _)) if delivery::prompt_count(self, s) > count => {
+                    let _ = self.store().confirm_submitted(&s.id);
+                }
+                Some((count, mark)) if !still_rest || now_mark == mark => {
+                    lock(&self.typed).insert(s.id.clone(), (count, mark));
+                }
+                _ => {
+                    let n = self.store().retire_submitted(&s.id, now).unwrap_or(0);
+                    if n > 0 {
+                        eprintln!("{} came to rest ({raw}) without taking {n} typed message(s)", s.id);
+                    }
+                }
+            }
         }
         // Finished and seen by the user reads as idle.
         let status = if status == "finished" && s.acked {
@@ -515,11 +562,8 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
         }
     })?;
     watcher.watch(&d.paths.hooks_dir(), RecursiveMode::NonRecursive)?;
-    if let Some(dir) = d.adopted_hooks_dir()
-        && dir.is_dir()
-    {
-        watcher.watch(&dir, RecursiveMode::NonRecursive)?;
-    }
+    *lock(&d.watcher) = Some(watcher);
+    d.watch_adopted()?;
 
     let sock = d.paths.daemon_socket();
     let _ = fs::remove_file(&sock);
@@ -544,13 +588,13 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
         d.socket_name()
     );
     main_loop(&d, rx);
-    drop(watcher);
+    lock(&d.watcher).take();
     Ok(())
 }
 
 fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
     let mut last_beat = Instant::now();
-    let mut last_prune = Instant::now() - PRUNE_EVERY;
+    let mut last_prune: Option<Instant> = None;
     let mut pane_tools = true;
     loop {
         let wait = if pane_tools { PANE_POLL } else { HEARTBEAT_EVERY };
@@ -576,8 +620,8 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
             pane_tools = d.poll_pane_tools();
             delivery::retry_held(d);
         }
-        if last_prune.elapsed() >= PRUNE_EVERY {
-            last_prune = Instant::now();
+        if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
+            last_prune = Some(Instant::now());
             let cutoff = now_ns() - store::ns(INBOX_RETENTION);
             let _ = d.store().prune_inbox(cutoff);
         }

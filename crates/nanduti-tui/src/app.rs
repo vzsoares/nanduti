@@ -112,6 +112,7 @@ pub struct App {
     preview_id: String,
     pub stats: Value,
     pub split: u16,
+    pane_box: (u16, u16),
     pub quit: bool,
     pub pending: Option<External>,
 }
@@ -147,6 +148,7 @@ impl App {
             preview_id: String::new(),
             stats: Value::Null,
             split: 45,
+            pane_box: (0, 0),
             quit: false,
             pending: None,
         }
@@ -196,21 +198,10 @@ impl App {
 
     pub fn refresh(&mut self) {
         match self.call("tui.snapshot", json!({})) {
-            Ok(v) => {
-                match serde_json::from_value(v["json"].clone()) {
-                    Ok(snap) => self.snap = snap,
-                    Err(e) => self.say(format!("unreadable snapshot from the daemon: {e}")),
-                }
-                if let Some(p) = self
-                    .snap
-                    .setting("pane_size")
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|p| (20..=80).contains(p))
-                {
-                    self.split = p;
-                }
-            }
+            Ok(v) => match serde_json::from_value(v["json"].clone()) {
+                Ok(snap) => self.snap = snap,
+                Err(e) => self.say(format!("unreadable snapshot from the daemon: {e}")),
+            },
             Err(e) => self.say(e),
         }
         self.rebuild();
@@ -471,9 +462,10 @@ impl App {
             }
             KeyCode::Char('r') => match row {
                 Some(Row::Group { path, .. }) => {
+                    let leaf = path.rsplit('/').next().unwrap_or_default().to_string();
                     self.mode = Mode::Input {
-                        purpose: Purpose::RenameGroup(path.clone()),
-                        buf: path,
+                        purpose: Purpose::RenameGroup(path),
+                        buf: leaf,
                     };
                 }
                 Some(Row::Session { .. }) => {
@@ -922,8 +914,15 @@ impl App {
             40..=54 => 60,
             _ => 30,
         };
-        let v = self.split.to_string();
-        self.act("tui.pane-size", json!({ "value": v }));
+    }
+
+    /// Record the preview box so new panes open at the size they are shown at.
+    pub fn publish_pane_size(&mut self, (w, h): (u16, u16)) {
+        if w == 0 || h == 0 || self.pane_box == (w, h) {
+            return;
+        }
+        self.pane_box = (w, h);
+        self.act("tui.pane-size", json!({ "value": format!("{w}x{h}") }));
     }
 
     fn directory_for(&self, group: &str, sel: Option<&Session>) -> String {

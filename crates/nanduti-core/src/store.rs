@@ -371,6 +371,15 @@ impl Store {
         Ok(s)
     }
 
+    /// A read-only connection to a store `open` has created. Under WAL it
+    /// reads beside the writer instead of queueing behind it.
+    pub fn open_reader(path: &Path) -> rusqlite::Result<Store> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Store { conn })
+    }
+
     pub fn open_memory() -> rusqlite::Result<Store> {
         let s = Store {
             conn: Connection::open_in_memory()?,
@@ -651,7 +660,8 @@ impl Store {
     pub fn rename_group(&self, from: &str, to: &str) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let like = format!("{}/%", like_escape(from));
-        let cut = i64::try_from(from.len()).unwrap_or(i64::MAX - 1) + 1;
+        // substr counts characters, not bytes.
+        let cut = i64::try_from(from.chars().count()).unwrap_or(i64::MAX - 1) + 1;
         tx.execute(
             "UPDATE groups SET name = ?2 || substr(name, ?3) WHERE name = ?1 OR name LIKE ?4 ESCAPE '\\'",
             params![from, to, cut, like],

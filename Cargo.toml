@@ -10,10 +10,10 @@ repository = "https://github.com/vzsoares/nanduti"
 rust-version = "1.85"
 
 [workspace.dependencies]
-nanduti-core = { path = "crates/nanduti-core" }
-nandutid = { path = "crates/nandutid" }
-nanduti-mcp = { path = "crates/nanduti-mcp" }
-nanduti-tui = { path = "crates/nanduti-tui" }
+nanduti-core = { path = "crates/nanduti-core", version = "0.1.0" }
+nandutid = { path = "crates/nandutid", version = "0.1.0" }
+nanduti-mcp = { path = "crates/nanduti-mcp", version = "0.1.0" }
+nanduti-tui = { path = "crates/nanduti-tui", version = "0.1.0" }
 anyhow = "1"
 libc = "0.2"
 notify = "8"

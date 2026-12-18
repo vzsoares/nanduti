@@ -26,7 +26,7 @@ kernel peer pid and its process ancestry, so an inherited
 | `nandutid`     | the daemon: ops, delivery, MCP routing, import     |
 | `nanduti-mcp`  | MCP stdio server (`nanduti mcp`)                   |
 | `nanduti-tui`  | ratatui session list (`nanduti`, `nanduti tui`)    |
-| `nanduti-cli`  | the `nanduti` binary                               |
+| `nanduti`      | the `nanduti` binary (`crates/nanduti-cli`)       |
 
 Diffs, reviews and long prompts open in `$EDITOR`/nvim in a tmux popup:
 diffview.nvim when installed, else `git difftool -t nvimdiff`. Review notes

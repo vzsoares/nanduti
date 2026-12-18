@@ -6,7 +6,7 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use nanduti_core::launch;
 use nanduti_core::rpc::{RpcError, RpcResult};
@@ -182,6 +182,8 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
         d.store().session(&head.sender_id).ok().flatten()
     };
     let text = envelope(&head, sender.as_ref(), &s.tool);
+    let before = prompt_count(d, &s);
+    lock(&d.typed).insert(id.to_string(), (before, status_mark(d, &s)));
     let typed_at = now_ns();
     let result = paste_locked(d, id, &text);
     let st = d.store();
@@ -191,7 +193,8 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
             if tool.is_some_and(|t| t.hooks) {
                 let _ = st.mark_submitted(head.id, typed_at);
                 drop(st);
-                if hook_reported_since(d, &s, typed_at) {
+                if prompt_count(d, &s) > before {
+                    lock(&d.typed).remove(id);
                     let _ = d.store().confirm_submitted(id);
                 }
             } else {
@@ -211,18 +214,19 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
     d.emit(json!({ "event": "message", "id": head.id, "session": id }));
 }
 
-/// The hook wrote a turn state after `since`: the typed message started one.
-fn hook_reported_since(d: &Daemon, s: &Session, since: i64) -> bool {
+/// The status file's mtime and content, to tell a new write from a repeat
+/// event for an old one.
+pub(crate) type StatusMark = Option<(std::time::SystemTime, String)>;
+
+pub(crate) fn status_mark(d: &Daemon, s: &Session) -> StatusMark {
     let file = d.status_file_for(s);
-    let Ok(meta) = fs::metadata(&file) else { return false };
-    let Ok(mtime) = meta.modified() else { return false };
-    let at = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let raw = fs::read_to_string(&file).unwrap_or_default();
-    i128::try_from(at).unwrap_or(0) >= i128::from(since) - 1_000_000_000
-        && matches!(
-            launch::hook_status(&raw),
-            Some("submitted" | "working" | "finished" | "waiting")
-        )
+    let mtime = fs::metadata(&file).and_then(|m| m.modified()).ok()?;
+    Some((mtime, fs::read_to_string(&file).ok()?))
+}
+
+/// Prompts the agent has taken: the length of its `.prompt` counter.
+pub(crate) fn prompt_count(d: &Daemon, s: &Session) -> u64 {
+    fs::metadata(d.status_file_for(s).with_extension("prompt")).map_or(0, |m| m.len())
 }
 
 /// Paste text into the pane and press Enter, serialized per pane.

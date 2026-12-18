@@ -5,7 +5,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -150,8 +149,8 @@ impl Client {
         let stream = match UnixStream::connect(&sock) {
             Ok(s) => s,
             Err(_) => {
-                start_daemon(paths)?;
-                wait_for_socket(&sock, Duration::from_secs(60))?
+                let child = start_daemon(paths)?;
+                wait_for_socket(paths, child, Duration::from_secs(60))?
             }
         };
         let writer = stream
@@ -206,7 +205,7 @@ pub fn call(paths: &Paths, method: &str, params: Value) -> RpcResult {
     Client::connect(paths, Caller::from_env())?.call(method, params)
 }
 
-fn start_daemon(paths: &Paths) -> RpcResult<()> {
+fn start_daemon(paths: &Paths) -> RpcResult<std::process::Child> {
     std::fs::create_dir_all(&paths.home).map_err(|e| RpcError::new(format!("create {}: {e}", paths.home.display())))?;
     let exe = std::env::current_exe().map_err(|e| RpcError::new(format!("find nanduti binary: {e}")))?;
     let log = std::fs::OpenOptions::new()
@@ -236,24 +235,57 @@ fn start_daemon(paths: &Paths) -> RpcResult<()> {
         });
     }
     cmd.spawn()
-        .map_err(|e| RpcError::new(format!("start nanduti daemon: {e}")))?;
-    Ok(())
+        .map_err(|e| RpcError::new(format!("start nanduti daemon: {e}")))
 }
 
-fn wait_for_socket(sock: &Path, limit: Duration) -> RpcResult<UnixStream> {
+fn wait_for_socket(paths: &Paths, mut child: std::process::Child, limit: Duration) -> RpcResult<UnixStream> {
+    let sock = paths.daemon_socket();
     let start = Instant::now();
     let mut delay = Duration::from_millis(10);
+    let mut exited = false;
     loop {
-        if let Ok(s) = UnixStream::connect(sock) {
+        if let Ok(s) = UnixStream::connect(&sock) {
             return Ok(s);
+        }
+        // A daemon that lost the single-instance race exits while the
+        // winner, still holding the lock, binds; any other exit is a failure.
+        if !exited && let Ok(Some(status)) = child.try_wait() {
+            exited = true;
+            if !status.success() && !daemon_lost_race(paths) {
+                return Err(RpcError::new(format!(
+                    "nanduti daemon exited ({status}): {}",
+                    last_log_line(paths)
+                )));
+            }
         }
         if start.elapsed() > limit {
             return Err(RpcError::new(format!(
-                "nanduti daemon did not start; see {}",
-                sock.with_file_name("daemon.log").display()
+                "nanduti daemon did not start: {}; see {}",
+                last_log_line(paths),
+                paths.daemon_log().display()
             )));
         }
         thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(250));
     }
+}
+
+fn last_log_line(paths: &Paths) -> String {
+    std::fs::read_to_string(paths.daemon_log())
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("no log")
+        .to_string()
+}
+
+/// Whether a live daemon holds the single-instance lock.
+fn daemon_lost_race(paths: &Paths) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Ok(f) = std::fs::File::open(paths.home.join("daemon.lock")) else {
+        return false;
+    };
+    // SAFETY: flock on an owned, open descriptor; released when f drops.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
 }

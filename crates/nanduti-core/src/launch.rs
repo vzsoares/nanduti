@@ -159,7 +159,12 @@ impl Files<'_> {
                 "AGENT_MANAGER_STATUS_FILE": self.status_file(id).to_string_lossy(),
             },
             "hooks": {
-                "UserPromptSubmit": [{ "matcher": "", "hooks": status("submitted") }],
+                // The `.prompt` file grows a byte per prompt: a turn counter a
+                // quick later status write cannot hide.
+                "UserPromptSubmit": [{ "matcher": "", "hooks": [
+                    { "type": "command", "command": "printf x >> \"${AGENT_MANAGER_STATUS_FILE%.status}.prompt\"" },
+                    { "type": "command", "command": "printf submitted > \"$AGENT_MANAGER_STATUS_FILE\"" }
+                ] }],
                 "PreToolUse": [{ "matcher": "*", "hooks": status("working") }],
                 "PostToolUse": [{ "matcher": "*", "hooks": status("working") }],
                 "Notification": [{ "matcher": "permission_prompt|elicitation_dialog", "hooks": status("waiting") }],

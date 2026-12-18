@@ -1,8 +1,12 @@
 [package]
-name = "nanduti-cli"
+name = "nanduti"
+description = "A tmux manager for coding-agent sessions: a Rust rewrite of agent-manager"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
 
 [[bin]]
 name = "nanduti"

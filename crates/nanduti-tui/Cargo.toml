@@ -1,8 +1,11 @@
 [package]
 name = "nanduti-tui"
+description = "The ratatui session list for nanduti"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 nanduti-core.workspace = true

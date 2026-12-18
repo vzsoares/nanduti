@@ -209,15 +209,23 @@ fn details(app: &App, s: &Session) -> Vec<Line<'static>> {
     l
 }
 
-pub fn draw(f: &mut Frame, app: &App) {
+fn regions(area: Rect, split: u16) -> [Rect; 5] {
     let [top, body, foot] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
+        Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(100 - split), Constraint::Percentage(split)]).areas(body);
+    [top, body, left, right, foot]
+}
+
+/// The preview's columns and rows: the box session panes are pinned to.
+pub fn preview_box(area: Rect, split: u16) -> (u16, u16) {
+    let r = inset(regions(area, split)[3]);
+    (r.width, r.height)
+}
+
+pub fn draw(f: &mut Frame, app: &App) {
+    let [top, body, left, right, foot] = regions(f.area(), app.split);
     f.render_widget(Paragraph::new(header(app)), top);
-    let [left, right] = Layout::horizontal([
-        Constraint::Percentage(100 - app.split),
-        Constraint::Percentage(app.split),
-    ])
-    .areas(body);
     let now = now_ns();
     let items: Vec<ListItem> = app.rows.iter().map(|r| row_item(app, r, now)).collect();
     let empty = items.is_empty();

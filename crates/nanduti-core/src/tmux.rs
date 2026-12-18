@@ -121,13 +121,17 @@ impl Control {
     /// Start the server if needed and attach a control client to the hidden
     /// session. Events go to `events`.
     pub fn connect(server: &Server, events: Sender<Event>) -> Result<Control> {
-        // new-session -A attaches when the session exists.
+        // new-session -A attaches when the session exists. no-output is set at
+        // attach: set later, tmux 3.3a can hold every reply behind pane output
+        // queued before it.
         let mut child = server
             .base_command()
             .args([
                 "-C",
                 "new-session",
                 "-A",
+                "-f",
+                "no-output",
                 "-s",
                 CONTROL_SESSION,
                 "-x",
@@ -147,24 +151,17 @@ impl Control {
             stdin,
             pending: VecDeque::new(),
         }));
-        // The attach itself answers with one unsolicited %begin/%end block.
-        let (first_tx, first_rx) = mpsc::channel();
-        lock(&inner).pending.push_back(first_tx);
         let reader_inner = Arc::clone(&inner);
         thread::Builder::new()
             .name("tmux-control".into())
             .spawn(move || read_loop(BufReader::new(stdout), reader_inner, events))?;
-        first_rx
-            .recv_timeout(Duration::from_secs(120))
-            .map_err(|_| anyhow!("tmux control client did not answer"))?
-            .map_err(|e| anyhow!("tmux control attach: {e}"))?;
         let ctl = Control {
             inner,
             child: Mutex::new(child),
             socket: server.socket.clone(),
         };
-        // Pane output is not needed: captures are explicit.
-        ctl.run(&["refresh-client", "-f", "no-output"]).ok();
+        ctl.run(&["display-message", "-p", "ready"])
+            .context("tmux control attach")?;
         ctl.run(&["set-option", "-t", CONTROL_SESSION, "status", "off"]).ok();
         Ok(ctl)
     }
@@ -222,7 +219,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn read_loop(mut r: impl BufRead, inner: Arc<Mutex<Inner>>, events: Sender<Event>) {
-    let mut block: Option<Vec<String>> = None;
+    // The command number from `%begin`; pane text can hold a line like `%end ...`.
+    // Flag 1 marks a reply to a command from stdin; the attach's own block is 0.
+    let mut block: Option<(String, bool, Vec<String>)> = None;
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -232,11 +231,15 @@ fn read_loop(mut r: impl BufRead, inner: Arc<Mutex<Inner>>, events: Sender<Event
         }
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim_end_matches(['\n', '\r']);
-        if let Some(lines) = block.as_mut() {
-            if line.starts_with("%end ") || line.starts_with("%error ") {
+        if let Some((num, ours, lines)) = block.as_mut() {
+            let closes = (line.starts_with("%end ") || line.starts_with("%error "))
+                && line.split(' ').nth(2) == Some(num.as_str());
+            if closes {
                 let ok = line.starts_with("%end ");
-                let lines = block.take().unwrap_or_default();
-                if let Some(tx) = lock(&inner).pending.pop_front() {
+                let ours = *ours;
+                let lines = std::mem::take(lines);
+                block = None;
+                if ours && let Some(tx) = lock(&inner).pending.pop_front() {
                     let _ = tx.send(if ok { Ok(lines) } else { Err(lines.join("\n")) });
                 }
             } else {
@@ -245,7 +248,9 @@ fn read_loop(mut r: impl BufRead, inner: Arc<Mutex<Inner>>, events: Sender<Event
             continue;
         }
         if line.starts_with("%begin ") {
-            block = Some(Vec::new());
+            let mut words = line.split(' ').skip(2);
+            let num = words.next().unwrap_or_default().to_string();
+            block = Some((num, words.next() == Some("1"), Vec::new()));
         } else if line.starts_with("%sessions-changed") {
             let _ = events.send(Event::SessionsChanged);
         } else if let Some(rest) = line
@@ -267,6 +272,27 @@ fn read_loop(mut r: impl BufRead, inner: Arc<Mutex<Inner>>, events: Sender<Event
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_replies_to_our_commands_reach_waiters() {
+        let stream = "%begin 1 259 0\n%end 1 259 0\n%sessions-changed\n\
+            %begin 1 265 1\nhi\n%end 1 264 1\n%end 1 265 1\n";
+        let (tx, rx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let inner = Arc::new(Mutex::new(Inner {
+            stdin: Command::new("true")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+                .stdin
+                .take()
+                .unwrap(),
+            pending: VecDeque::from([tx]),
+        }));
+        read_loop(stream.as_bytes(), inner, etx);
+        assert_eq!(rx.recv().unwrap().unwrap(), vec!["hi", "%end 1 264 1"]);
+        assert!(matches!(erx.recv(), Ok(Event::SessionsChanged)));
+    }
 
     #[test]
     fn quote_plain_uses_single_quotes() {

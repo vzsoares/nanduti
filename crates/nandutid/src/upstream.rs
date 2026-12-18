@@ -117,6 +117,8 @@ pub fn import_rpc(d: &Arc<Daemon>, p: &Value) -> RpcResult {
     let added = import_upstream(&d.store(), Path::new(&a.source), &scratch)?;
     if !a.hooks_dir.is_empty() {
         d.store().set_setting(ADOPTED_HOOKS_KEY, &a.hooks_dir)?;
+        d.watch_adopted()
+            .map_err(|e| RpcError::new(format!("watch {}: {e}", a.hooks_dir)))?;
     }
     let _ = d.refresh_panes();
     d.emit(json!({ "event": "sessions" }));

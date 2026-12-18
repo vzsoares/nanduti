@@ -386,7 +386,7 @@ fn sessions(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let a: ListArgs = params(p)?;
     let me = ctx.caller_id().to_string();
     let rows = {
-        let st = d.store();
+        let st = d.reader();
         let mut rows = st.sessions(false)?;
         if a.all {
             rows.extend(st.archived_sessions(a.limit.unwrap_or(i64::MAX), a.offset)?);
@@ -674,7 +674,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         total += num * mult;
         rest = &rest[unit_end..];
     }
-    Some(Duration::from_secs_f64(total))
+    Duration::try_from_secs_f64(total).ok()
 }
 
 /// Go's `Duration.String()` for whole seconds.
@@ -1126,7 +1126,12 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
                 if d.store().setting("worktree_fetch")?.as_deref() != Some("off") {
                     git::fetch_base(&root, &base);
                 }
-                let (path, branch) = git::add_worktree(&root, &name, &base).map_err(|e| {
+                let wt_name = if git::sanitize_name(&name).is_empty() {
+                    &id
+                } else {
+                    &name
+                };
+                let (path, branch) = git::add_worktree(&root, wt_name, &base).map_err(|e| {
                     RpcError::new(format!(
                         "{} cannot host a worktree: {e:#}; pass worktree false to spawn there anyway",
                         dir.display()
