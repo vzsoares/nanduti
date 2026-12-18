@@ -970,10 +970,9 @@ fn tui_lists_spawns_and_sends_a_review() {
         .expect("fresh session");
     assert_eq!(fresh["group"], "work");
     let id = fresh["id"].as_str().expect("id").to_string();
-    assert_eq!(
-        e.wait_status(&id, &["finished", "idle"], Duration::from_secs(10)),
-        "finished"
-    );
+    // The launch argv already holds the prompt, and the agent reads idle
+    // before its first turn starts.
+    assert_eq!(e.wait_status(&id, &["finished"], Duration::from_secs(10)), "finished");
     assert!(
         e.until(Duration::from_secs(5), || screen().contains("› build the thing")),
         "{}",

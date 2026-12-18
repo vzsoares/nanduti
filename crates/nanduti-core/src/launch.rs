@@ -482,7 +482,10 @@ mod tests {
             "sh -c {}",
             sh_quote(&format!("ps -o pid=,nice= -p $$ > {}", out.display()))
         );
-        for (level, want) in [("nice", 10), ("off", 0)] {
+        // Relative to this process: CI runners and agent shells start above 0.
+        let max = if cfg!(target_os = "linux") { 19 } else { 20 };
+        let mut base = None;
+        for level in ["off", "nice"] {
             let wrapped = wrap_agent(&files, "x", 7, level, &probe);
             let st = std::process::Command::new("sh")
                 .arg("-c")
@@ -496,7 +499,10 @@ mod tests {
             let agent = fs::read_to_string(files.agent_file("x")).unwrap();
             assert_eq!(agent.split_whitespace().next(), Some(pid), "{level}");
             assert!(agent.ends_with("ended\n"), "{level}");
-            assert_eq!(nice.parse::<i32>().unwrap(), want, "{level}");
+            let nice = nice.parse::<i32>().unwrap();
+            let base = *base.get_or_insert(nice);
+            let want = if level == "nice" { (base + 10).min(max) } else { base };
+            assert_eq!(nice, want, "{level} from base {base}");
         }
         assert_eq!(priority_prefix(PRIORITIES[0]), priority_prefix("anything else"));
     }
