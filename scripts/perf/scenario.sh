@@ -49,7 +49,7 @@ cmd_up() {
   esac
   [[ -x "$bin" ]] || { echo "no binary at $bin" >&2; exit 2; }
   local root
-  root="$(mktemp -d -t nperf)"
+  root="$(mktemp -d "${TMPDIR:-/tmp}/nperf.XXXXXX")"
   mkdir -p "$root/home" "$root/state" "$root/tmux" "$root/work"
   echo "$kind" >"$root/kind"
   echo "$bin" >"$root/bin"

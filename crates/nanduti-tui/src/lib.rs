@@ -141,9 +141,12 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     let mut stats_at = Instant::now();
     let mut preview_at = Instant::now();
     let mut dirty = true;
+    let mut stale_at: Option<Instant> = None;
     let res = loop {
         if dirty {
             dirty = false;
+            // Before the draw: a rollover mid-draw costs an extra frame, not a missed one.
+            stale_at = app.stale_in().map(|d| Instant::now() + d);
             let mut pane_box = (0, 0);
             if let Err(e) = term.draw(|f| {
                 view::draw(f, &app);
@@ -168,7 +171,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             Err(e) => break Err(format!("poll the terminal: {e}")),
         }
         dirty = drain(&rx, &mut app) || dirty;
-        dirty = app.stale_in().is_some_and(|d| d.is_zero()) || dirty;
+        dirty = stale_at.is_some_and(|t| Instant::now() >= t) || dirty;
         if stats_at.elapsed() >= STATS_EVERY {
             stats_at = Instant::now();
             let before = app.stats.clone();

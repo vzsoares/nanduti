@@ -41,14 +41,38 @@ pub fn server_pid(socket: &str) -> Result<u32, String> {
     s.trim().parse().map_err(|e| format!("server pid {s:?}: {e}"))
 }
 
-/// CPU seconds of a PID from `ps -o time=` (10 ms resolution).
+/// CPU seconds of a PID: /proc on Linux, else `ps -o time=` (10 ms on macOS).
 pub fn ps_cpu_secs(pid: u32) -> f64 {
+    if let Some(s) = proc_cpu_secs(pid) {
+        return s;
+    }
     let out = Command::new("ps")
         .args(["-o", "time=", "-p", &pid.to_string()])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     parse_cputime(&out)
+}
+
+/// Linux `ps` prints TIME in whole seconds, too coarse for idle sampling.
+#[cfg(target_os = "linux")]
+fn proc_cpu_secs(pid: u32) -> Option<f64> {
+    extern "C" {
+        fn sysconf(name: i32) -> i64;
+    }
+    const SC_CLK_TCK: i32 = 2;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after "(comm) " start at field 3; utime and stime are 14 and 15.
+    let f: Vec<&str> = stat.get(stat.rfind(')')? + 2..)?.split_whitespace().collect();
+    let ticks = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
+    // SAFETY: sysconf only reads a configuration value.
+    let hz = unsafe { sysconf(SC_CLK_TCK) };
+    (hz > 0).then(|| ticks / hz as f64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_cpu_secs(_pid: u32) -> Option<f64> {
+    None
 }
 
 pub fn parse_cputime(s: &str) -> f64 {

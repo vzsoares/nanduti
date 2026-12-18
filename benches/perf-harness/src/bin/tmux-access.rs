@@ -19,8 +19,7 @@
 //! pipe-pane helpers.
 
 use perf_harness::{
-    checked_socket, loadavg, own_cpu_secs, parse_cputime, ps_cpu_secs, server_pid, summarize, tmux, tmux_out, Args,
-    Control,
+    checked_socket, loadavg, own_cpu_secs, ps_cpu_secs, server_pid, summarize, tmux, tmux_out, Args, Control,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -273,17 +272,17 @@ fn pipe_mode(socket: &str, spid: u32, names: &[String], secs: Duration) -> Resul
 /// CPU seconds of the server's `sh`/`cat` children (the pipe-pane helpers).
 fn helper_cpu(spid: u32) -> f64 {
     let out = Command::new("ps")
-        .args(["-axo", "ppid=,time=,comm="])
+        .args(["-axo", "pid=,ppid=,comm="])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     out.lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();
+            let pid: u32 = f.next()?.parse().ok()?;
             let ppid: u32 = f.next()?.parse().ok()?;
-            let time = f.next()?;
             let comm = f.next()?;
-            (ppid == spid && (comm.ends_with("sh") || comm.ends_with("cat"))).then(|| parse_cputime(time))
+            (ppid == spid && (comm.ends_with("sh") || comm.ends_with("cat"))).then(|| ps_cpu_secs(pid))
         })
         .sum()
 }

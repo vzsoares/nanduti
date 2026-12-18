@@ -37,6 +37,17 @@ def parse_cputime(s: str) -> float:
     return days * 86400 + secs
 
 
+def proc_cpu(pid: int) -> float | None:
+    """utime + stime from /proc on Linux, whose `ps` TIME has 1 s resolution."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    fields = stat[stat.rfind(")") + 2 :].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
 def ps_table() -> dict[int, tuple[int, float, int, str]]:
     """pid -> (ppid, cpu_seconds, rss_kb, comm basename)."""
     out = subprocess.run(
@@ -97,6 +108,7 @@ def main() -> int:
 
     load_before = os.getloadavg()
     t0 = ps_table()
+    proc0 = {p: proc_cpu(p) for p in args.pids}
     start = time.monotonic()
     missing = [p for p in args.pids if p not in t0]
     if missing:
@@ -124,6 +136,7 @@ def main() -> int:
                 if p in t:
                     rss_samples[p].append(t[p][2])
     t1 = ps_table()
+    proc1 = {p: proc_cpu(p) for p in args.pids}
     elapsed = time.monotonic() - start
     load_after = os.getloadavg()
 
@@ -132,7 +145,8 @@ def main() -> int:
         if p not in t1:
             rows.append({"pid": p, "error": "exited"})
             continue
-        cpu = t1[p][1] - t0[p][1]
+        c0, c1 = proc0[p], proc1[p]
+        cpu = c1 - c0 if c0 is not None and c1 is not None else t1[p][1] - t0[p][1]
         comms: dict[str, int] = {}
         for c in seen_kids[p].values():
             comms[c] = comms.get(c, 0) + 1
