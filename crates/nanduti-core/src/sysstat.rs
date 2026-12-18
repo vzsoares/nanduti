@@ -320,8 +320,13 @@ mod tests {
     fn other_program_finds_a_named_binary_but_not_the_excepted_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let named = dir.path().join("nanduti-probe-mgr");
-        std::fs::copy("/bin/sleep", &named).expect("copy sleep");
-        let mut child = std::process::Command::new(&named).arg("30").spawn().expect("spawn");
+        // Not coreutils: uutils (Ubuntu 26.04) is multicall and exits under an unknown name.
+        std::fs::copy("/bin/bash", &named).expect("copy bash");
+        let mut child = std::process::Command::new(&named)
+            .args(["-c", "read -r _"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
         let pid = i32::try_from(child.id()).expect("pid");
         let found = (0..50).find_map(|_| {
             std::thread::sleep(std::time::Duration::from_millis(20));

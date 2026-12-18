@@ -20,4 +20,4 @@ jobs:
           tmux -V && git --version && python3 --version
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all
+      - run: cargo test --all --no-fail-fast
