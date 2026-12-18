@@ -111,6 +111,8 @@ relaunched.
   refused: the rest are typed in as the rate allows, and `message-status`
   gives their `queue_position`. One sender may hold ten undelivered
   messages in a recipient's queue (twenty in all).
+- A message may be 64 KiB (upstream: 8000 bytes). `limits --json` reports
+  the running daemon's cap, so clients need not hardcode it.
 - A message whose typing was cut off, or whose Enter failed, reads
   `unsubmitted` (it may be in the prompt), never `dropped`; `dropped`
   means the text never reached the pane.

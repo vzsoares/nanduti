@@ -29,20 +29,16 @@ impl Server {
             tools: Value::Null,
             instructions: INSTRUCTIONS_ON_REQUEST,
         };
-        let proactive = s
-            .daemon("instructions", json!({}))
-            .ok()
-            .and_then(|v| v["proactive"].as_bool())
-            .unwrap_or(false);
+        let reply = s.daemon("instructions", json!({})).ok();
+        let proactive = reply.as_ref().and_then(|v| v["proactive"].as_bool()).unwrap_or(false);
         let (tools, text) = if proactive {
             (TOOLS_PROACTIVE, INSTRUCTIONS_PROACTIVE)
         } else {
             (TOOLS_ON_REQUEST, INSTRUCTIONS_ON_REQUEST)
         };
         // A daemon from before `limits` enforces the old cap.
-        let max = s
-            .daemon("limits", json!({}))
-            .ok()
+        let max = reply
+            .and_then(|_| s.daemon("limits", json!({})).ok())
             .and_then(|v| v["json"]["max_message_bytes"].as_u64())
             .unwrap_or(LEGACY_MAX_MESSAGE_BYTES);
         s.tools = serde_json::from_str(&with_limits(tools, max)).unwrap_or(Value::Array(Vec::new()));
