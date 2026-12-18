@@ -53,6 +53,12 @@ just install-alias   # ~/.cargo/bin/agent-manager -> nanduti
 | `NANDUTI_TMUX_SOCKET`      | `agentmgr` (`tmux -L`)           |
 | `TMUX_TMPDIR`              | tmux's own default               |
 
+While the Go `agent-manager` runs, nanduti refuses the `agentmgr` socket
+(it would drive the same tmux server); `NANDUTI_CUTOVER=1` allows it when
+moving that server's sessions over. Inside an agent-manager pane
+`AGENT_MANAGER_CONFIG_DIR` is set, so set `NANDUTI_HOME` to keep nanduti's
+state apart.
+
 Settings live in the database: `nanduti settings list`.
 
 `nanduti import`/`export` take two sections upstream lacks. Each, when

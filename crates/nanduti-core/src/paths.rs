@@ -58,6 +58,21 @@ impl Paths {
     }
 }
 
+/// Refuses agent-manager's tmux server while the Go agent-manager runs, so
+/// two managers never drive one server. `NANDUTI_CUTOVER=1` lifts it.
+pub fn check_socket(paths: &Paths, exe: &std::path::Path) -> Result<(), String> {
+    if paths.socket_name != DEFAULT_SOCKET || env::var("NANDUTI_CUTOVER").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
+    match crate::sysstat::other_program("agent-manager", exe) {
+        None => Ok(()),
+        Some(pid) => Err(format!(
+            "agent-manager (pid {pid}) drives tmux socket {DEFAULT_SOCKET}; set NANDUTI_TMUX_SOCKET to another name, \
+             or NANDUTI_CUTOVER=1 when moving its sessions to nanduti"
+        )),
+    }
+}
+
 /// The user config dir: `$XDG_CONFIG_HOME` or `~/.config` on Linux,
 /// `~/Library/Application Support` on macOS.
 pub fn config_dir() -> PathBuf {

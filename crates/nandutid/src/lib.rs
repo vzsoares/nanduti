@@ -541,6 +541,7 @@ fn single_instance(paths: &Paths) -> Result<fs::File> {
 
 /// Run the daemon until the socket listener fails.
 pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
+    nanduti_core::paths::check_socket(&paths, &exe).map_err(anyhow::Error::msg)?;
     fs::create_dir_all(&paths.home)?;
     let _lock = single_instance(&paths)?;
     let d = Daemon::new(paths, exe)?;

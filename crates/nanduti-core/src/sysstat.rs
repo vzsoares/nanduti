@@ -144,6 +144,53 @@ pub fn ppid(pid: i32) -> i32 {
         .unwrap_or(0)
 }
 
+/// A running process named `name` whose executable is not `except`.
+pub fn other_program(name: &str, except: &std::path::Path) -> Option<i32> {
+    let except = std::fs::canonicalize(except).unwrap_or_else(|_| except.to_path_buf());
+    exe_paths().into_iter().find_map(|(pid, exe)| {
+        let named = exe.file_name().is_some_and(|f| f == name);
+        let same = std::fs::canonicalize(&exe).unwrap_or(exe) == except;
+        (named && !same).then_some(pid)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn exe_paths() -> Vec<(i32, std::path::PathBuf)> {
+    let mut pids = vec![0i32; 8192];
+    let bytes = i32::try_from(pids.len() * std::mem::size_of::<i32>()).unwrap_or(0);
+    // SAFETY: pids holds `bytes` bytes of pid slots.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(n).unwrap_or(0).min(pids.len()));
+    pids.into_iter()
+        .filter(|p| *p > 0)
+        .filter_map(|pid| {
+            let mut buf = vec![0u8; 4096];
+            let size = u32::try_from(buf.len()).unwrap_or(0);
+            // SAFETY: buf holds `size` bytes.
+            let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), size) };
+            let len = usize::try_from(len).ok().filter(|l| *l > 0)?;
+            buf.truncate(len);
+            Some((
+                pid,
+                std::path::PathBuf::from(String::from_utf8_lossy(&buf).into_owned()),
+            ))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn exe_paths() -> Vec<(i32, std::path::PathBuf)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            Some((pid, std::fs::read_link(e.path().join("exe")).ok()?))
+        })
+        .collect()
+}
+
 /// `pid` and its ancestors, nearest first, up to init.
 pub fn ancestry(pid: i32) -> Vec<i32> {
     let mut out = Vec::new();
@@ -268,6 +315,24 @@ fn children(pid: i32) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_program_finds_a_named_binary_but_not_the_excepted_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let named = dir.path().join("nanduti-probe-mgr");
+        std::fs::copy("/bin/sleep", &named).expect("copy sleep");
+        let mut child = std::process::Command::new(&named).arg("30").spawn().expect("spawn");
+        let pid = i32::try_from(child.id()).expect("pid");
+        let found = (0..50).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            other_program("nanduti-probe-mgr", std::path::Path::new("/nonexistent"))
+        });
+        let excepted = other_program("nanduti-probe-mgr", &named);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found, Some(pid));
+        assert_eq!(excepted, None);
+    }
 
     #[test]
     fn own_process_has_stats() {

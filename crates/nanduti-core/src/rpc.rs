@@ -208,6 +208,7 @@ pub fn call(paths: &Paths, method: &str, params: Value) -> RpcResult {
 fn start_daemon(paths: &Paths) -> RpcResult<std::process::Child> {
     std::fs::create_dir_all(&paths.home).map_err(|e| RpcError::new(format!("create {}: {e}", paths.home.display())))?;
     let exe = std::env::current_exe().map_err(|e| RpcError::new(format!("find nanduti binary: {e}")))?;
+    crate::paths::check_socket(paths, &exe).map_err(RpcError::new)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
