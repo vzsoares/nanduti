@@ -372,6 +372,9 @@ pub fn preview_url(app: &App, frame: Rect, col: u16, row: u16) -> Option<String>
 /// The URL at cell `col` of `rows[line]`. A row drawn full `width` and
 /// followed by text continues on the next row, so those join.
 pub fn url_at(rows: &[&str], width: usize, line: usize, col: usize) -> Option<String> {
+    if line >= rows.len() {
+        return None;
+    }
     let full = |i: usize| width > 0 && rows[i].chars().map(char_width).sum::<usize>() >= width;
     let mut first = line;
     while first > 0 && full(first - 1) && !rows[first - 1].ends_with(char::is_whitespace) {
