@@ -34,6 +34,10 @@ hooks until relaunched (step 8). Until then:
 
 - nanduti `main` and dotfiles `master` hold the cutover changes, and both
   checkouts are up to date.
+  From that merge until step 6, nanduti in a new shell uses its default
+  home and `-L agentmgr`, which it refuses while agent-manager runs: the
+  old `~/.local/state/nanduti` instance is out of reach. Check it holds no
+  sessions first (`nanduti sessions` in an old shell prints none).
 - `cd ~/code/personal/nanduti && just check && just install`.
   Check: `nanduti --version` prints the new version.
 - `cd ~/code/personal/dotfiles/nanduti && ./link` is *not* run yet: it refuses
@@ -77,15 +81,20 @@ turn and stay at rest until told otherwise.
 
 ```sh
 tmux -L nanduti ls -F '#{session_name}'
+ps -o comm= -p "$(cat "$OLD/daemon.lock")"
 kill "$(cat "$OLD/daemon.lock")"
 tmux -L nanduti kill-server
 ```
 
+`daemon.lock` outlives its daemon, so the pid in it may be stale or reused:
+run the `kill` only when the `ps` printed a path ending in `nanduti`.
+
 Check: the `ls` printed only `_nanduti_ctl` before the kill (anything else
 there is a session someone runs under nanduti: stop and ask), and
 `tmux -L nanduti ls` now fails. Skip this step if `$OLD/daemon.lock` does not
-exist. Also check that `$NH/daemon.lock` does not exist: no daemon may own the
-new home yet.
+exist. Also check that no daemon owns the new home yet: if `$NH/daemon.lock`
+exists, `ps -o comm= -p "$(cat "$NH/daemon.lock")"` must not print a
+`nanduti` path.
 
 ### 4. The user quits the agent-manager TUI (user only)
 
