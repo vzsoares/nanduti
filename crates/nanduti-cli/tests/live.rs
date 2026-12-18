@@ -649,9 +649,22 @@ fn p95(mut v: Vec<Duration>) -> Duration {
     v[(v.len() * 95).div_ceil(100) - 1]
 }
 
+fn median(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[v.len() / 2]
+}
+
+/// Strict wall-clock bars run only with `NANDUTI_BENCH=1` (`just bench`): on
+/// a small shared runner they measure the scheduler, not nanduti.
+fn bench() -> bool {
+    std::env::var("NANDUTI_BENCH").is_ok_and(|v| v == "1")
+}
+
 #[test]
 fn sessions_json_stays_fast_with_5000_archived_rows() {
     let e = Env::timed();
+    // Same live sessions and no archive: the baseline, measured on this runner.
+    let bare = Env::in_slot(None, None);
     {
         let st = nanduti_core::store::Store::open(&e.home().join("state.db")).expect("open");
         let tx = st.conn.unchecked_transaction().expect("tx");
@@ -665,18 +678,28 @@ fn sessions_json_stays_fast_with_5000_archived_rows() {
         }
         tx.commit().expect("commit");
     }
-    for i in 0..5 {
-        e.spawn(&format!("live{i}"), "");
-    }
-    let measure = || {
-        let mut v = Vec::new();
-        for _ in 0..60 {
-            let t = Instant::now();
-            let o = e.run(&["sessions", "--json"]);
-            v.push(t.elapsed());
-            assert!(o.status.success());
+    for env in [&e, &bare] {
+        for i in 0..5 {
+            env.spawn(&format!("live{i}"), "");
         }
-        p95(v)
+    }
+    let live = e.json(&["sessions"]);
+    assert_eq!(live.as_array().map(Vec::len), Some(5), "{live}");
+    let time = |env: &Env| {
+        let t = Instant::now();
+        let o = env.run(&["sessions", "--json"]);
+        let took = t.elapsed();
+        assert!(o.status.success());
+        took
+    };
+    // Interleaved, so both sides see the same moment of the runner.
+    let measure = || {
+        let (mut seeded, mut base) = (Vec::new(), Vec::new());
+        for _ in 0..60 {
+            seeded.push(time(&e));
+            base.push(time(&bare));
+        }
+        (seeded, base)
     };
     let idle = measure();
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -697,9 +720,17 @@ fn sessions_json_stays_fast_with_5000_archived_rows() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         r
     });
-    eprintln!("sessions --json p95: idle {idle:?}, loaded {loaded:?}");
-    assert!(idle < Duration::from_millis(50), "idle p95 {idle:?}");
-    assert!(loaded < Duration::from_millis(50), "loaded p95 {loaded:?}");
+    for (phase, (seeded, base)) in [("idle", idle), ("loaded", loaded)] {
+        let (p, m, bp, bm) = (p95(seeded.clone()), median(seeded), p95(base.clone()), median(base));
+        let ratio = m.as_secs_f64() / bm.as_secs_f64();
+        eprintln!(
+            "sessions --json {phase}: 5000 archived p50 {m:?} p95 {p:?}; no archive p50 {bm:?} p95 {bp:?}; ratio {ratio:.2}"
+        );
+        assert!(ratio < 1.5, "{phase}: 5000 archived rows cost {ratio:.2}x the baseline");
+        if bench() {
+            assert!(p < Duration::from_millis(50), "{phase} p95 {p:?}");
+        }
+    }
 }
 
 #[test]
