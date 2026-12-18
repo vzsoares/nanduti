@@ -37,7 +37,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("t", "archived sessions (u restore, d delete)"),
     ("e", "show or hide empty groups"),
     ("F", "fold or unfold all"),
-    ("ctrl+]", "resize the preview"),
+    ("ctrl+] < >", "resize the preview (or drag the divider)"),
     ("s", "settings"),
     ("M", "messages"),
     ("u", "resource monitor: cpu, memory, swap, agents"),
@@ -210,12 +210,48 @@ fn details(app: &App, s: &Session) -> Vec<Line<'static>> {
     l
 }
 
+/// The narrowest either side of the divider gets, in columns.
+pub const MIN_PANE: u16 = 20;
+/// `split` bounds, in thousandths of the width given to the preview.
+pub const SPLIT_MIN: u16 = 100;
+pub const SPLIT_MAX: u16 = 900;
+
+pub fn clamp_split(split: u16) -> u16 {
+    split.clamp(SPLIT_MIN, SPLIT_MAX)
+}
+
+/// Columns of the session list, its divider included, for a body `width`.
+fn list_width(width: u16, split: u16) -> u16 {
+    let raw = u32::from(width) * u32::from(1000 - clamp_split(split)) / 1000;
+    let min = MIN_PANE.min(width / 2);
+    u16::try_from(raw).unwrap_or(width).clamp(min, width - min)
+}
+
 fn regions(area: Rect, split: u16) -> [Rect; 5] {
     let [top, body, foot] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let [left, right] =
-        Layout::horizontal([Constraint::Percentage(100 - split), Constraint::Percentage(split)]).areas(body);
+        Layout::horizontal([Constraint::Length(list_width(body.width, split)), Constraint::Min(0)]).areas(body);
     [top, body, left, right, foot]
+}
+
+/// Whether a click at `col`, `row` grabs the divider, one column of slack each side.
+pub fn on_divider(area: Rect, split: u16, col: u16, row: u16) -> bool {
+    let [_, body, left, ..] = regions(area, split);
+    left.width > 0 && (body.y..body.y + body.height).contains(&row) && col.abs_diff(left.x + left.width - 1) <= 1
+}
+
+/// The split that puts the divider at `col`, clamped.
+pub fn split_at(area: Rect, col: u16) -> u16 {
+    let body = regions(area, SPLIT_MIN)[1];
+    if body.width == 0 {
+        return clamp_split(0);
+    }
+    let list = u32::from(col.saturating_sub(body.x).saturating_add(1).min(body.width));
+    let w = u32::from(body.width);
+    // Rounds the list share up, so list_width floors back to `list`.
+    let share = (list * 1000).div_ceil(w);
+    clamp_split(u16::try_from(1000 - share.min(1000)).unwrap_or(0))
 }
 
 /// The preview's columns and rows: the size new session panes open at.
@@ -485,7 +521,59 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::preview_rows;
+    use super::*;
+
+    const AREA: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 50,
+    };
+
+    fn divider(area: Rect, split: u16) -> u16 {
+        let left = regions(area, split)[2];
+        left.x + left.width - 1
+    }
+
+    #[test]
+    fn divider_hit_test() {
+        let col = divider(AREA, 450);
+        assert_eq!(col, 109);
+        assert!(on_divider(AREA, 450, col, 10));
+        assert!(on_divider(AREA, 450, col - 1, 10));
+        assert!(on_divider(AREA, 450, col + 1, 10));
+        assert!(!on_divider(AREA, 450, col + 2, 10));
+        assert!(!on_divider(AREA, 450, col - 2, 10));
+        assert!(!on_divider(AREA, 450, col, 0), "the header row is not the divider");
+        assert!(!on_divider(AREA, 450, col, 49), "the footer row is not the divider");
+    }
+
+    #[test]
+    fn drag_puts_the_divider_under_the_pointer() {
+        for col in 40..160 {
+            let split = split_at(AREA, col);
+            assert_eq!(divider(AREA, split), col, "col {col} split {split}");
+        }
+    }
+
+    #[test]
+    fn split_clamps_so_neither_pane_collapses() {
+        assert_eq!(split_at(AREA, 0), SPLIT_MAX);
+        assert_eq!(split_at(AREA, 199), SPLIT_MIN);
+        assert_eq!(clamp_split(0), SPLIT_MIN);
+        assert_eq!(clamp_split(1000), SPLIT_MAX);
+        let narrow = Rect { width: 60, ..AREA };
+        for split in [0, SPLIT_MIN, 500, SPLIT_MAX, 1000] {
+            let [_, _, left, right, _] = regions(narrow, split);
+            assert!(left.width >= MIN_PANE && right.width >= MIN_PANE, "split {split}");
+        }
+        let tiny = Rect { width: 10, ..AREA };
+        let [_, _, left, right, _] = regions(tiny, SPLIT_MAX);
+        assert_eq!((left.width, right.width), (5, 5));
+        let empty = Rect { width: 0, ..AREA };
+        assert!(!on_divider(empty, 450, 0, 10));
+        assert_eq!(split_at(empty, 0), SPLIT_MIN);
+    }
 
     #[test]
     fn preview_rows_crop_a_taller_pane() {

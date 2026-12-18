@@ -5,6 +5,7 @@ mod model;
 mod monitor;
 mod view;
 
+use std::io::Write;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use nanduti_core::paths::Paths;
 use nanduti_core::rpc::{Caller, Client};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::layout::Rect;
 use serde_json::{Value, json};
 
 use app::{App, External};
@@ -108,11 +110,26 @@ const EVENT_TICK: Duration = Duration::from_millis(50);
 const STATS_EVERY: Duration = Duration::from_secs(3);
 const PREVIEW_EVERY: Duration = Duration::from_secs(1);
 
+/// Button-event mouse tracking (1002) in SGR form (1006): motion is reported
+/// only while a button is held, so an idle pointer never wakes the loop.
+fn set_mouse(on: bool) {
+    let seq = if on {
+        "\x1b[?1002h\x1b[?1006h"
+    } else {
+        "\x1b[?1006l\x1b[?1002l"
+    };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+}
+
 /// Apply every queued terminal event, so a key repeat burst draws once.
-fn keys(app: &mut App) -> Result<(), String> {
+fn keys(app: &mut App, area: Rect) -> Result<(), String> {
     loop {
         match event::read() {
             Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => app.key(k),
+            Ok(Event::Mouse(m)) => {
+                app.mouse_event(m, area);
+            }
             Ok(_) => {}
             Err(e) => return Err(format!("read the terminal: {e}")),
         }
@@ -133,12 +150,16 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     app.refresh();
     app.refresh_stats();
     app.refresh_preview(true);
+    app.load_mouse();
     let (tx, rx) = mpsc::channel();
     {
         let paths = paths.clone();
         thread::spawn(move || subscribe(paths, tx));
     }
     let mut term = ratatui::init();
+    let mut mouse_on = app.mouse;
+    set_mouse(mouse_on);
+    let mut area = Rect::default();
     let mut stats_at = Instant::now();
     let mut preview_at = Instant::now();
     let mut dirty = true;
@@ -150,6 +171,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             stale_at = app.stale_in().map(|d| Instant::now() + d);
             let mut pane_box = (0, 0);
             if let Err(e) = term.draw(|f| {
+                area = f.area();
                 view::draw(f, &app);
                 pane_box = view::preview_box(f.area(), app.split);
             }) {
@@ -163,7 +185,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         }
         match event::poll(EVENT_TICK) {
             Ok(true) => {
-                if let Err(e) = keys(&mut app) {
+                if let Err(e) = keys(&mut app, area) {
                     break Err(e);
                 }
                 dirty = true;
@@ -192,12 +214,14 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         if let Some(ext) = app.pending.take() {
             let popup = matches!(ext, External::Script { .. }) && inside_tmux();
             if !popup {
+                set_mouse(false);
                 ratatui::restore();
             }
             let r = external(&ext, paths);
             if !popup {
                 term = ratatui::init();
                 let _ = term.clear();
+                set_mouse(mouse_on);
             }
             if let Err(e) = r {
                 app.say(e);
@@ -209,10 +233,15 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             app.refresh_preview(true);
             dirty = true;
         }
+        if app.mouse != mouse_on {
+            mouse_on = app.mouse;
+            set_mouse(mouse_on);
+        }
         if app.quit {
             break Ok(());
         }
     };
+    set_mouse(false);
     ratatui::restore();
     res
 }

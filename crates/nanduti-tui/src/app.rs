@@ -7,11 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nanduti_core::paths::Paths;
 use nanduti_core::rpc::{Caller, Client};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use serde_json::{Value, json};
 
 use crate::model::{self, Filter, Row, Session, Snapshot};
 use crate::monitor::{self as mon, Monitor};
+use crate::view;
 
 /// What a line of typed input is for.
 #[derive(Clone, Debug)]
@@ -121,10 +123,35 @@ pub struct App {
     pub preview_due: bool,
     pub stats: Value,
     pub monitor: Monitor,
+    /// Thousandths of the body width given to the preview.
     pub split: u16,
+    /// A drag that started on the divider is in progress.
+    drag: bool,
+    /// The `mouse_mode` setting: report mouse events to the TUI.
+    pub mouse: bool,
     pane_box: (u16, u16),
     pub quit: bool,
     pub pending: Option<External>,
+}
+
+const SPLIT_STEP: u16 = 50;
+const SPLIT_DEFAULT: u16 = 450;
+
+fn split_file(paths: &Paths) -> PathBuf {
+    paths.home.join("tui-split")
+}
+
+/// The saved preview width, else the default.
+pub fn load_split(paths: &Paths) -> u16 {
+    std::fs::read_to_string(split_file(paths))
+        .ok()
+        .and_then(|t| t.trim().parse::<u16>().ok())
+        .map_or(SPLIT_DEFAULT, view::clamp_split)
+}
+
+fn save_split(paths: &Paths, split: u16) -> std::io::Result<()> {
+    std::fs::create_dir_all(&paths.home)?;
+    std::fs::write(split_file(paths), format!("{split}\n"))
 }
 
 pub fn now_ns() -> i64 {
@@ -141,6 +168,7 @@ fn s(v: &Value, k: &str) -> String {
 
 impl App {
     pub fn new(paths: Paths) -> App {
+        let split = load_split(&paths);
         App {
             paths,
             client: None,
@@ -160,7 +188,9 @@ impl App {
             preview_due: false,
             stats: Value::Null,
             monitor: Monitor::default(),
-            split: 45,
+            split,
+            drag: false,
+            mouse: true,
             pane_box: (0, 0),
             quit: false,
             pending: None,
@@ -340,6 +370,9 @@ impl App {
             self.refresh_preview(true);
             return;
         }
+        if kind == "settings" {
+            self.load_mouse();
+        }
         if kind == "status"
             && let Some(sess) = self.snap.sessions.iter_mut().find(|x| x.id == id)
         {
@@ -415,6 +448,8 @@ impl App {
             }
             KeyCode::Char(']') if ctrl => self.resize(),
             KeyCode::Char('5') if ctrl => self.resize(),
+            KeyCode::Char('<') => self.set_split(self.split.saturating_add(SPLIT_STEP)),
+            KeyCode::Char('>') => self.set_split(self.split.saturating_sub(SPLIT_STEP)),
             KeyCode::Up if shift => self.reorder(-1),
             KeyCode::Down if shift => self.reorder(1),
             KeyCode::Char('K') => self.reorder(-1),
@@ -986,11 +1021,64 @@ impl App {
     }
 
     fn resize(&mut self) {
-        self.split = match self.split {
-            0..=39 => 45,
-            40..=54 => 60,
-            _ => 30,
-        };
+        self.set_split(match self.split {
+            0..=399 => 450,
+            400..=549 => 600,
+            _ => 300,
+        });
+    }
+
+    fn set_split(&mut self, split: u16) {
+        self.split = view::clamp_split(split);
+        if let Err(e) = save_split(&self.paths, self.split) {
+            self.say(format!("could not save the preview width: {e}"));
+        }
+    }
+
+    /// A mouse event on a frame of `area`; true when it changed what is shown.
+    pub fn mouse_event(&mut self, m: MouseEvent, area: Rect) -> bool {
+        if !matches!(self.mode, Mode::List) {
+            self.drag = false;
+            return false;
+        }
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = view::on_divider(area, self.split, m.column, m.row);
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.drag => {
+                let split = view::split_at(area, m.column);
+                let moved = split != self.split;
+                self.split = split;
+                moved
+            }
+            MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.drag) => {
+                self.set_split(view::split_at(area, m.column));
+                true
+            }
+            MouseEventKind::ScrollUp => {
+                self.sel = self.sel.saturating_sub(1);
+                self.preview_due = true;
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.sel = (self.sel + 1).min(self.rows.len().saturating_sub(1));
+                self.preview_due = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Reread the `mouse_mode` setting.
+    pub fn load_mouse(&mut self) {
+        if let Ok(v) = self.call("settings.list", json!({})) {
+            let on = v["json"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["key"] == "mouse_mode"))
+                .is_none_or(|r| r["value"] != "off");
+            self.mouse = on;
+        }
     }
 
     /// Record the preview box so new panes open at the size they are shown at.
@@ -1257,5 +1345,76 @@ mod tests {
         assert!(!app.monitor_due(now + Duration::from_secs(3600)));
         assert_eq!(app.monitor.samples, 0);
         assert!(app.monitor.disk.is_none());
+    }
+
+    fn temp_paths(tag: &str) -> Paths {
+        let home = std::env::temp_dir().join(format!("nanduti-split-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        Paths {
+            home,
+            socket_name: "nanduti-test".into(),
+        }
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    const AREA: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 50,
+    };
+
+    #[test]
+    fn dragging_the_divider_resizes_and_persists() {
+        let paths = temp_paths("drag");
+        let mut app = App::new(paths.clone());
+        assert_eq!(app.split, SPLIT_DEFAULT);
+        let left = MouseEventKind::Down(MouseButton::Left);
+        app.mouse_event(mouse(left, 50, 10), AREA);
+        assert!(!app.mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 80, 10), AREA));
+        assert_eq!(app.split, SPLIT_DEFAULT, "a drag off the divider does nothing");
+        app.mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 80, 10), AREA);
+        assert!(!split_file(&paths).exists());
+
+        app.mouse_event(mouse(left, 109, 10), AREA);
+        assert!(app.mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 79, 10), AREA));
+        assert_eq!(app.split, view::split_at(AREA, 79));
+        assert!(!split_file(&paths).exists(), "saved on release, not on every motion");
+        app.mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 59, 10), AREA);
+        let want = view::split_at(AREA, 59);
+        assert_eq!(app.split, want);
+        assert_eq!(App::new(paths.clone()).split, want);
+
+        app.mouse_event(mouse(left, 59, 10), AREA);
+        app.mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 10), AREA);
+        assert_eq!(app.split, view::SPLIT_MAX);
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn split_keys_step_clamp_and_persist() {
+        let paths = temp_paths("keys");
+        let mut app = App::new(paths.clone());
+        app.key(KeyEvent::from(KeyCode::Char('<')));
+        assert_eq!(app.split, SPLIT_DEFAULT + SPLIT_STEP);
+        assert_eq!(load_split(&paths), SPLIT_DEFAULT + SPLIT_STEP);
+        for _ in 0..30 {
+            app.key(KeyEvent::from(KeyCode::Char('>')));
+        }
+        assert_eq!(app.split, view::SPLIT_MIN);
+        assert_eq!(load_split(&paths), view::SPLIT_MIN);
+        std::fs::write(split_file(&paths), "5000\n").unwrap();
+        assert_eq!(load_split(&paths), view::SPLIT_MAX);
+        std::fs::write(split_file(&paths), "wide\n").unwrap();
+        assert_eq!(load_split(&paths), SPLIT_DEFAULT);
+        let _ = std::fs::remove_dir_all(&paths.home);
     }
 }

@@ -1421,3 +1421,62 @@ fn startup_terminals_open_and_come_back() {
     assert_eq!(runs(), 2);
     assert_eq!(panes(), first);
 }
+
+#[test]
+fn tui_divider_drags_with_the_mouse_and_remembers_the_width() {
+    let e = Env::new();
+    e.ok(&["create-group", "work"]);
+    e.start_tui();
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    let divider = || screen().lines().nth(5).and_then(|l| l.chars().position(|c| c == '│'));
+    // 160 columns at the default 45% preview: the list's border is column 87.
+    assert!(
+        e.until(Duration::from_secs(10), || divider() == Some(87)),
+        "{}",
+        screen()
+    );
+    let flags = e.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        "tui",
+        "#{mouse_button_flag} #{mouse_sgr_flag} #{mouse_all_flag}",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&flags.stdout).trim(),
+        "1 1 0",
+        "button-event SGR tracking, no any-motion reports"
+    );
+    let sgr = |seq: &str| {
+        let hex: Vec<String> = format!("\x1b[<{seq}").bytes().map(|b| format!("{b:02x}")).collect();
+        let mut a = vec!["send-keys", "-t", "tui", "-H"];
+        a.extend(hex.iter().map(String::as_str));
+        e.tmux(&a);
+    };
+    sgr("0;88;6M");
+    sgr("32;70;6M");
+    sgr("32;60;6M");
+    sgr("0;60;6m");
+    assert!(
+        e.until(Duration::from_secs(5), || divider() == Some(59)),
+        "{}",
+        screen()
+    );
+    let saved = e.home().join("tui-split");
+    assert!(
+        e.until(Duration::from_secs(5), || std::fs::read_to_string(&saved)
+            .is_ok_and(|t| t.trim() == "625")),
+        "{:?}",
+        std::fs::read_to_string(&saved)
+    );
+
+    e.tmux(&["send-keys", "-t", "tui", "q"]);
+    assert!(e.until(Duration::from_secs(5), || divider().is_none()), "{}", screen());
+    e.tmux(&["kill-session", "-t", "tui"]);
+    e.start_tui();
+    assert!(
+        e.until(Duration::from_secs(10), || divider() == Some(59)),
+        "{}",
+        screen()
+    );
+}
