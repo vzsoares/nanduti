@@ -75,6 +75,10 @@ imported, replaces what is stored.
   lines of the TUI's first-prompt file. A field given there replaces the
   tool's whole field (`--args ''` launches with none). Flags nanduti sets
   itself (`--settings`, `--session-id`, `--model`, …) are refused.
+  Yolo (no permission prompts) is `--dangerously-skip-permissions` for
+  claude; pi has no prompts. For tools nanduti does not launch yet: codex
+  `--dangerously-bypass-approvals-and-sandbox`, agy (Antigravity)
+  `--dangerously-skip-permissions`.
 
 ```json
 { "version": 1,
