@@ -127,6 +127,8 @@ pub struct App {
     pub split: u16,
     /// A drag that started on the divider is in progress.
     drag: bool,
+    /// First list row drawn last frame; the hit-test for clicks.
+    pub list_offset: std::cell::Cell<usize>,
     /// The `mouse_mode` setting: report mouse events to the TUI.
     pub mouse: bool,
     pane_box: (u16, u16),
@@ -190,6 +192,7 @@ impl App {
             monitor: Monitor::default(),
             split,
             drag: false,
+            list_offset: std::cell::Cell::new(0),
             mouse: true,
             pane_box: (0, 0),
             quit: false,
@@ -1046,7 +1049,22 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.end_drag();
                 self.drag = view::on_divider(area, self.split, m.column, m.row);
-                false
+                let hit = view::row_at(
+                    area,
+                    self.split,
+                    self.list_offset.get(),
+                    self.rows.len(),
+                    m.column,
+                    m.row,
+                );
+                match hit.filter(|i| !self.drag && *i != self.sel) {
+                    Some(i) => {
+                        self.sel = i;
+                        self.preview_due = true;
+                        true
+                    }
+                    None => false,
+                }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.drag => {
                 let split = view::split_at(area, m.column);
@@ -1380,6 +1398,47 @@ mod tests {
         width: 200,
         height: 50,
     };
+
+    fn group_rows(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row::Group {
+                path: format!("g{i}"),
+                depth: 0,
+                count: 0,
+                folded: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clicking_a_row_selects_it_and_follows_the_scroll() {
+        let mut app = App::new(temp_paths("click"));
+        app.rows = group_rows(100);
+        let left = MouseEventKind::Down(MouseButton::Left);
+        app.preview_due = false;
+        assert!(app.mouse_event(mouse(left, 5, 4), AREA), "row 3 of the body");
+        assert_eq!(app.sel, 3);
+        assert!(app.preview_due);
+        assert!(!app.mouse_event(mouse(left, 5, 4), AREA), "same row: nothing changes");
+
+        app.sel = 60;
+        app.list_offset.set(13);
+        assert!(app.mouse_event(mouse(left, 5, 1), AREA));
+        assert_eq!(app.sel, 13);
+        app.mouse_event(mouse(left, 5, 48), AREA);
+        assert_eq!(app.sel, 60);
+
+        let before = app.sel;
+        app.mouse_event(mouse(left, 109, 10), AREA);
+        assert_eq!(app.sel, before, "the divider drags, it does not select");
+        app.mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 109, 10), AREA);
+        app.mouse_event(mouse(left, 150, 10), AREA);
+        assert_eq!(app.sel, before, "the preview does not select");
+        app.mouse_event(mouse(left, 5, 0), AREA);
+        app.mouse_event(mouse(left, 5, 49), AREA);
+        assert_eq!(app.sel, before, "header and footer do not select");
+        let _ = std::fs::remove_dir_all(&app.paths.home);
+    }
 
     #[test]
     fn dragging_the_divider_resizes_and_persists() {

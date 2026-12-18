@@ -241,6 +241,19 @@ pub fn on_divider(area: Rect, split: u16, col: u16, row: u16) -> bool {
     left.width > 0 && (body.y..body.y + body.height).contains(&row) && col.abs_diff(left.x + left.width - 1) <= 1
 }
 
+/// The list row under a click at `col`, `row`, for a list of `len` one-line
+/// rows scrolled to `offset` (the first row drawn).
+pub fn row_at(area: Rect, split: u16, offset: usize, len: usize, col: u16, row: u16) -> Option<usize> {
+    let [_, body, left, ..] = regions(area, split);
+    let inside = col >= left.x && col < (left.x + left.width).saturating_sub(1);
+    let line = usize::from(row.checked_sub(body.y)?);
+    let height = usize::from(body.height);
+    if !inside || line >= height {
+        return None;
+    }
+    Some(offset + line).filter(|i| *i < len)
+}
+
 /// The split that puts the divider at `col`, clamped.
 pub fn split_at(area: Rect, col: u16) -> u16 {
     let body = regions(area, SPLIT_MIN)[1];
@@ -273,8 +286,11 @@ pub fn draw(f: &mut Frame, app: &App) {
                 .border_style(Style::default().fg(Color::DarkGray)),
         )
         .highlight_style(Style::default().bg(Color::Rgb(40, 44, 60)).add_modifier(Modifier::BOLD));
-    let mut st = ListState::default().with_selected((!empty).then_some(app.sel));
+    let mut st = ListState::default()
+        .with_selected((!empty).then_some(app.sel))
+        .with_offset(app.list_offset.get());
     f.render_stateful_widget(list, left, &mut st);
+    app.list_offset.set(st.offset());
     if empty {
         let msg = if app.search.is_empty() && app.filter == model::Filter::All {
             "no sessions yet: n starts one, g makes a group, ? lists the keys"
@@ -546,6 +562,31 @@ mod tests {
         assert!(!on_divider(AREA, 450, col - 2, 10));
         assert!(!on_divider(AREA, 450, col, 0), "the header row is not the divider");
         assert!(!on_divider(AREA, 450, col, 49), "the footer row is not the divider");
+    }
+
+    #[test]
+    fn row_hit_test_follows_scroll_and_width() {
+        // body is rows 1..=48: 48 lines
+        assert_eq!(row_at(AREA, 450, 0, 100, 5, 1), Some(0));
+        assert_eq!(row_at(AREA, 450, 0, 100, 5, 48), Some(47));
+        assert_eq!(row_at(AREA, 450, 1, 100, 5, 1), Some(1), "scrolled by one");
+        assert_eq!(row_at(AREA, 450, 52, 100, 5, 48), Some(99), "scrolled to the end");
+        assert_eq!(row_at(AREA, 450, 52, 100, 5, 1), Some(52));
+        assert_eq!(row_at(AREA, 450, 0, 3, 5, 5), None, "below the last row");
+        assert_eq!(row_at(AREA, 450, 0, 3, 5, 3), Some(2));
+        assert_eq!(row_at(AREA, 450, 0, 100, 5, 0), None, "header");
+        assert_eq!(row_at(AREA, 450, 0, 100, 5, 49), None, "footer");
+        for split in [SPLIT_MIN, 450, SPLIT_MAX] {
+            let div = divider(AREA, split);
+            assert_eq!(row_at(AREA, split, 0, 100, div - 1, 5), Some(4), "split {split}");
+            assert_eq!(row_at(AREA, split, 0, 100, 0, 5), Some(4));
+            assert_eq!(row_at(AREA, split, 0, 100, div, 5), None, "the border column");
+            assert_eq!(row_at(AREA, split, 0, 100, div + 1, 5), None, "the preview");
+        }
+        let short = Rect { height: 10, ..AREA };
+        assert_eq!(row_at(short, 450, 13, 100, 5, 1), Some(13), "8-line body");
+        assert_eq!(row_at(short, 450, 13, 100, 5, 8), Some(20));
+        assert_eq!(row_at(Rect { width: 0, ..AREA }, 450, 0, 5, 0, 5), None);
     }
 
     #[test]
