@@ -302,11 +302,8 @@ mod tests {
     #[test]
     fn structured_output_keeps_only_schema_fields() {
         let schema = &tool("message_status")["outputSchema"];
-        let v = fit_schema(
-            schema,
-            json!({ "message_id": 1, "state": "queued", "queue_position": 2, "newer": true }),
-        );
-        assert_eq!(v, json!({ "message_id": 1, "state": "queued", "queue_position": 2 }));
+        let v = fit_schema(schema, json!({ "message_id": 1, "state": "queued", "newer": true }));
+        assert_eq!(v, json!({ "message_id": 1, "state": "queued" }));
         let open = json!({ "type": "object" });
         assert_eq!(fit_schema(&open, json!({ "x": 1 })), json!({ "x": 1 }));
     }

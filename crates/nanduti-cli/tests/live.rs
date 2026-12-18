@@ -440,12 +440,41 @@ fn over_rate_sends_queue_and_wait() {
     assert_eq!(e.envelopes().len(), 5, "typed past the rate");
     let st = e.status_of(&sender, ids[5]);
     assert_eq!(st["state"], "queued", "{st}");
-    assert_eq!(st["queue_position"], 1, "{st}");
     assert!(
         st["reason"].as_str().unwrap_or("").contains("once that rate allows"),
         "{st}"
     );
-    assert_eq!(e.status_of(&sender, ids[6])["queue_position"], 2);
+    fits_released_message_status_schema(&st);
+    let text = |id: i64| {
+        let o = e.run_as(&sender, &["message-status", &id.to_string()]);
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    assert!(text(ids[5]).contains("is queued at position 1"), "{}", text(ids[5]));
+    assert!(text(ids[6]).contains("is queued at position 2"), "{}", text(ids[6]));
+}
+
+/// Sessions started before an install keep the released message_status
+/// outputSchema (closed), so the daemon must not add fields to it.
+fn fits_released_message_status_schema(v: &Value) {
+    const RELEASED: [&str; 6] = ["body", "delivered_at", "message_id", "reason", "session_id", "state"];
+    let tools: Value = serde_json::from_str(include_str!("../../nanduti-mcp/src/tools-onrequest.json")).expect("tools");
+    let schema = tools
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "message_status"))
+        .map(|t| t["outputSchema"].clone())
+        .expect("schema");
+    let mut listed: Vec<&str> = schema["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(listed, RELEASED, "message_status outputSchema changed");
+    assert_eq!(schema["additionalProperties"], false);
+    for k in v.as_object().expect("object").keys() {
+        assert!(RELEASED.contains(&k.as_str()), "{k} is not in the released schema: {v}");
+    }
 }
 
 #[test]
@@ -467,6 +496,7 @@ fn unconfirmed_claim_reads_unsubmitted_not_dropped() {
     };
     assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, id)["state"]
         == "unsubmitted"));
+    fits_released_message_status_schema(&e.status_of(&sender, id));
 }
 
 #[test]

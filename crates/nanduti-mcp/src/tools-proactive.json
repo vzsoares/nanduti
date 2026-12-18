@@ -1232,10 +1232,6 @@
     "message_id": {
      "type": "integer"
     },
-    "queue_position": {
-     "description": "while queued or held, its place among the recipient's undelivered messages, 1 being next",
-     "type": "integer"
-    },
     "reason": {
      "description": "why the message is in that state, and what to do about it",
      "type": "string"
@@ -1245,7 +1241,7 @@
      "type": "string"
     },
     "state": {
-     "description": "queued (waiting for the agent to be at rest, or for the rate of five a minute from one sender; queue_position says how far back it is), held (nothing will type it in as things stand: the recipient is sitting on a dialog, has text in its prompt, is archived or not running, and reason says which), submitted (typed into its prompt and sent, with no turn on it reported yet, since a hook there can still turn it away), delivered (typed into its prompt), unsubmitted (pasted into its prompt and last seen still unsent there, left with no turn reported on it, or cut off before Enter went through, and not retried), dropped (it never reached the prompt and is not retried), or answered (it has since messaged back)",
+     "description": "queued (waiting for the agent to be at rest, or for the rate of five a minute from one sender; the text gives its queue position), held (nothing will type it in as things stand: the recipient is sitting on a dialog, has text in its prompt, is archived or not running, and reason says which), submitted (typed into its prompt and sent, with no turn on it reported yet, since a hook there can still turn it away), delivered (typed into its prompt), unsubmitted (pasted into its prompt and last seen still unsent there, left with no turn reported on it, or cut off before Enter went through, and not retried), dropped (it never reached the prompt and is not retried), or answered (it has since messaged back)",
      "type": "string"
     }
    },

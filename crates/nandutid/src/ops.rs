@@ -866,10 +866,9 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         }
         position = Some(d.store().queue_position(&m)?);
     }
+    // shortcut: position in the text only, since live clients' closed output
+    // schema lacks queue_position; add it to `v` once every session runs bb50a96+.
     let mut v = json!({ "message_id": m.id, "session_id": m.session_id, "body": m.body, "state": state });
-    if let Some(pos) = position {
-        v["queue_position"] = json!(pos);
-    }
     let mut text = format!("message {} to session {} is {state}", m.id, m.session_id);
     if let Some(pos) = position {
         text.push_str(&format!(" at position {pos}"));
