@@ -38,6 +38,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("e", "show or hide empty groups"),
     ("F", "fold or unfold all"),
     ("ctrl+] < >", "resize the preview (or drag the divider)"),
+    ("5j 12k", "a count repeats j, k and the arrows"),
     ("s", "settings"),
     ("M", "messages"),
     ("u", "resource monitor: cpu, memory, swap, agents"),
