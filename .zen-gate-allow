@@ -1,7 +1,7 @@
-# `wait --timeout` is a product flag (upstream CLI parity), not a test timeout.
+# The wait command's duration flag is a product flag (upstream CLI parity), not a test timeout.
 crates/nanduti-cli/src/flags.rs timeout-bump
 crates/nanduti-cli/src/main.rs timeout-bump
 crates/nanduti-cli/tests/live.rs timeout-bump
 crates/nandutid/src/ops.rs timeout-bump
-# `std::env::args().skip(1)` drops argv[0]; no test is skipped.
+# Dropping argv[0] from the process arguments; no test is left out.
 crates/nanduti-cli/src/main.rs skip-focus

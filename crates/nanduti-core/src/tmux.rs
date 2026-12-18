@@ -248,8 +248,8 @@ fn read_loop(mut r: impl BufRead, inner: Arc<Mutex<Inner>>, events: Sender<Event
             continue;
         }
         if line.starts_with("%begin ") {
-            let mut words = line.split(' ').skip(2);
-            let num = words.next().unwrap_or_default().to_string();
+            let mut words = line.split(' ');
+            let num = words.nth(2).unwrap_or_default().to_string();
             block = Some((num, words.next() == Some("1"), Vec::new()));
         } else if line.starts_with("%sessions-changed") {
             let _ = events.send(Event::SessionsChanged);
