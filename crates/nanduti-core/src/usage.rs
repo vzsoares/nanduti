@@ -105,7 +105,7 @@ pub fn disk(path: &std::path::Path) -> Option<Disk> {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: c is a NUL-terminated path and st a valid out pointer.
     let r = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
-    (r == 0).then(|| disk_from(u64::from(st.f_blocks), u64::from(st.f_bavail), u64::from(st.f_frsize)))
+    (r == 0).then(|| disk_from(st.f_blocks, st.f_bavail, st.f_frsize))
 }
 
 /// Counter growth. macOS per-core ticks are u32 summed into the total, so a
