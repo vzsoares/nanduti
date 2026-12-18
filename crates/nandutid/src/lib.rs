@@ -696,6 +696,16 @@ fn serve(d: &Arc<Daemon>, conn: UnixStream) {
                 continue;
             }
         };
+        if !req.socket.is_empty() && req.socket != d.socket_name() {
+            let e = RpcError::new(format!(
+                "the nanduti daemon for {} drives tmux -L {}, not -L {}: fix NANDUTI_TMUX_SOCKET, or stop that daemon first",
+                d.paths.home.display(),
+                d.socket_name(),
+                req.socket
+            ));
+            let _ = write.write_all(reply_line(&Err(e)).as_bytes());
+            continue;
+        }
         if req.method == "subscribe" {
             subscribe(d, write);
             return;

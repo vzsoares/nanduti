@@ -13,13 +13,12 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// `NANDUTI_HOME`, else `AGENT_MANAGER_CONFIG_DIR`, else the platform
-    /// config dir plus `nanduti`. The tmux socket is `NANDUTI_TMUX_SOCKET`,
-    /// else `agentmgr`.
+    /// `NANDUTI_HOME`, else the platform config dir plus `nanduti`; never
+    /// `AGENT_MANAGER_CONFIG_DIR`, whose state.db is agent-manager's own.
+    /// The tmux socket is `NANDUTI_TMUX_SOCKET`, else `agentmgr`.
     pub fn from_env() -> Paths {
         let home = env::var_os("NANDUTI_HOME")
             .filter(|v| !v.is_empty())
-            .or_else(|| env::var_os("AGENT_MANAGER_CONFIG_DIR").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| config_dir().join("nanduti"));
         let socket_name = env::var("NANDUTI_TMUX_SOCKET")

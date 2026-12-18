@@ -1309,6 +1309,13 @@ fn launch_env(
     profile: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut env = profile.clone();
+    // A tmux server nanduti did not start (agent-manager's, adopted) gives
+    // its panes no NANDUTI_*, and the agent's MCP server and hooks need them.
+    env.insert("NANDUTI_HOME".into(), d.paths.home.to_string_lossy().into_owned());
+    env.insert("NANDUTI_TMUX_SOCKET".into(), d.paths.socket_name.clone());
+    if let Some(dir) = std::env::var_os("TMUX_TMPDIR").filter(|v| !v.is_empty()) {
+        env.insert("TMUX_TMPDIR".into(), dir.to_string_lossy().into_owned());
+    }
     env.insert("AGENT_MANAGER_SESSION_ID".into(), s.id.clone());
     env.insert("AGENT_MANAGER_LAUNCH".into(), plan_launch.to_string());
     if launch::tool(&s.tool).is_some_and(|t| t.hooks) {

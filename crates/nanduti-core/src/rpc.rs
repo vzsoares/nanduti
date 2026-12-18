@@ -67,6 +67,9 @@ pub struct Request {
     pub params: Value,
     #[serde(default)]
     pub caller: Caller,
+    /// The tmux socket the client means; the daemon refuses another.
+    #[serde(default)]
+    pub socket: String,
 }
 
 /// An error the daemon returns; `code` is the CLI exit code to use.
@@ -140,6 +143,7 @@ pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     caller: Caller,
+    socket: String,
 }
 
 impl Client {
@@ -160,6 +164,7 @@ impl Client {
             reader: BufReader::new(stream),
             writer,
             caller,
+            socket: paths.socket_name.clone(),
         })
     }
 
@@ -168,6 +173,7 @@ impl Client {
             method: method.to_string(),
             params,
             caller: self.caller.clone(),
+            socket: self.socket.clone(),
         };
         let mut line = serde_json::to_string(&req).map_err(|e| RpcError::new(e.to_string()))?;
         line.push('\n');

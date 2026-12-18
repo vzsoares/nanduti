@@ -108,13 +108,21 @@ impl Env {
 
     /// Runs a shell command line from inside `caller`'s pane.
     fn shell_as(&self, caller: &str, line: &str) -> Output {
+        self.pane_env_as(
+            caller,
+            &format!(
+                "export NANDUTI_HOME='{}' NANDUTI_TMUX_SOCKET=ntest TMUX_TMPDIR='{}'; {line}",
+                self.home().display(),
+                self.dir.path().join("tmux").display()
+            ),
+        )
+    }
+
+    /// Runs a shell command line in `caller`'s pane with only the env the pane has.
+    fn pane_env_as(&self, caller: &str, line: &str) -> Output {
         static N: AtomicUsize = AtomicUsize::new(0);
         let marker = format!(" #run{}", N.fetch_add(1, Ordering::Relaxed));
-        let cmd = format!(
-            "$ export NANDUTI_HOME='{}' NANDUTI_TMUX_SOCKET=ntest TMUX_TMPDIR='{}'; {line}{marker}",
-            self.home().display(),
-            self.dir.path().join("tmux").display()
-        );
+        let cmd = format!("$ {line}{marker}");
         // Keys typed before the agent puts its tty in cbreak mode are flushed.
         let ready = ["idle", "finished", "working", "submitted", "waiting"];
         assert_ne!(
@@ -948,6 +956,39 @@ fn mcp_over_stdio_from_a_session() {
     assert!(e.until(Duration::from_secs(10), || {
         e.envelopes().iter().any(|t| t.contains("\nfrom mcp\n"))
     }));
+}
+
+#[test]
+fn sessions_on_a_server_nanduti_did_not_start_find_its_daemon() {
+    let e = Env::new();
+    // As agent-manager left it: a live server whose env has no NANDUTI_*.
+    let pre = e
+        .base("tmux")
+        .env_remove("NANDUTI_HOME")
+        .env_remove("NANDUTI_TMUX_SOCKET")
+        .args(["-L", "ntest", "new-session", "-d", "-s", "upstream", "sleep 600"])
+        .status()
+        .expect("tmux");
+    assert!(pre.success());
+    let id = e.spawn("probe", "");
+    let o = e.pane_env_as(&id, "echo \"$NANDUTI_HOME|$NANDUTI_TMUX_SOCKET|$TMUX_TMPDIR\"");
+    let want = format!("{}|ntest|{}\n", e.home().display(), e.dir.path().join("tmux").display());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), want);
+}
+
+#[test]
+fn a_client_for_another_tmux_socket_is_refused() {
+    let e = Env::new();
+    e.ok(&["sessions"]);
+    let o = e
+        .cmd(&["sessions"])
+        .env("NANDUTI_TMUX_SOCKET", "other")
+        .output()
+        .expect("run");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("drives tmux -L ntest, not -L other"), "{err}");
+    e.ok(&["sessions"]);
 }
 
 #[test]
