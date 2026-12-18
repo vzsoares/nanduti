@@ -624,3 +624,144 @@ fn terminals_and_tasks() {
     let r: Value = serde_json::from_slice(&o.stdout).expect("json");
     assert_eq!(r["reserved"][0]["expires_in"], "30m0s");
 }
+
+#[test]
+fn tui_lists_spawns_and_sends_a_review() {
+    let e = Env::new();
+    let work = e.work();
+    let git = |args: &[&str]| {
+        let o = e.base("git").args(args).output().expect("git");
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(work.join("src.txt"), "one\ntwo\n").expect("write");
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    std::fs::write(work.join("src.txt"), "one\n2\n").expect("write");
+    e.ok(&["create-group", "work"]);
+    e.ok(&["spawn", "--name", "alpha", "--group", "work"]);
+    e.spawn("beta", "");
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
+    let vars = [
+        ("PATH", path),
+        ("HOME", std::env::var("HOME").unwrap_or_default()),
+        ("TMUX_TMPDIR", e.dir.path().join("tmux").display().to_string()),
+        ("NANDUTI_HOME", e.home().display().to_string()),
+        ("NANDUTI_TMUX_SOCKET", "ntest".into()),
+        ("TERM", "xterm-256color".into()),
+        ("LANG", "en_US.UTF-8".into()),
+        ("EDITOR", "fake-editor".into()),
+        ("FAKE_EDITOR_TEXT", "build the thing".into()),
+        ("FAKE_NVIM_REVIEW", "src.txt:2: use three".into()),
+        ("FAKE_CLAUDE_LOG", e.log().display().to_string()),
+    ];
+    let mut cmd = String::from("exec env -i");
+    for (k, v) in &vars {
+        cmd.push_str(&format!(" {k}='{v}'"));
+    }
+    cmd.push_str(&format!(" '{}' tui", env!("CARGO_BIN_EXE_nanduti")));
+    let o = e.tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "tui",
+        "-x",
+        "160",
+        "-y",
+        "40",
+        "-c",
+        work.to_str().expect("utf8"),
+        &cmd,
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    let keys = |k: &[&str]| {
+        let mut a = vec!["send-keys", "-t", "tui"];
+        a.extend_from_slice(k);
+        e.tmux(&a);
+    };
+    let log = || std::fs::read_to_string(e.log()).unwrap_or_default();
+
+    assert!(
+        e.until(Duration::from_secs(10), || {
+            let s = screen();
+            s.contains("alpha") && s.contains("beta") && s.contains("nanduti")
+        }),
+        "{}",
+        screen()
+    );
+    keys(&["?"]);
+    assert!(
+        e.until(Duration::from_secs(5), || screen().contains("fork the conversation")),
+        "{}",
+        screen()
+    );
+    keys(&["Escape"]);
+
+    keys(&["/"]);
+    keys(&["-l", "alp"]);
+    assert!(
+        e.until(Duration::from_secs(5), || {
+            let s = screen();
+            s.contains("alpha") && !s.contains("beta")
+        }),
+        "{}",
+        screen()
+    );
+    keys(&["Enter"]);
+    keys(&["Escape"]);
+    assert!(
+        e.until(Duration::from_secs(5), || screen().contains("beta")),
+        "{}",
+        screen()
+    );
+
+    keys(&["n"]);
+    keys(&["-l", "fresh"]);
+    keys(&["Enter"]);
+    assert!(
+        e.until(Duration::from_secs(15), || log().contains("build the thing")),
+        "{}\n{}",
+        screen(),
+        log()
+    );
+    let fresh = e
+        .json(&["sessions"])
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["name"] == "fresh").cloned())
+        .expect("fresh session");
+    assert_eq!(fresh["group"], "work");
+    let id = fresh["id"].as_str().expect("id").to_string();
+    assert_eq!(
+        e.wait_status(&id, &["finished", "idle"], Duration::from_secs(10)),
+        "finished"
+    );
+    assert!(
+        e.until(Duration::from_secs(5), || screen().contains("› build the thing")),
+        "{}",
+        screen()
+    );
+
+    keys(&["C-r"]);
+    assert!(
+        e.until(Duration::from_secs(15), || log()
+            .contains("Code review of the uncommitted changes in")),
+        "{}\n{}",
+        screen(),
+        log()
+    );
+    assert!(log().contains("src.txt:2 (code: `2`): use three"), "{}", log());
+    let nvim = std::fs::read_to_string(format!("{}.nvim", e.log().display())).unwrap_or_default();
+    assert!(nvim.contains(".comments"), "{nvim}");
+
+    keys(&["q"]);
+    assert!(e.until(Duration::from_secs(5), || {
+        !e.tmux(&["has-session", "-t", "tui"]).status.success()
+    }));
+}

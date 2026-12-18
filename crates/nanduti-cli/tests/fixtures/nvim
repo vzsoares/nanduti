@@ -1,0 +1,9 @@
+#!/bin/sh
+# Fake nvim: no diffview, `-d` diffs close at once, and a file argument gets
+# $FAKE_NVIM_REVIEW appended as if the user typed review comments.
+case "$1" in
+--headless) exit 1 ;;
+-d) exit 0 ;;
+esac
+printf '%s\n' "$*" >>"${FAKE_CLAUDE_LOG}.nvim"
+printf '%s\n' "$FAKE_NVIM_REVIEW" >>"$1"

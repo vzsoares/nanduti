@@ -1,0 +1,1104 @@
+//! TUI state, keys and the daemon calls they make.
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nanduti_core::paths::Paths;
+use nanduti_core::rpc::{Caller, Client};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Value, json};
+
+use crate::model::{self, Filter, Row, Session, Snapshot};
+
+/// What a line of typed input is for.
+#[derive(Clone, Debug)]
+pub enum Purpose {
+    Search,
+    Rename(String),
+    RenameGroup(String),
+    NewGroup,
+    Move(String),
+    Quick(String),
+    NewSession { group: String, directory: String },
+    Fork(String),
+    Setting(String),
+}
+
+impl Purpose {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Purpose::Search => "search",
+            Purpose::Rename(_) | Purpose::RenameGroup(_) => "rename to",
+            Purpose::NewGroup => "new group path",
+            Purpose::Move(_) => "move to group",
+            Purpose::Quick(_) => "prompt",
+            Purpose::NewSession { .. } => "new session name",
+            Purpose::Fork(_) => "fork name",
+            Purpose::Setting(_) => "value",
+        }
+    }
+}
+
+/// An action that asks `y` before it runs.
+#[derive(Clone, Debug)]
+pub enum Confirm {
+    Kill(String),
+    KillAll(String),
+    Delete(String),
+    DeleteGroup(String),
+    Restart(String),
+    ReviveAll(String),
+    DeleteArchived(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Mode {
+    List,
+    Input { purpose: Purpose, buf: String },
+    Confirm { what: Confirm, prompt: String },
+    Copy,
+    Help,
+    Settings { rows: Vec<Value>, sel: usize },
+    Messages { rows: Vec<Value>, sel: usize },
+    Archived { rows: Vec<Session>, sel: usize, more: bool },
+}
+
+/// Work the run loop does with the terminal released.
+pub enum External {
+    Attach {
+        target: String,
+        socket: String,
+    },
+    /// A shell script, run in `dir`; `after` follows when it exits.
+    Script {
+        script: String,
+        dir: PathBuf,
+        after: After,
+    },
+}
+
+pub enum After {
+    Nothing,
+    Spawn {
+        name: String,
+        group: String,
+        directory: String,
+        file: PathBuf,
+    },
+    Review {
+        id: String,
+        repo: String,
+        file: PathBuf,
+        subject: String,
+    },
+}
+
+pub struct App {
+    pub paths: Paths,
+    client: Option<Client>,
+    pub snap: Snapshot,
+    pub rows: Vec<Row>,
+    pub sel: usize,
+    pub folded: HashSet<String>,
+    pub filter: Filter,
+    pub search: String,
+    pub show_empty: bool,
+    pub mode: Mode,
+    pub flash: Option<(String, Instant)>,
+    pub preview: String,
+    pub preview_prompt: String,
+    preview_id: String,
+    pub stats: Value,
+    pub split: u16,
+    pub quit: bool,
+    pub pending: Option<External>,
+}
+
+pub fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+impl App {
+    pub fn new(paths: Paths) -> App {
+        App {
+            paths,
+            client: None,
+            snap: Snapshot::default(),
+            rows: Vec::new(),
+            sel: 0,
+            folded: HashSet::new(),
+            filter: Filter::All,
+            search: String::new(),
+            show_empty: true,
+            mode: Mode::List,
+            flash: None,
+            preview: String::new(),
+            preview_prompt: String::new(),
+            preview_id: String::new(),
+            stats: Value::Null,
+            split: 45,
+            quit: false,
+            pending: None,
+        }
+    }
+
+    /// A daemon call; the connection is reopened once if it dropped.
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        for attempt in 0..2 {
+            if self.client.is_none() {
+                self.client = Some(Client::connect(&self.paths, Caller::default()).map_err(|e| e.message)?);
+            }
+            let Some(c) = self.client.as_mut() else { continue };
+            match c.call(method, params.clone()) {
+                Ok(v) => return Ok(v),
+                Err(e)
+                    if attempt == 0
+                        && (e.message.starts_with("daemon socket") || e.message.contains("closed the connection")) =>
+                {
+                    self.client = None;
+                }
+                Err(e) => return Err(e.message),
+            }
+        }
+        Err("cannot reach the nanduti daemon".into())
+    }
+
+    /// A call whose failure or text goes to the flash line.
+    fn act(&mut self, method: &str, params: Value) -> Option<Value> {
+        match self.call(method, params) {
+            Ok(v) => {
+                let text = s(&v, "text");
+                if !text.is_empty() {
+                    self.say(text);
+                }
+                Some(v)
+            }
+            Err(e) => {
+                self.say(e);
+                None
+            }
+        }
+    }
+
+    pub fn say(&mut self, msg: impl Into<String>) {
+        self.flash = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn refresh(&mut self) {
+        match self.call("tui.snapshot", json!({})) {
+            Ok(v) => {
+                match serde_json::from_value(v["json"].clone()) {
+                    Ok(snap) => self.snap = snap,
+                    Err(e) => self.say(format!("unreadable snapshot from the daemon: {e}")),
+                }
+                if let Some(p) = self
+                    .snap
+                    .setting("pane_size")
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| (20..=80).contains(p))
+                {
+                    self.split = p;
+                }
+            }
+            Err(e) => self.say(e),
+        }
+        self.rebuild();
+    }
+
+    pub fn rebuild(&mut self) {
+        let key = self.rows.get(self.sel).map(Row::key);
+        let v = model::View {
+            folded: &self.folded,
+            filter: self.filter,
+            search: &self.search,
+            show_empty: self.show_empty,
+        };
+        self.rows = model::rows(&self.snap, &v);
+        if let Some(k) = key
+            && let Some(i) = self.rows.iter().position(|r| r.key() == k)
+        {
+            self.sel = i;
+        }
+        self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn refresh_stats(&mut self) {
+        if let Ok(v) = self.call("tui.stats", json!({})) {
+            self.stats = v["json"].clone();
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Session> {
+        match self.rows.get(self.sel) {
+            Some(Row::Session { id, .. }) => self.snap.session(id),
+            _ => None,
+        }
+    }
+
+    fn selected_id(&self) -> Option<String> {
+        self.selected().map(|s| s.id.clone())
+    }
+
+    /// Reload the preview when the selection changed or `force` is set.
+    pub fn refresh_preview(&mut self, force: bool) {
+        let id = self.selected_id().unwrap_or_default();
+        if id.is_empty() {
+            self.preview.clear();
+            self.preview_prompt.clear();
+            self.preview_id.clear();
+            return;
+        }
+        if !force && id == self.preview_id {
+            return;
+        }
+        self.preview_id = id.clone();
+        match self.call("tui.preview", json!({ "id": id, "lines": 200 })) {
+            Ok(v) => {
+                self.preview = model::strip_ansi(v["json"]["text"].as_str().unwrap_or(""));
+                self.preview_prompt = s(&v["json"], "prompt");
+            }
+            Err(e) => {
+                self.preview = e;
+                self.preview_prompt.clear();
+            }
+        }
+    }
+
+    /// A pushed daemon event.
+    pub fn on_event(&mut self, ev: &Value) {
+        let kind = s(ev, "event");
+        let id = s(ev, "id");
+        if kind == "status"
+            && let Some(sess) = self.snap.sessions.iter_mut().find(|x| x.id == id)
+        {
+            sess.status = s(ev, "status");
+            sess.last_status_at = now_ns();
+            self.rebuild();
+            if id == self.preview_id {
+                self.refresh_preview(true);
+            }
+            return;
+        }
+        self.refresh();
+        if id.is_empty() || id == self.preview_id {
+            self.refresh_preview(true);
+        }
+    }
+
+    pub fn key(&mut self, k: KeyEvent) {
+        let mode = std::mem::replace(&mut self.mode, Mode::List);
+        self.mode = match mode {
+            Mode::List => {
+                self.list_key(k);
+                return;
+            }
+            Mode::Input { purpose, buf } => self.input_key(k, purpose, buf),
+            Mode::Confirm { what, prompt } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.confirmed(what);
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => Mode::List,
+                _ => Mode::Confirm { what, prompt },
+            },
+            Mode::Copy => {
+                self.copy_key(k);
+                Mode::List
+            }
+            Mode::Help => Mode::List,
+            Mode::Settings { rows, sel } => self.settings_key(k, rows, sel),
+            Mode::Messages { rows, sel } => match k.code {
+                KeyCode::Down | KeyCode::Char('j') => Mode::Messages {
+                    sel: (sel + 1).min(rows.len().saturating_sub(1)),
+                    rows,
+                },
+                KeyCode::Up | KeyCode::Char('k') => Mode::Messages {
+                    sel: sel.saturating_sub(1),
+                    rows,
+                },
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('M') => Mode::List,
+                _ => Mode::Messages { rows, sel },
+            },
+            Mode::Archived { rows, sel, more } => self.archived_key(k, rows, sel, more),
+        };
+    }
+
+    fn list_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let row = self.rows.get(self.sel).cloned();
+        let sel = self.selected().cloned();
+        let group = model::group_of(row.as_ref(), &self.snap);
+        match k.code {
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('r') if ctrl => {
+                if let Some(s) = sel {
+                    self.review(&s);
+                }
+            }
+            KeyCode::Char(']') if ctrl => self.resize(),
+            KeyCode::Char('5') if ctrl => self.resize(),
+            KeyCode::Up if shift => self.reorder(-1),
+            KeyCode::Down if shift => self.reorder(1),
+            KeyCode::Char('K') => self.reorder(-1),
+            KeyCode::Char('J') => self.reorder(1),
+            KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1).min(self.rows.len().saturating_sub(1)),
+            KeyCode::Home => self.sel = 0,
+            KeyCode::End => self.sel = self.rows.len().saturating_sub(1),
+            KeyCode::PageDown => self.sel = (self.sel + 10).min(self.rows.len().saturating_sub(1)),
+            KeyCode::PageUp => self.sel = self.sel.saturating_sub(10),
+            KeyCode::Right | KeyCode::Char('l') => match row {
+                Some(Row::Group { path, folded: true, .. }) => self.toggle_fold(&path),
+                Some(Row::Group { .. }) => self.sel = (self.sel + 1).min(self.rows.len().saturating_sub(1)),
+                _ => {}
+            },
+            KeyCode::Left | KeyCode::Char('h') => match row {
+                Some(Row::Group {
+                    path, folded: false, ..
+                }) => self.toggle_fold(&path),
+                Some(Row::Group { path, .. }) => self.jump_to_group(parent(&path)),
+                Some(Row::Session { .. }) => self.jump_to_group(&group),
+                None => {}
+            },
+            KeyCode::Enter => match row {
+                Some(Row::Group { path, .. }) => self.toggle_fold(&path),
+                Some(Row::Session { .. }) => {
+                    if let Some(s) = sel {
+                        self.attach(&s);
+                    }
+                }
+                None => {}
+            },
+            KeyCode::Char('A') => {
+                if let Some(s) = sel {
+                    self.attach(&s);
+                }
+            }
+            KeyCode::Char('n') => {
+                let directory = self.directory_for(&group, sel.as_ref());
+                self.mode = Mode::Input {
+                    purpose: Purpose::NewSession { group, directory },
+                    buf: String::new(),
+                };
+            }
+            KeyCode::Char('T') => {
+                let directory = self.directory_for(&group, sel.as_ref());
+                if let Some(v) = self.act(
+                    "terminal.create",
+                    json!({ "group": group, "directory": directory, "nest": false }),
+                ) {
+                    let id = s(&v["json"], "id");
+                    self.refresh();
+                    if let Some(t) = self.snap.session(&id).cloned() {
+                        self.attach(&t);
+                    }
+                }
+            }
+            KeyCode::Char('g') => {
+                let buf = if group.is_empty() {
+                    String::new()
+                } else {
+                    format!("{group}/")
+                };
+                self.mode = Mode::Input {
+                    purpose: Purpose::NewGroup,
+                    buf,
+                };
+            }
+            KeyCode::Char('C') => self.say("SSH connections are not part of nanduti"),
+            KeyCode::Char('f') => {
+                if let Some(s) = sel {
+                    self.mode = Mode::Input {
+                        purpose: Purpose::Fork(s.id.clone()),
+                        buf: format!("{}-fork", s.name),
+                    };
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(s) = sel {
+                    self.mode = Mode::Input {
+                        purpose: Purpose::Quick(s.id),
+                        buf: String::new(),
+                    };
+                }
+            }
+            KeyCode::Char('y') => {
+                if sel.is_some() {
+                    self.mode = Mode::Copy;
+                }
+            }
+            KeyCode::Char('.') => {
+                if let Some(s) = sel {
+                    self.act("tui.ack", json!({ "id": s.id }));
+                }
+            }
+            KeyCode::Char('r') => match row {
+                Some(Row::Group { path, .. }) => {
+                    self.mode = Mode::Input {
+                        purpose: Purpose::RenameGroup(path.clone()),
+                        buf: path,
+                    };
+                }
+                Some(Row::Session { .. }) => {
+                    if let Some(s) = sel {
+                        self.mode = Mode::Input {
+                            purpose: Purpose::Rename(s.id),
+                            buf: s.name,
+                        };
+                    }
+                }
+                None => {}
+            },
+            KeyCode::Char('m') => {
+                if let Some(s) = sel {
+                    self.mode = Mode::Input {
+                        purpose: Purpose::Move(s.id),
+                        buf: s.group,
+                    };
+                }
+            }
+            KeyCode::Char('o') => {
+                let dir = sel
+                    .as_ref()
+                    .map(|s| s.directory.clone())
+                    .unwrap_or_else(|| self.directory_for(&group, None));
+                self.pending = Some(External::Script {
+                    script: "exec ${EDITOR:-nvim} .".into(),
+                    dir: PathBuf::from(dir),
+                    after: After::Nothing,
+                });
+            }
+            KeyCode::Char('R') => {
+                if let Some(s) = sel {
+                    self.confirm(
+                        Confirm::Restart(s.id.clone()),
+                        format!("restart {} with a fresh conversation?", s.name),
+                    );
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(s) = sel {
+                    self.confirm(Confirm::Kill(s.id.clone()), format!("kill {}?", s.name));
+                }
+            }
+            KeyCode::Char('X') => {
+                let n = self.in_group(&group).filter(|s| s.running).count();
+                self.confirm(
+                    Confirm::KillAll(group.clone()),
+                    format!("kill all {n} running session(s) in {}?", label(&group)),
+                );
+            }
+            KeyCode::Char('v') => {
+                if let Some(s) = sel {
+                    self.act("tui.revive", json!({ "id": s.id }));
+                }
+            }
+            KeyCode::Char('V') => {
+                let n = self.in_group(&group).filter(|s| !s.running).count();
+                self.confirm(
+                    Confirm::ReviveAll(group.clone()),
+                    format!("revive all {n} stopped session(s) in {}?", label(&group)),
+                );
+            }
+            KeyCode::Char('a') => {
+                if let Some(s) = sel
+                    && self.act("tui.archive", json!({ "id": s.id })).is_some()
+                {
+                    self.say(format!("archived {}", s.name));
+                }
+            }
+            KeyCode::Char('c') => {
+                if let Some(s) = sel {
+                    self.act("tui.cancel-end", json!({ "id": s.id }));
+                }
+            }
+            KeyCode::Char('d') => match row {
+                Some(Row::Group { path, count, .. }) => {
+                    self.confirm(
+                        Confirm::DeleteGroup(path.clone()),
+                        format!("delete group {path}? its {count} session(s) move to the parent"),
+                    );
+                }
+                Some(Row::Session { .. }) => {
+                    if let Some(s) = sel {
+                        self.confirm(Confirm::Delete(s.id.clone()), format!("delete {} for good?", s.name));
+                    }
+                }
+                None => {}
+            },
+            KeyCode::Char('/') => {
+                self.mode = Mode::Input {
+                    purpose: Purpose::Search,
+                    buf: self.search.clone(),
+                }
+            }
+            KeyCode::Esc => {
+                if !self.search.is_empty() || self.filter != Filter::All {
+                    self.search.clear();
+                    self.filter = Filter::All;
+                    self.rebuild();
+                }
+            }
+            KeyCode::Char('w') => {
+                self.filter = self.filter.next();
+                self.say(format!("showing {}", self.filter.label()));
+                self.rebuild();
+            }
+            KeyCode::Char('t') => self.open_archived(),
+            KeyCode::Char('e') => {
+                self.show_empty = !self.show_empty;
+                self.rebuild();
+            }
+            KeyCode::Char('F') => {
+                let groups: Vec<String> = self.snap.groups.iter().map(|g| g.path.clone()).collect();
+                if groups.iter().all(|g| self.folded.contains(g)) {
+                    self.folded.clear();
+                } else {
+                    self.folded = groups.into_iter().collect();
+                }
+                self.rebuild();
+            }
+            KeyCode::Char('s') => self.open_settings(),
+            KeyCode::Char('M') => {
+                if let Some(v) = self.act("tui.messages", json!({ "limit": 200 })) {
+                    let rows = v["json"].as_array().cloned().unwrap_or_default();
+                    self.mode = Mode::Messages { rows, sel: 0 };
+                }
+            }
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            _ => {}
+        }
+        self.refresh_preview(false);
+    }
+
+    fn input_key(&mut self, k: KeyEvent, purpose: Purpose, mut buf: String) -> Mode {
+        match k.code {
+            KeyCode::Esc => {
+                if matches!(purpose, Purpose::Search) {
+                    self.search.clear();
+                    self.rebuild();
+                }
+                return Mode::List;
+            }
+            KeyCode::Enter => {
+                self.submit(purpose, buf.trim().to_string());
+                return std::mem::replace(&mut self.mode, Mode::List);
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
+            KeyCode::Char(c) => buf.push(c),
+            _ => {}
+        }
+        if matches!(purpose, Purpose::Search) {
+            self.search.clone_from(&buf);
+            self.sel = 0;
+            self.rebuild();
+        }
+        Mode::Input { purpose, buf }
+    }
+
+    fn submit(&mut self, purpose: Purpose, text: String) {
+        match purpose {
+            Purpose::Search => {}
+            Purpose::Rename(id) => {
+                self.act("tui.rename", json!({ "id": id, "name": text }));
+            }
+            Purpose::RenameGroup(path) => {
+                self.act("rename-group", json!({ "path": path, "name": text }));
+            }
+            Purpose::NewGroup => {
+                self.act("create-group", json!({ "path": text }));
+            }
+            Purpose::Move(id) => {
+                self.act("move", json!({ "session_id": id, "group": text }));
+            }
+            Purpose::Quick(id) => {
+                if !text.is_empty() {
+                    self.act("tui.type", json!({ "id": id, "text": text }));
+                }
+            }
+            Purpose::Fork(id) => {
+                let Some(src) = self.snap.session(&id).cloned() else {
+                    return;
+                };
+                if self
+                    .act(
+                        "spawn",
+                        json!({ "name": text, "fork": id, "tool": src.tool, "group": src.group, "directory": src.directory, "worktree": false }),
+                    )
+                    .is_some()
+                {
+                    self.say(format!("forked {} into {text}", src.name));
+                }
+            }
+            Purpose::NewSession { group, directory } => {
+                if text.is_empty() {
+                    self.say("a session needs a name");
+                    return;
+                }
+                let file = self.paths.home.join(format!("prompt-{}.md", std::process::id()));
+                let header = "\n# Write the first prompt above, save and quit. Lines starting with # are dropped;\n# an empty prompt starts the session idle.\n";
+                if let Err(e) = std::fs::write(&file, header) {
+                    self.say(format!("write {}: {e}", file.display()));
+                    return;
+                }
+                self.pending = Some(External::Script {
+                    script: format!("exec ${{EDITOR:-nvim}} {}", sh_quote(&file.to_string_lossy())),
+                    dir: PathBuf::from(&directory),
+                    after: After::Spawn {
+                        name: text,
+                        group,
+                        directory,
+                        file,
+                    },
+                });
+            }
+            Purpose::Setting(key) => {
+                self.act("tui.settings-set", json!({ "field": key, "value": text }));
+                self.open_settings();
+            }
+        }
+    }
+
+    fn confirm(&mut self, what: Confirm, prompt: String) {
+        self.mode = Mode::Confirm { what, prompt };
+    }
+
+    fn confirmed(&mut self, what: Confirm) {
+        match what {
+            Confirm::Kill(id) => {
+                self.act("tui.kill", json!({ "id": id }));
+            }
+            Confirm::Restart(id) => {
+                self.act("tui.restart", json!({ "id": id }));
+            }
+            Confirm::Delete(id) => {
+                self.act("tui.delete", json!({ "id": id }));
+            }
+            Confirm::DeleteArchived(id) => {
+                self.act("tui.delete", json!({ "id": id }));
+                self.open_archived();
+            }
+            Confirm::DeleteGroup(path) => {
+                self.act("delete-group", json!({ "path": path }));
+            }
+            Confirm::KillAll(group) => {
+                let ids: Vec<String> = self
+                    .in_group(&group)
+                    .filter(|s| s.running)
+                    .map(|s| s.id.clone())
+                    .collect();
+                for id in &ids {
+                    self.act("tui.kill", json!({ "id": id }));
+                }
+                self.say(format!("killed {} session(s)", ids.len()));
+            }
+            Confirm::ReviveAll(group) => {
+                let ids: Vec<String> = self
+                    .in_group(&group)
+                    .filter(|s| !s.running)
+                    .map(|s| s.id.clone())
+                    .collect();
+                for id in &ids {
+                    self.act("tui.revive", json!({ "id": id }));
+                }
+                self.say(format!("revived {} session(s)", ids.len()));
+            }
+        }
+    }
+
+    fn copy_key(&mut self, k: KeyEvent) {
+        let Some(sel) = self.selected().cloned() else { return };
+        let (what, text) = match k.code {
+            KeyCode::Char('i') => ("id", sel.id),
+            KeyCode::Char('n') => ("name", sel.name.clone()),
+            KeyCode::Char('d') => ("directory", sel.directory),
+            KeyCode::Char('b') => ("branch", sel.branch),
+            KeyCode::Char('c') => ("conversation id", sel.agent_session_id),
+            KeyCode::Char('p') => ("last prompt", sel.last_prompt),
+            _ => return,
+        };
+        if text.is_empty() {
+            self.say(format!("{} has no {what}", sel.name));
+            return;
+        }
+        let seq = format!("\x1b]52;c;{}\x07", model::base64(text.as_bytes()));
+        let mut out = std::io::stdout();
+        let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+        self.say(format!("copied the {what}"));
+    }
+
+    fn settings_key(&mut self, k: KeyEvent, rows: Vec<Value>, sel: usize) -> Mode {
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => Mode::Settings {
+                sel: (sel + 1).min(rows.len().saturating_sub(1)),
+                rows,
+            },
+            KeyCode::Up | KeyCode::Char('k') => Mode::Settings {
+                sel: sel.saturating_sub(1),
+                rows,
+            },
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let Some(row) = rows.get(sel) else {
+                    return Mode::Settings { rows, sel };
+                };
+                let key = s(row, "key");
+                let values: Vec<String> = row["values"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                if values.is_empty() || row["list"].as_bool().unwrap_or(false) {
+                    return Mode::Input {
+                        purpose: Purpose::Setting(key),
+                        buf: s(row, "value"),
+                    };
+                }
+                let cur = s(row, "value");
+                let i = values
+                    .iter()
+                    .position(|v| *v == cur)
+                    .map_or(0, |i| (i + 1) % values.len());
+                self.act("tui.settings-set", json!({ "field": key, "value": values[i] }));
+                self.open_settings();
+                match std::mem::replace(&mut self.mode, Mode::List) {
+                    Mode::Settings { rows, .. } => Mode::Settings { rows, sel },
+                    m => m,
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('s') => Mode::List,
+            _ => Mode::Settings { rows, sel },
+        }
+    }
+
+    fn archived_key(&mut self, k: KeyEvent, mut rows: Vec<Session>, sel: usize, more: bool) -> Mode {
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                let sel = (sel + 1).min(rows.len().saturating_sub(1));
+                if more && sel + 1 >= rows.len() {
+                    let page = self.archived_page(rows.len());
+                    let more = page.len() == PAGE;
+                    rows.extend(page);
+                    return Mode::Archived { rows, sel, more };
+                }
+                Mode::Archived { rows, sel, more }
+            }
+            KeyCode::Up | KeyCode::Char('k') => Mode::Archived {
+                rows,
+                sel: sel.saturating_sub(1),
+                more,
+            },
+            KeyCode::Char('u') => {
+                if let Some(s) = rows.get(sel) {
+                    let (id, name) = (s.id.clone(), s.name.clone());
+                    if self.act("tui.restore", json!({ "id": id })).is_some() {
+                        self.say(format!("restored {name}"));
+                        rows.remove(sel);
+                    }
+                }
+                Mode::Archived {
+                    sel: sel.min(rows.len().saturating_sub(1)),
+                    rows,
+                    more,
+                }
+            }
+            KeyCode::Char('d') => match rows.get(sel) {
+                Some(s) => Mode::Confirm {
+                    what: Confirm::DeleteArchived(s.id.clone()),
+                    prompt: format!("delete {} for good?", s.name),
+                },
+                None => Mode::Archived { rows, sel, more },
+            },
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => Mode::List,
+            _ => Mode::Archived { rows, sel, more },
+        }
+    }
+
+    fn archived_page(&mut self, offset: usize) -> Vec<Session> {
+        match self.call("tui.archived", json!({ "limit": PAGE, "offset": offset })) {
+            Ok(v) => serde_json::from_value(v["json"].clone()).unwrap_or_else(|e| {
+                self.say(format!("unreadable archived list from the daemon: {e}"));
+                Vec::new()
+            }),
+            Err(e) => {
+                self.say(e);
+                Vec::new()
+            }
+        }
+    }
+
+    fn open_archived(&mut self) {
+        let rows = self.archived_page(0);
+        let more = rows.len() == PAGE;
+        self.mode = Mode::Archived { rows, sel: 0, more };
+    }
+
+    fn open_settings(&mut self) {
+        if let Some(v) = self.act("settings.list", json!({})) {
+            let rows = v["json"].as_array().cloned().unwrap_or_default();
+            let sel = match &self.mode {
+                Mode::Settings { sel, .. } => *sel,
+                _ => 0,
+            };
+            self.mode = Mode::Settings { rows, sel };
+        }
+    }
+
+    fn in_group<'a>(&'a self, group: &'a str) -> impl Iterator<Item = &'a Session> {
+        self.snap
+            .sessions
+            .iter()
+            .filter(move |s| !s.archived && !s.terminal && s.group == group)
+    }
+
+    fn toggle_fold(&mut self, path: &str) {
+        if !self.folded.remove(path) {
+            self.folded.insert(path.to_string());
+        }
+        self.rebuild();
+    }
+
+    fn jump_to_group(&mut self, path: &str) {
+        if let Some(i) = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Group { path: p, .. } if p == path))
+        {
+            self.sel = i;
+        }
+    }
+
+    fn reorder(&mut self, delta: i64) {
+        if let Some(s) = self.selected_id() {
+            self.act("tui.reorder", json!({ "id": s, "delta": delta }));
+            self.refresh();
+        }
+    }
+
+    fn resize(&mut self) {
+        self.split = match self.split {
+            0..=39 => 45,
+            40..=54 => 60,
+            _ => 30,
+        };
+        let v = self.split.to_string();
+        self.act("tui.pane-size", json!({ "value": v }));
+    }
+
+    fn directory_for(&self, group: &str, sel: Option<&Session>) -> String {
+        let mut g = group;
+        loop {
+            if let Some(d) = self
+                .snap
+                .groups
+                .iter()
+                .find(|x| x.path == g)
+                .map(|x| x.directory.clone())
+                .filter(|d| !d.is_empty())
+            {
+                return d;
+            }
+            if g.is_empty() {
+                break;
+            }
+            g = parent(g);
+        }
+        if let Some(s) = sel {
+            return s.directory.clone();
+        }
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn attach(&mut self, sess: &Session) {
+        if !sess.running && self.act("tui.revive", json!({ "id": sess.id })).is_none() {
+            return;
+        }
+        let _ = self.call("tui.ack", json!({ "id": sess.id }));
+        let Some(v) = self.act("tui.attach-target", json!({ "id": sess.id })) else {
+            return;
+        };
+        self.pending = Some(External::Attach {
+            target: s(&v["json"], "target"),
+            socket: self.snap.socket.clone(),
+        });
+    }
+
+    fn review(&mut self, sess: &Session) {
+        let Some(v) = self.act("tui.review-info", json!({ "id": sess.id })) else {
+            return;
+        };
+        let info = &v["json"];
+        let repo = s(info, "repo");
+        let range = model::scope_range(&s(info, "scope"), &s(info, "base"));
+        let dir = self.paths.review_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.say(format!("create {}: {e}", dir.display()));
+            return;
+        }
+        let file = dir.join(format!("{}.comments", sess.id));
+        if !file.exists() {
+            let header = format!(
+                "# Review of {} in {repo}{}\n# One comment per line as `file:line: comment`; other lines are comments on the whole change.\n# Lines starting with # are dropped. Save and quit nvim to send them; leave none to send nothing.\n",
+                sess.name,
+                if range.is_empty() {
+                    " (uncommitted changes)".to_string()
+                } else {
+                    format!(" ({range})")
+                },
+            );
+            if let Err(e) = std::fs::write(&file, header) {
+                self.say(format!("write {}: {e}", file.display()));
+                return;
+            }
+        }
+        let f = sh_quote(&file.to_string_lossy());
+        let r = sh_quote(&range);
+        let script = format!(
+            "command -v nvim >/dev/null || {{ echo 'nanduti: nvim is not on PATH'; read _; exit 1; }}\n\
+             if nvim --headless -c 'if exists(\":DiffviewOpen\") | qa! | else | cq! | endif' >/dev/null 2>&1; then\n\
+             exec nvim {f} -c \"DiffviewOpen \"{r}\n\
+             else\n\
+             git -c difftool.prompt=false difftool -t nvimdiff {range_args}\n\
+             exec nvim {f}\n\
+             fi\n",
+            range_args = if range.is_empty() { String::new() } else { r.clone() },
+        );
+        let subject = if range.is_empty() {
+            format!("the uncommitted changes in `{repo}`")
+        } else {
+            format!("`{range}` in `{repo}`")
+        };
+        self.pending = Some(External::Script {
+            script,
+            dir: PathBuf::from(&repo),
+            after: After::Review {
+                id: sess.id.clone(),
+                repo,
+                file,
+                subject,
+            },
+        });
+    }
+
+    /// Runs what follows an external command once the terminal is back.
+    pub fn after(&mut self, after: After) {
+        match after {
+            After::Nothing => {}
+            After::Spawn {
+                name,
+                group,
+                directory,
+                file,
+            } => {
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                let _ = std::fs::remove_file(&file);
+                let prompt: String = text
+                    .lines()
+                    .filter(|l| !l.starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_string();
+                if let Some(v) = self.act(
+                    "spawn",
+                    json!({ "name": name, "prompt": prompt, "group": group, "directory": directory }),
+                ) {
+                    let id = s(&v["json"], "id");
+                    self.refresh();
+                    if let Some(i) = self.rows.iter().position(|r| r.key() == format!("s:{id}")) {
+                        self.sel = i;
+                    }
+                    self.say(format!("started {name}"));
+                }
+            }
+            After::Review {
+                id,
+                repo,
+                file,
+                subject,
+            } => {
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                let notes = model::parse_notes(&text);
+                if notes.is_empty() {
+                    self.say("no review comments to send");
+                    return;
+                }
+                let comments: Vec<Value> = notes
+                    .iter()
+                    .map(|n| json!({ "file": n.file, "line": n.line, "text": n.text, "excerpt": excerpt(&repo, &n.file, n.line) }))
+                    .collect();
+                if self
+                    .act(
+                        "tui.review-send",
+                        json!({ "id": id, "repo": repo, "subject": subject, "comments": comments }),
+                    )
+                    .is_some()
+                {
+                    let header: String = text
+                        .lines()
+                        .filter(|l| l.starts_with('#'))
+                        .map(|l| format!("{l}\n"))
+                        .collect();
+                    let _ = std::fs::write(&file, header);
+                    self.say(format!("sent {} review comment(s)", notes.len()));
+                }
+            }
+        }
+    }
+
+    pub fn flash_text(&self) -> Option<&str> {
+        self.flash
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
+            .map(|(m, _)| m.as_str())
+    }
+}
+
+const PAGE: usize = 200;
+
+fn parent(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..i])
+}
+
+fn label(group: &str) -> &str {
+    if group.is_empty() { "the root group" } else { group }
+}
+
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The commented line, for the review prompt's code excerpt.
+fn excerpt(repo: &str, file: &str, line: i64) -> String {
+    if file.is_empty() || line < 1 {
+        return String::new();
+    }
+    let path = std::path::Path::new(repo).join(file);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    usize::try_from(line - 1)
+        .ok()
+        .and_then(|i| text.lines().nth(i))
+        .map(|l| l.trim().chars().take(160).collect())
+        .unwrap_or_default()
+}

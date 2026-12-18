@@ -40,6 +40,8 @@ pub struct Tool {
     pub command: &'static str,
     pub session_id_flag: &'static str,
     pub resume_by_id: &'static str,
+    /// Starts a copy of conversation `{id}`; the new id follows via `session_id_flag`.
+    pub fork_by_id: &'static str,
     pub model_flag: &'static str,
     pub effort_flag: &'static str,
     /// Status comes from claude hooks rather than the pane.
@@ -52,6 +54,7 @@ pub const CLAUDE: Tool = Tool {
     command: "claude",
     session_id_flag: "--session-id",
     resume_by_id: "claude --resume {id}",
+    fork_by_id: "claude --resume {id} --fork-session",
     model_flag: "--model",
     effort_flag: "--effort",
     hooks: true,
@@ -63,6 +66,7 @@ pub const PI: Tool = Tool {
     command: "pi",
     session_id_flag: "--session-id",
     resume_by_id: "pi --session {id}",
+    fork_by_id: "pi --fork {id}",
     model_flag: "--model",
     effort_flag: "--thinking",
     hooks: false,
@@ -74,6 +78,7 @@ pub const TERMINAL: Tool = Tool {
     command: "",
     session_id_flag: "",
     resume_by_id: "",
+    fork_by_id: "",
     model_flag: "",
     effort_flag: "",
     hooks: false,
@@ -214,6 +219,8 @@ pub struct Plan {
     pub prompt: String,
     pub conversation: String,
     pub resume: bool,
+    /// The conversation to fork from; `conversation` is the copy's new id.
+    pub fork_from: String,
     pub model: String,
     pub effort: String,
     pub launch: i64,
@@ -225,7 +232,17 @@ pub fn agent_command(files: &Files, plan: &Plan) -> Result<String> {
     if t.command.is_empty() {
         return Ok(String::new());
     }
-    let mut cmd = if plan.resume && !plan.conversation.is_empty() && !t.resume_by_id.is_empty() {
+    let mut cmd = if !plan.fork_from.is_empty() {
+        if t.fork_by_id.is_empty() {
+            anyhow::bail!("{} cannot fork a conversation", t.name);
+        }
+        format!(
+            "{} {} {}",
+            t.fork_by_id.replace("{id}", &sh_quote(&plan.fork_from)),
+            t.session_id_flag,
+            plan.conversation
+        )
+    } else if plan.resume && !plan.conversation.is_empty() && !t.resume_by_id.is_empty() {
         t.resume_by_id.replace("{id}", &sh_quote(&plan.conversation))
     } else {
         let mut c = t.command.to_string();
@@ -343,6 +360,7 @@ mod tests {
             exe: Path::new("/bin/nanduti"),
         };
         let plan = Plan {
+            fork_from: String::new(),
             id: "abcd1234".into(),
             tool: CLAUDE,
             prompt: "hi 'there'".into(),
@@ -378,6 +396,7 @@ mod tests {
             exe: Path::new("/bin/nanduti"),
         };
         let plan = Plan {
+            fork_from: String::new(),
             id: "x".into(),
             tool: PI,
             prompt: String::new(),

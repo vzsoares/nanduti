@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake $EDITOR: puts $FAKE_EDITOR_TEXT above the file's last argument.
+for a; do f=$a; done
+{ printf '%s\n' "$FAKE_EDITOR_TEXT"; cat "$f"; } >"$f.tmp" && mv "$f.tmp" "$f"

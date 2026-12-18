@@ -438,6 +438,7 @@ fn terminal_create(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     };
     d.store().insert_session(&row)?;
     let plan = Plan {
+        fork_from: String::new(),
         id: id.clone(),
         tool: launch::TERMINAL,
         prompt: String::new(),
@@ -2054,7 +2055,18 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             } else {
                 d.store().snapshot(&a.id)?
             };
-            out(json!({ "text": text }), "")
+            let prompt = d
+                .store()
+                .session(&a.id)?
+                .map(|s| {
+                    if s.last_prompt.is_empty() {
+                        s.launch_prompt
+                    } else {
+                        s.last_prompt
+                    }
+                })
+                .unwrap_or_default();
+            out(json!({ "text": text, "prompt": prompt }), "")
         }
         "ack" => {
             let st = d.store();
@@ -2079,9 +2091,11 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 return out(Value::Null, "");
             };
             let j = i64::try_from(i).unwrap_or(0) + a.delta;
-            if j >= 0 && (j as usize) < siblings.len() {
+            if let Ok(j) = usize::try_from(j)
+                && j < siblings.len()
+            {
                 let mut order: Vec<String> = siblings.iter().map(|x| x.id.clone()).collect();
-                order.swap(i, j as usize);
+                order.swap(i, j);
                 for (n, id) in order.iter().enumerate() {
                     st.set_int(id, SessionIntColumn::SortOrder, i64::try_from(n).unwrap_or(0))?;
                 }
@@ -2186,16 +2200,22 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             } else {
                 base
             };
-            let scope: String = d
-                .store()
-                .conn
-                .query_row("SELECT scope FROM review_scopes WHERE session_id = ?1", [&s.id], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .or_else(|| d.store().setting("review_scope").ok().flatten())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "uncommitted".into());
+            let scope = {
+                let st = d.store();
+                let own: Option<String> = st
+                    .conn
+                    .query_row("SELECT scope FROM review_scopes WHERE session_id = ?1", [&s.id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                match own.filter(|v| !v.is_empty()) {
+                    Some(v) => v,
+                    None => st
+                        .setting("review_scope")?
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "uncommitted".into()),
+                }
+            };
             let cwd = d
                 .panes()
                 .get(&s.id)
@@ -2206,6 +2226,48 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 json!({ "repo": repo, "base": base, "scope": scope, "cwd": cwd, "branch": git::branch(&repo) }),
                 "",
             )
+        }
+        "cancel-end" => {
+            let s = d.store().require_session(&a.id)?;
+            if s.after_turn.is_empty() {
+                return out(Value::Null, "no archive or kill was pending");
+            }
+            let st = d.store();
+            st.set_field(&s.id, SessionColumn::AfterTurn, "")?;
+            st.set_int(&s.id, SessionIntColumn::AfterTurnAt, 0)?;
+            drop(st);
+            d.changed(&s.id);
+            out(Value::Null, format!("canceled the pending {}", s.after_turn))
+        }
+        "messages" => {
+            let st = d.store();
+            let mut q = st.conn.prepare(
+                "SELECT i.id, i.session_id, COALESCE(s.name, ''), i.sender_name, i.body, i.sent_at, \
+                 i.delivered_at, i.dropped_at, i.submitted_at \
+                 FROM session_inbox i LEFT JOIN sessions s ON s.id = i.session_id \
+                 ORDER BY i.id DESC LIMIT ?1",
+            )?;
+            let rows = q
+                .query_map([a.limit.clamp(1, 500)], |r| {
+                    let state = if r.get::<_, i64>(7)? != 0 {
+                        "dropped"
+                    } else if r.get::<_, i64>(8)? != 0 || r.get::<_, i64>(6)? != 0 {
+                        "delivered"
+                    } else {
+                        "queued"
+                    };
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "session_id": r.get::<_, String>(1)?,
+                        "session_name": r.get::<_, String>(2)?,
+                        "from": r.get::<_, String>(3)?,
+                        "body": r.get::<_, String>(4)?,
+                        "sent_at": r.get::<_, i64>(5)?,
+                        "state": state,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            out(Value::Array(rows), "")
         }
         "attach-target" => {
             let s = d.store().require_session(&a.id)?;
@@ -2244,6 +2306,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             if s.is_terminal() {
                 let profile = check_env(&d.store(), &s.environment)?;
                 let plan = Plan {
+                    fork_from: String::new(),
                     id: s.id.clone(),
                     tool: launch::TERMINAL,
                     prompt: String::new(),

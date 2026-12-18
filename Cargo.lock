@@ -780,11 +780,10 @@ dependencies = [
 name = "nanduti-tui"
 version = "0.1.0"
 dependencies = [
- "libc",
  "nanduti-core",
  "ratatui",
+ "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

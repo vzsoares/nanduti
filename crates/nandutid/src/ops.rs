@@ -917,6 +917,8 @@ pub struct SpawnArgs {
     pub directory: String,
     pub worktree: Option<bool>,
     pub resume: String,
+    /// A session whose conversation the new one starts as a copy of.
+    pub fork: String,
 }
 
 pub fn trim_group(g: &str) -> String {
@@ -1142,6 +1144,18 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
             }
         }
     }
+    let fork_from = if a.fork.is_empty() {
+        String::new()
+    } else {
+        let src = d.store().require_session(&a.fork)?;
+        if src.agent_session_id.is_empty() {
+            return Err(RpcError::new(format!(
+                "session {} has no conversation to fork yet",
+                src.id
+            )));
+        }
+        src.agent_session_id
+    };
     let conversation = if a.resume.is_empty() {
         uuid_v4()
     } else {
@@ -1169,6 +1183,7 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
     };
     d.store().insert_session(&row)?;
     let plan = Plan {
+        fork_from,
         id: id.clone(),
         tool,
         prompt: launch::compose_prompt(named, &preset_prompt),
@@ -1441,6 +1456,7 @@ pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {
     let profile = check_env(&d.store(), &s.environment)?;
     let now = now_ns();
     let plan = Plan {
+        fork_from: String::new(),
         id: s.id.clone(),
         tool,
         prompt: String::new(),
