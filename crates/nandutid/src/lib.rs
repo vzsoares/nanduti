@@ -14,8 +14,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,8 @@ pub struct Daemon {
     subs: Mutex<Vec<Sender<Value>>>,
     delivering: Mutex<HashSet<String>>,
     spawn_lock: Mutex<()>,
+    /// The dead-session pass found a spawn in progress; the main loop retries it.
+    sessions_deferred: AtomicBool,
     activity: Mutex<HashMap<String, Activity>>,
     kick: Mutex<Option<Sender<Kick>>>,
     /// Prompt count and status file when a message was typed, per session.
@@ -107,6 +110,7 @@ impl Daemon {
             subs: Mutex::new(Vec::new()),
             delivering: Mutex::new(HashSet::new()),
             spawn_lock: Mutex::new(()),
+            sessions_deferred: AtomicBool::new(false),
             activity: Mutex::new(HashMap::new()),
             kick: Mutex::new(None),
             typed: Mutex::new(HashMap::new()),
@@ -418,7 +422,16 @@ impl Daemon {
 
     fn on_sessions_changed(&self) {
         // A spawn between its row insert and its pane would read as dead here.
-        let _spawning = lock(&self.spawn_lock);
+        // try_lock: a spawn can hold the lock through a git fetch.
+        let _spawning = match self.spawn_lock.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.sessions_deferred.store(true, Ordering::Relaxed);
+                return;
+            }
+        };
+        self.sessions_deferred.store(false, Ordering::Relaxed);
         if self.refresh_panes().is_err() {
             return;
         }
@@ -616,7 +629,13 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
     let mut last_prune: Option<Instant> = None;
     let mut pane_tools = true;
     loop {
-        let wait = if pane_tools { PANE_POLL } else { HEARTBEAT_EVERY };
+        let wait = if d.sessions_deferred.load(Ordering::Relaxed) {
+            Duration::from_millis(200)
+        } else if pane_tools {
+            PANE_POLL
+        } else {
+            HEARTBEAT_EVERY
+        };
         match rx.recv_timeout(wait) {
             Ok(Kick::Tmux(tmux::Event::SessionsChanged | tmux::Event::WindowClosed(_))) => d.on_sessions_changed(),
             Ok(Kick::Tmux(tmux::Event::Exited)) => {
@@ -636,6 +655,9 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
             Ok(Kick::Deliver(id)) => delivery::try_deliver(d, &id),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if d.sessions_deferred.load(Ordering::Relaxed) {
+            d.on_sessions_changed();
         }
         if pane_tools {
             pane_tools = d.poll_pane_tools();
