@@ -232,6 +232,44 @@ impl Env {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice(&o.stdout).expect("json")
     }
+
+    /// Runs the TUI in a 160x40 tmux session `tui` on the test server.
+    fn start_tui(&self) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
+        let vars = [
+            ("PATH", path),
+            ("HOME", std::env::var("HOME").unwrap_or_default()),
+            ("TMUX_TMPDIR", self.dir.path().join("tmux").display().to_string()),
+            ("NANDUTI_HOME", self.home().display().to_string()),
+            ("NANDUTI_TMUX_SOCKET", "ntest".into()),
+            ("TERM", "xterm-256color".into()),
+            ("LANG", "en_US.UTF-8".into()),
+            ("EDITOR", "fake-editor".into()),
+            ("FAKE_EDITOR_TEXT", "build the thing".into()),
+            ("FAKE_NVIM_REVIEW", "src.txt:2: use three".into()),
+            ("FAKE_CLAUDE_LOG", self.log().display().to_string()),
+        ];
+        let mut cmd = String::from("exec env -i");
+        for (k, v) in &vars {
+            cmd.push_str(&format!(" {k}='{v}'"));
+        }
+        cmd.push_str(&format!(" '{}' tui", env!("CARGO_BIN_EXE_nanduti")));
+        let o = self.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            "tui",
+            "-x",
+            "160",
+            "-y",
+            "40",
+            "-c",
+            self.work().to_str().expect("utf8"),
+            &cmd,
+        ]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
 }
 
 impl Drop for Env {
@@ -771,40 +809,7 @@ fn tui_lists_spawns_and_sends_a_review() {
     e.ok(&["spawn", "--name", "alpha", "--group", "work"]);
     let beta = e.spawn("beta", "");
 
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
-    let vars = [
-        ("PATH", path),
-        ("HOME", std::env::var("HOME").unwrap_or_default()),
-        ("TMUX_TMPDIR", e.dir.path().join("tmux").display().to_string()),
-        ("NANDUTI_HOME", e.home().display().to_string()),
-        ("NANDUTI_TMUX_SOCKET", "ntest".into()),
-        ("TERM", "xterm-256color".into()),
-        ("LANG", "en_US.UTF-8".into()),
-        ("EDITOR", "fake-editor".into()),
-        ("FAKE_EDITOR_TEXT", "build the thing".into()),
-        ("FAKE_NVIM_REVIEW", "src.txt:2: use three".into()),
-        ("FAKE_CLAUDE_LOG", e.log().display().to_string()),
-    ];
-    let mut cmd = String::from("exec env -i");
-    for (k, v) in &vars {
-        cmd.push_str(&format!(" {k}='{v}'"));
-    }
-    cmd.push_str(&format!(" '{}' tui", env!("CARGO_BIN_EXE_nanduti")));
-    let o = e.tmux(&[
-        "new-session",
-        "-d",
-        "-s",
-        "tui",
-        "-x",
-        "160",
-        "-y",
-        "40",
-        "-c",
-        work.to_str().expect("utf8"),
-        &cmd,
-    ]);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    e.start_tui();
     let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
     let keys = |k: &[&str]| {
         let mut a = vec!["send-keys", "-t", "tui"];
@@ -912,6 +917,90 @@ fn tui_lists_spawns_and_sends_a_review() {
     assert!(e.until(Duration::from_secs(5), || {
         !e.tmux(&["has-session", "-t", "tui"]).status.success()
     }));
+}
+
+#[test]
+fn attach_unpins_a_window_and_the_preview_crops_it() {
+    let e = Env::new();
+    let owner = e.spawn("owner", "");
+    let o = e.run_as(&owner, &["terminal", "create", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let t: Value = serde_json::from_slice(&o.stdout).expect("json");
+    let tid = t["id"].as_str().expect("id").to_string();
+    let name = format!("am_{tid}");
+    // resize-window pins window-size to manual, larger than any preview box.
+    let o = e.tmux(&["resize-window", "-t", &name, "-x", "200", "-y", "60"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let window = || {
+        String::from_utf8_lossy(
+            &e.tmux(&[
+                "list-windows",
+                "-t",
+                &name,
+                "-F",
+                "#{window_width}x#{window_height} #{window-size}",
+            ])
+            .stdout,
+        )
+        .trim()
+        .to_string()
+    };
+    assert_eq!(window(), "200x60 manual");
+    e.run_as(
+        &owner,
+        &[
+            "terminal",
+            "send",
+            &tid,
+            "--command",
+            "seq 1 80; printf 'LEFT%0150dEND\\n' 0; echo BOTTOM-MARK",
+        ],
+    );
+
+    e.start_tui();
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    e.ok(&["select", &owner]);
+    assert!(
+        e.until(Duration::from_secs(10), || screen().contains("terminal-owner")),
+        "{}",
+        screen()
+    );
+    e.tmux(&["send-keys", "-t", "tui", "Down"]);
+    // The preview keeps the bottom rows and clips the right of each line, never wrapping it.
+    assert!(
+        e.until(Duration::from_secs(10), || {
+            let s = screen();
+            let lines: Vec<&str> = s.lines().collect();
+            lines
+                .windows(2)
+                .any(|w| w[0].contains("LEFT0000") && w[1].contains("BOTTOM-MARK"))
+        }),
+        "{}",
+        screen()
+    );
+    let s = screen();
+    assert!(!s.contains("0END"), "{s}");
+    assert!(s.contains("79"), "{s}");
+
+    e.tmux(&["send-keys", "-t", "tui", "Enter"]);
+    let client = || {
+        String::from_utf8_lossy(&e.tmux(&["list-clients", "-t", &name, "-F", "#{client_width}"]).stdout)
+            .trim()
+            .to_string()
+    };
+    assert!(
+        e.until(Duration::from_secs(10), || !client().is_empty()),
+        "never attached:\n{}",
+        screen()
+    );
+    let width = client();
+    assert!(
+        e.until(Duration::from_secs(5), || window().starts_with(&format!("{width}x"))
+            && window().ends_with(" latest")),
+        "window {} does not follow the {width}-column client",
+        window()
+    );
+    e.tmux(&["detach-client", "-s", &name]);
 }
 
 #[test]

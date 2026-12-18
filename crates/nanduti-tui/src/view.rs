@@ -217,7 +217,7 @@ fn regions(area: Rect, split: u16) -> [Rect; 5] {
     [top, body, left, right, foot]
 }
 
-/// The preview's columns and rows: the box session panes are pinned to.
+/// The preview's columns and rows: the size new session panes open at.
 pub fn preview_box(area: Rect, split: u16) -> (u16, u16) {
     let r = inset(regions(area, split)[3]);
     (r.width, r.height)

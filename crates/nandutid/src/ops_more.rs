@@ -2532,10 +2532,19 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         }
         "attach-target" => {
             let s = d.store().require_session(&a.id)?;
-            out(
-                json!({ "target": tmux::session_name(&s.id), "running": d.running(&s.id) }),
-                "",
-            )
+            let running = d.running(&s.id);
+            if running {
+                // A window pinned to manual (resize-window) shows cut in a larger client.
+                d.tmux(&[
+                    "set-option",
+                    "-w",
+                    "-t",
+                    &Daemon::target(&s.id),
+                    "window-size",
+                    "latest",
+                ])?;
+            }
+            out(json!({ "target": tmux::session_name(&s.id), "running": running }), "")
         }
         "rename" => {
             let s = d.store().require_session(&a.id)?;
