@@ -5,6 +5,7 @@ pub mod rpc;
 pub mod store;
 pub mod sysstat;
 pub mod tmux;
+pub mod usage;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

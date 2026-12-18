@@ -40,6 +40,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("ctrl+]", "resize the preview"),
     ("s", "settings"),
     ("M", "messages"),
+    ("u", "resource monitor: cpu, memory, swap, agents"),
     ("?", "help"),
     ("q", "quit"),
 ];
@@ -444,6 +445,13 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
                 })
                 .collect();
             picker(f, body, "messages", items, *sel, " esc back");
+        }
+        Mode::Monitor => {
+            let w = body.width.min(86);
+            let lines = app.monitor.lines(&app.snap, w.saturating_sub(2));
+            let h = u16::try_from(lines.len()).unwrap_or(20) + 3;
+            let inner = popup(f, body, w, h, "monitor · esc closes");
+            f.render_widget(Paragraph::new(lines), inner);
         }
         Mode::Archived { rows, sel, .. } => {
             let now = now_ns();

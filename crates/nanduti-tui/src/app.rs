@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 
 use crate::model::{self, Filter, Row, Session, Snapshot};
+use crate::monitor::{self as mon, Monitor};
 
 /// What a line of typed input is for.
 #[derive(Clone, Debug)]
@@ -63,6 +64,7 @@ pub enum Mode {
     Settings { rows: Vec<Value>, sel: usize },
     Messages { rows: Vec<Value>, sel: usize },
     Archived { rows: Vec<Session>, sel: usize, more: bool },
+    Monitor,
 }
 
 /// Work the run loop does with the terminal released.
@@ -118,6 +120,7 @@ pub struct App {
     /// The selection moved: fetch its preview after the next frame.
     pub preview_due: bool,
     pub stats: Value,
+    pub monitor: Monitor,
     pub split: u16,
     pane_box: (u16, u16),
     pub quit: bool,
@@ -156,6 +159,7 @@ impl App {
             preview_id: String::new(),
             preview_due: false,
             stats: Value::Null,
+            monitor: Monitor::default(),
             split: 45,
             pane_box: (0, 0),
             quit: false,
@@ -237,6 +241,22 @@ impl App {
         if let Ok(v) = self.call("tui.stats", json!({})) {
             self.stats = v["json"].clone();
         }
+    }
+
+    pub fn monitor_due(&self, now: Instant) -> bool {
+        self.monitor.due(matches!(self.mode, Mode::Monitor), now)
+    }
+
+    /// One monitor reading: the machine in-process, the agents from the daemon.
+    pub fn sample_monitor(&mut self) {
+        self.refresh_stats();
+        self.monitor.record(mon::Sample {
+            at: Instant::now(),
+            cpu: nanduti_core::usage::cpu(),
+            mem: nanduti_core::usage::memory(),
+            load: nanduti_core::usage::load(),
+            procs: mon::procs(&self.stats),
+        });
     }
 
     pub fn selected(&self) -> Option<&Session> {
@@ -357,6 +377,10 @@ impl App {
                 _ => Mode::Messages { rows, sel },
             },
             Mode::Archived { rows, sel, more } => self.archived_key(k, rows, sel, more),
+            Mode::Monitor => match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => Mode::List,
+                _ => Mode::Monitor,
+            },
         };
     }
 
@@ -606,6 +630,10 @@ impl App {
                 }
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('u') => {
+                self.monitor = Monitor::default();
+                self.mode = Mode::Monitor;
+            }
             _ => {}
         }
         self.preview_due = true;
@@ -1192,4 +1220,26 @@ fn excerpt(repo: &str, file: &str, line: i64) -> String {
         .and_then(|i| text.lines().nth(i))
         .map(|l| l.trim().chars().take(160).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_samples_only_while_open() {
+        let mut app = App::new(Paths {
+            home: PathBuf::from("/nonexistent/nanduti-test"),
+            socket_name: "nanduti-test".into(),
+        });
+        let now = Instant::now();
+        assert!(!app.monitor_due(now));
+        app.key(KeyEvent::from(KeyCode::Char('u')));
+        assert!(matches!(app.mode, Mode::Monitor));
+        assert!(app.monitor_due(now));
+        app.key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::List));
+        assert!(!app.monitor_due(now + Duration::from_secs(3600)));
+        assert_eq!(app.monitor.samples, 0);
+    }
 }

@@ -59,7 +59,7 @@ pub fn alive(pid: i32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn sysctl_u64(name: &str) -> u64 {
+pub(crate) fn sysctl_u64(name: &str) -> u64 {
     let Ok(c) = std::ffi::CString::new(name) else { return 0 };
     let mut v: u64 = 0;
     let mut len = std::mem::size_of::<u64>();

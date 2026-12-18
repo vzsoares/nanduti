@@ -2,6 +2,7 @@
 
 mod app;
 mod model;
+mod monitor;
 mod view;
 
 use std::process::Command;
@@ -177,6 +178,10 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             let before = app.stats.clone();
             app.refresh_stats();
             dirty = app.stats != before || dirty;
+        }
+        if app.monitor_due(Instant::now()) {
+            app.sample_monitor();
+            dirty = true;
         }
         if preview_at.elapsed() >= PREVIEW_EVERY {
             preview_at = Instant::now();
