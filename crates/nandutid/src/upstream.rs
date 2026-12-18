@@ -45,11 +45,10 @@ fn copy_db(source: &Path, dest: &Path) -> RpcResult<()> {
 }
 
 fn columns(st: &Store, schema: &str, table: &str) -> RpcResult<Vec<String>> {
-    let mut q = st
-        .conn
-        .prepare(&format!("SELECT name FROM {schema}.pragma_table_info(?1)"))?;
+    // `schema.pragma_table_info` reads main's table; the schema is an argument.
+    let mut q = st.conn.prepare("SELECT name FROM pragma_table_info(?1, ?2)")?;
     let cols = q
-        .query_map([table], |r| r.get::<_, String>(0))?
+        .query_map([table, schema], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(cols)
 }

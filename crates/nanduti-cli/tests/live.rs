@@ -472,11 +472,24 @@ fn import_reads_a_copy_and_leaves_the_source_alone() {
             )
             .expect("seed");
         st.set_setting("theme", "dracula").expect("setting");
+        // agent-manager's sessions table lacks nanduti's newer columns.
+        for c in ["kind", "agent_pid", "launch_options"] {
+            st.conn
+                .execute(&format!("ALTER TABLE sessions DROP COLUMN {c}"), [])
+                .expect("drop column");
+        }
     }
     let before = std::fs::read(&src).expect("read");
     let out = e.ok(&["import-state", src.to_str().expect("utf8")]);
     assert!(out.contains("sessions: 1"), "{out}");
     assert_eq!(e.session("0ld1")["name"], "from-upstream");
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    let (kind, pid): (String, i64) = db
+        .query_row("SELECT kind, agent_pid FROM sessions WHERE id = '0ld1'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("row");
+    assert_eq!((kind.as_str(), pid), ("", 0));
     assert_eq!(e.ok(&["settings", "get", "theme"]).trim(), "dracula");
     assert_eq!(std::fs::read(&src).expect("reread"), before);
     assert!(
