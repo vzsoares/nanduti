@@ -2297,6 +2297,9 @@ fn fit_window(d: &Daemon, id: &str, p: &PaneState, want: (u16, u16)) -> RpcResul
     match fit(p, want) {
         Fit::Keep => {}
         Fit::Resize(w, h) => {
+            // Any attach, not only the TUI's, hands the window back to its client.
+            let latest = format!("set-option -w -t {window} window-size latest");
+            d.tmux(&["set-hook", "-t", &tmux::session_name(id), "client-attached", &latest])?;
             d.tmux(&[
                 "resize-window",
                 "-t",
@@ -2390,8 +2393,11 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 let target = Daemon::target(&a.id);
                 let line = d.tmux(&["display-message", "-p", "-t", &target, PANE_STATE])?;
                 let pane = PaneState::parse(line.first().map_or("", String::as_str));
-                if sess.as_ref().is_some_and(is_cockpit) {
-                    fit_window(d, &a.id, &pane, (a.cols, a.rows))?;
+                // A failed resize still leaves a preview to show.
+                if sess.as_ref().is_some_and(is_cockpit)
+                    && let Err(e) = fit_window(d, &a.id, &pane, (a.cols, a.rows))
+                {
+                    eprintln!("fit the cockpit {}: {}", a.id, e.message);
                 }
                 let top = pane.alternate;
                 let start = format!("-{}", a.lines.max(1));

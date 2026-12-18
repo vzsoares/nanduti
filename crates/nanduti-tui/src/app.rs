@@ -346,8 +346,12 @@ impl App {
         if !force && id == self.preview_id {
             return;
         }
+        // A new selection's box is only known after its next draw, and mid-drag sizes
+        // are skipped: either way the settled one goes out from `fit_due`.
+        if id != self.preview_id {
+            self.fit_at = Some(Instant::now() + FIT_SETTLE);
+        }
         self.preview_id = id.clone();
-        // Mid-drag sizes are skipped; the settled one goes out from `fit_due`.
         let (cols, rows) = if self.fit_at.is_some() { (0, 0) } else { self.text_box };
         match self.call(
             "tui.preview",

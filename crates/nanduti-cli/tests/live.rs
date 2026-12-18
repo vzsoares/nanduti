@@ -1577,39 +1577,70 @@ fn tui_divider_drags_with_the_mouse_and_remembers_the_width() {
 #[test]
 fn tui_sizes_the_cockpit_to_the_preview_and_hands_it_back_on_attach() {
     let e = Env::new();
+    let agent = e.spawn("agent", "");
     let o = e.run(&["terminal", "create", "--name", "cockpit", "--nest=false", "--json"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let t: Value = serde_json::from_slice(&o.stdout).expect("json");
-    let window = format!("am_{}:^", t["id"].as_str().expect("id"));
-    let state = || {
+    let id = t["id"].as_str().expect("id").to_string();
+    let session = format!("am_{id}");
+    let window = format!("{session}:^");
+    // A full-screen panel drawn from the top, redrawn to each new size.
+    let panel = r"printf '\033[?1049h'; while :; do printf '\033[2J\033[HTOPROW\033[999;1HBOTTOM'; sleep 0.2; done";
+    e.ok(&["terminal", "send", &id, "--command", panel]);
+    let state = |w: &str| {
         let o = e.tmux(&[
             "display-message",
             "-p",
             "-t",
-            &window,
+            w,
             "#{window_width}x#{window_height} #{window-size} #{session_attached}",
         ]);
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
+    let agent_window = format!("am_{agent}:^");
+    let agent_size = state(&agent_window);
     e.start_tui();
     let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
     let divider = || screen().lines().nth(5).and_then(|l| l.chars().position(|c| c == '│'));
     assert!(
-        e.until(Duration::from_secs(10), || divider() == Some(87)),
+        e.until(Duration::from_secs(10), || divider() == Some(87)
+            && screen().contains("cockpit")),
         "{}",
         screen()
     );
-    e.tmux(&["send-keys", "-t", "tui", "j"]);
-    // 160 columns, list 88 with its border: the preview is 72, inset by 2. Rows are 40 less
-    // header, footer and the details block leave the text area.
-    let shown = |w: u16| {
+    // The cockpit's whole panel, top and bottom row, fits the preview text area.
+    let fits = |w: u16| {
         e.until(Duration::from_secs(5), || {
-            let s = state();
-            s.starts_with(&format!("{w}x")) && s.ends_with(" manual 0")
+            let s = screen();
+            state(&window).starts_with(&format!("{w}x"))
+                && state(&window).ends_with(" manual 0")
+                && s.contains("TOPROW")
+                && s.contains("BOTTOM")
         })
     };
-    assert!(shown(70), "{} {}", state(), screen());
-    let rows: String = state().split(['x', ' ']).nth(1).unwrap_or_default().to_string();
+    let mut seen = false;
+    for _ in 0..4 {
+        if fits(70) {
+            seen = true;
+            break;
+        }
+        e.tmux(&["send-keys", "-t", "tui", "j"]);
+    }
+    assert!(seen, "{} {}", state(&window), screen());
+    // 160 columns, list 88 with its border: the preview is 72, inset by 2.
+    for (cols, rows, text) in [(120, 30, 52), (200, 50, 88), (160, 40, 70)] {
+        e.tmux(&[
+            "resize-window",
+            "-t",
+            "tui",
+            "-x",
+            &cols.to_string(),
+            "-y",
+            &rows.to_string(),
+        ]);
+        assert!(fits(text), "tui {cols}x{rows}: {} {}", state(&window), screen());
+    }
+    let rows: String = state(&window).split(['x', ' ']).nth(1).unwrap_or_default().to_string();
 
     let sgr = |seq: &str| {
         let hex: Vec<String> = format!("\x1b[<{seq}").bytes().map(|b| format!("{b:02x}")).collect();
@@ -1621,16 +1652,46 @@ fn tui_sizes_the_cockpit_to_the_preview_and_hands_it_back_on_attach() {
     sgr("32;70;6M");
     sgr("32;60;6M");
     sgr("0;60;6m");
-    assert!(shown(98), "the window grows with the preview: {}", state());
-    assert_eq!(state(), format!("98x{rows} manual 0"));
+    assert!(fits(98), "the window grows with the preview: {}", state(&window));
+    assert_eq!(state(&window), format!("98x{rows} manual 0"));
 
     e.tmux(&["send-keys", "-t", "tui", "Enter"]);
     // The client's whole pane, less its status line.
     assert!(
-        e.until(Duration::from_secs(5), || state() == "160x39 latest 1"),
+        e.until(Duration::from_secs(5), || state(&window) == "160x39 latest 1"),
         "attached: {}",
-        state()
+        state(&window)
     );
-    e.tmux(&["detach-client", "-s", &window[..window.len() - 2]]);
-    assert!(shown(98), "detached: {}", state());
+    e.tmux(&["detach-client", "-s", &session]);
+    assert!(fits(98), "detached: {}", state(&window));
+
+    // An attach that skips the TUI also gets the client's size.
+    e.tmux(&["new-session", "-d", "-s", "other", "-x", "150", "-y", "45", "sleep 600"]);
+    e.tmux(&[
+        "new-window",
+        "-t",
+        "other",
+        &format!("env -u TMUX tmux -L ntest attach -t {session}"),
+    ]);
+    assert!(
+        e.until(Duration::from_secs(5), || state(&window) == "150x44 latest 1"),
+        "attached outside the TUI: {}",
+        state(&window)
+    );
+    e.tmux(&["kill-session", "-t", "other"]);
+    assert!(fits(98), "detached again: {}", state(&window));
+
+    assert_eq!(state(&agent_window), agent_size, "an agent's window keeps its size");
+    e.tmux(&["send-keys", "-t", "tui", "k"]);
+    assert!(
+        e.until(Duration::from_secs(5), || !screen().contains("TOPROW")),
+        "{}",
+        screen()
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        state(&agent_window),
+        agent_size,
+        "previewing an agent leaves its size alone"
+    );
 }
