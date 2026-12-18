@@ -220,9 +220,13 @@ impl Control {
                 .map_err(|_| format!("timeout waiting for {cmd:?}"))?;
             if line.text.starts_with("%begin") {
                 inside = true;
-            } else if line.text.starts_with("%end") || line.text.starts_with("%error") {
+            } else if line.text.starts_with("%end") {
                 if inside {
                     return Ok(body);
+                }
+            } else if line.text.starts_with("%error") {
+                if inside {
+                    return Err(format!("{cmd:?}: {}", body.join(" ")));
                 }
             } else if inside {
                 body.push(line.text);

@@ -19,7 +19,10 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+MCP_TIMEOUT_S = 10.0
 
 
 def pct(xs: list[float], p: float) -> float:
@@ -93,6 +96,8 @@ def run_mcp(cmd: list[str], env: dict[str, str]) -> tuple[float, float, int]:
         p.stdin.write((json.dumps(m) + "\n").encode())
     p.stdin.flush()
     got = False
+    watchdog = threading.Timer(MCP_TIMEOUT_S, p.kill)
+    watchdog.start()
     for line in p.stdout:
         try:
             if json.loads(line).get("id") == 2:
@@ -100,6 +105,7 @@ def run_mcp(cmd: list[str], env: dict[str, str]) -> tuple[float, float, int]:
                 break
         except json.JSONDecodeError:
             continue
+    watchdog.cancel()
     wall = time.perf_counter() - t0
     rss = rss_kb(p.pid)
     p.stdin.close()

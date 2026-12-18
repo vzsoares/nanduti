@@ -55,9 +55,13 @@ fn run() -> Result<(), String> {
         let mut t_first = None;
         let mut t_last = None;
         loop {
+            let left = timeout.saturating_sub(t0.elapsed());
+            if left.is_zero() {
+                break;
+            }
             let wait = match t_last {
-                None => timeout.saturating_sub(t0.elapsed()),
-                Some(_) => settle,
+                None => left,
+                Some(_) => settle.min(left),
             };
             match c.rx.recv_timeout(wait) {
                 Ok(line) if line.text.starts_with(&prefix) => {

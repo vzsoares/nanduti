@@ -46,7 +46,7 @@ cmd_ui() {
   "$HERE/loadgen.sh" down >/dev/null
   "$HERE/loadgen.sh" tui tui less "$file" >/dev/null
   sleep 0.5
-  "$PROBE" --target tui --n "$n" --label "ui no-burn" --json
+  "$PROBE" --socket "$PERF_SOCKET" --target tui --n "$n" --label "ui no-burn" --json
   for p in "${POLICIES[@]}"; do
     local pids=()
     for ((i = 0; i < burners; i++)); do
@@ -60,7 +60,7 @@ cmd_ui() {
       pids+=($!)
     done
     sleep 1
-    "$PROBE" --target tui --n "$n" --label "ui burn=$burners fork=$forkers policy=$p" --json || true
+    "$PROBE" --socket "$PERF_SOCKET" --target tui --n "$n" --label "ui burn=$burners fork=$forkers policy=$p" --json || true
     kill "${pids[@]}" 2>/dev/null || true
     wait "${pids[@]}" 2>/dev/null || true
   done

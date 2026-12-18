@@ -41,21 +41,25 @@ struct Measured {
 }
 
 impl Meter {
+    // Own CPU is read after/before the `ps` probes so their reaped cost stays out.
     fn start(spid: u32) -> Self {
+        let srv0 = ps_cpu_secs(spid);
         Meter {
             t0: Instant::now(),
             own0: own_cpu_secs(),
-            srv0: ps_cpu_secs(spid),
+            srv0,
             spid,
         }
     }
 
-    /// `extra` is CPU of processes outside rusage (live control clients, helpers).
-    fn stop(&self, extra: f64) -> Measured {
+    /// `extra` reads CPU of processes outside rusage (live control clients, helpers).
+    fn stop(&self, extra: impl FnOnce() -> f64) -> Measured {
+        let wall_s = self.t0.elapsed().as_secs_f64();
+        let own = own_cpu_secs() - self.own0;
         let server_s = ps_cpu_secs(self.spid) - self.srv0;
         Measured {
-            wall_s: self.t0.elapsed().as_secs_f64(),
-            cpu_s: own_cpu_secs() - self.own0 + extra + server_s,
+            wall_s,
+            cpu_s: own + extra() + server_s,
             server_s,
         }
     }
@@ -130,7 +134,7 @@ fn none_mode(spid: u32, secs: Duration) -> Outcome {
     let meter = Meter::start(spid);
     thread::sleep(secs);
     Outcome {
-        m: meter.stop(0.0),
+        m: meter.stop(|| 0.0),
         ops: 0,
         latencies_ms: Vec::new(),
         bytes: 0,
@@ -162,7 +166,7 @@ fn fork_mode(
         thread::sleep(interval.saturating_sub(round.elapsed()));
     }
     Ok(Outcome {
-        m: meter.stop(0.0),
+        m: meter.stop(|| 0.0),
         ops: lat.len(),
         latencies_ms: lat,
         bytes,
@@ -197,7 +201,7 @@ fn control_mode(
         }
         thread::sleep(interval.saturating_sub(round.elapsed()));
     }
-    let m = meter.stop(ps_cpu_secs(c.pid()) - c0);
+    let m = meter.stop(|| ps_cpu_secs(c.pid()) - c0);
     Ok(Outcome {
         m,
         ops: lat.len(),
@@ -237,8 +241,7 @@ fn events_mode(
             thread::sleep(Duration::from_millis(5));
         }
     }
-    let c1: f64 = pids.iter().map(|p| ps_cpu_secs(*p)).sum();
-    let m = meter.stop(c1 - c0);
+    let m = meter.stop(|| pids.iter().map(|p| ps_cpu_secs(*p)).sum::<f64>() - c0);
     drop(clients);
     Ok(Outcome {
         m,
@@ -252,7 +255,6 @@ fn events_mode(
 fn pipe_mode(socket: &str, spid: u32, names: &[String], secs: Duration) -> Result<Outcome, String> {
     let dir = std::env::temp_dir().join(format!("tmux-access-pipe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-    let meter = Meter::start(spid);
     for (i, n) in names.iter().enumerate() {
         let f = dir.join(format!("{i}.log"));
         tmux_out(
@@ -266,8 +268,9 @@ fn pipe_mode(socket: &str, spid: u32, names: &[String], secs: Duration) -> Resul
             ],
         )?;
     }
+    let meter = Meter::start(spid);
     thread::sleep(secs);
-    let m = meter.stop(helper_cpu(spid));
+    let m = meter.stop(|| helper_cpu(spid));
     for n in names {
         tmux_out(socket, &["pipe-pane", "-t", n])?;
     }

@@ -5,3 +5,7 @@ crates/nanduti-cli/tests/live.rs timeout-bump
 crates/nandutid/src/ops.rs timeout-bump
 # Dropping argv[0] from the process arguments; no test is left out.
 crates/nanduti-cli/src/main.rs skip-focus
+# key-latency: its miss threshold flag is a probe parameter, not a test limit
+benches/perf-harness/src/bin/key-latency.rs timeout-bump
+# lib.rs: Args drops argv[0] from std::env::args(); no test is disabled
+benches/perf-harness/src/lib.rs skip-focus

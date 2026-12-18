@@ -79,22 +79,26 @@ store (about 40 migration statements) and retries every 100 ms for up to
 
 ### tmux access methods (`benches/perf-harness` `tmux-access`, isolated socket, 10 sessions)
 
-Idle panes, 20 rounds of 10 captures at 2 Hz:
+Idle panes, 20 rounds of 10 captures at 2 Hz, two runs (load 3–7):
 
 | Method | CPU per capture | capture latency p50 / p95 / p99 |
 |---|---|---|
-| fork `tmux capture-pane` (agent-manager's poll) | 7.52 ms | 7.62 / 13.96 / 15.51 ms |
-| same command over one `tmux -C` client | **0.20 ms** | **0.11 / 0.28 / 0.37 ms** |
+| fork `tmux capture-pane` (agent-manager's poll) | 7.52 / 7.02 ms | 7.62 / 13.96 / 15.51 ms; 6.69 / 14.10 / 21.31 ms |
+| same command over one `tmux -C` client | **0.20 / 0.14 ms** | **0.11 / 0.28 / 0.37 ms; 0.11 / 0.28 / 0.55 ms** |
 
-Streaming panes (each at 20 lines/s; the tmux server's own cost for that
-load is 1.55% of a core, measured with `--mode none`):
+Streaming panes, each at 20 lines/s. The tmux server's own cost for that
+load is 1.3–1.55% of a core (`--mode none`), and the table includes it:
 
-| Method | total CPU (incl. server) | notes |
+| Method | total CPU (2 runs) | notes |
 |---|---|---|
-| fork capture, 10 sessions at 2 Hz | 14.0% of a core | 7.05 ms/capture, p99 13.8 ms |
-| control-mode capture, same rate | 2.9% | 1.46 ms/capture incl. server, p99 1.1 ms |
-| control-mode `%output` stream, 1 client per session | 3.1% | no captures at all, push only |
-| `pipe-pane` into a file per session | 3.1% | one `sh`/`cat` per pane, byte-exact output |
+| fork capture, 10 sessions at 2 Hz | 14.0 / 14.1% of a core | about 7.1 ms/capture, p99 13.8–19.2 ms |
+| control-mode capture, same rate | 2.9 / 2.85% | 1.45 ms/capture including the server, p99 1.1–2.1 ms |
+| control-mode `%output` stream, 1 client per session | 2.7% | no captures at all, push only |
+| `pipe-pane` into a file per session | 1.7% | one `sh`/`cat` per pane, byte-exact output |
+
+The first run's events and pipe figures (3.1%) counted the harness's own
+`ps` probes and were dropped. The figures above are from the corrected
+harness.
 
 Findings that shape the design:
 
