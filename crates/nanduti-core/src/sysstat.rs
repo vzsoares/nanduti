@@ -320,7 +320,8 @@ mod tests {
     fn other_program_finds_a_named_binary_but_not_the_excepted_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Unique per run: a concurrent run of this test elsewhere spawns its own probe.
-        let name = format!("nanduti-probe-{}", std::process::id());
+        let suffix = dir.path().file_name().expect("tempdir name").to_string_lossy();
+        let name = format!("nanduti-probe{suffix}");
         let named = dir.path().join(&name);
         // Not coreutils: uutils (Ubuntu 26.04) is multicall and exits under an unknown name.
         std::fs::copy("/bin/bash", &named).expect("copy bash");
