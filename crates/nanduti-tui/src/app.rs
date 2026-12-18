@@ -127,6 +127,8 @@ pub struct App {
     pub split: u16,
     /// A drag that started on the divider is in progress.
     drag: bool,
+    /// Pending vim count for the next row motion; 0 when none.
+    pub count: usize,
     /// First list row drawn last frame; the hit-test for clicks.
     pub list_offset: std::cell::Cell<usize>,
     /// The `mouse_mode` setting: report mouse events to the TUI.
@@ -192,6 +194,7 @@ impl App {
             monitor: Monitor::default(),
             split,
             drag: false,
+            count: 0,
             list_offset: std::cell::Cell::new(0),
             mouse: true,
             pane_box: (0, 0),
@@ -393,7 +396,36 @@ impl App {
         }
     }
 
+    /// A key in any mode; digits before j/k/arrows build a vim-style count.
     pub fn key(&mut self, k: KeyEvent) {
+        let rows_mode = matches!(
+            self.mode,
+            Mode::List | Mode::Settings { .. } | Mode::Messages { .. } | Mode::Archived { .. }
+        );
+        let mods = k.modifiers - KeyModifiers::SHIFT;
+        if !rows_mode || !mods.is_empty() {
+            self.count = 0;
+            return self.key_once(k);
+        }
+        if let KeyCode::Char(c @ '0'..='9') = k.code
+            && (c != '0' || self.count > 0)
+            && !k.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            self.count = (self.count * 10 + usize::from(u8::try_from(c).unwrap_or(b'0') - b'0')).min(MAX_COUNT);
+            return;
+        }
+        let motion = !k.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k'));
+        let n = std::mem::take(&mut self.count);
+        if n > 0 && k.code == KeyCode::Esc {
+            return;
+        }
+        for _ in 0..if motion { n.max(1) } else { 1 } {
+            self.key_once(k);
+        }
+    }
+
+    fn key_once(&mut self, k: KeyEvent) {
         self.end_drag();
         let mode = std::mem::replace(&mut self.mode, Mode::List);
         self.mode = match mode {
@@ -1322,6 +1354,7 @@ impl App {
 }
 
 const PAGE: usize = 200;
+const MAX_COUNT: usize = 9999;
 const FLASH_FOR: Duration = Duration::from_secs(6);
 
 fn parent(path: &str) -> &str {
@@ -1437,6 +1470,53 @@ mod tests {
         app.mouse_event(mouse(left, 5, 0), AREA);
         app.mouse_event(mouse(left, 5, 49), AREA);
         assert_eq!(app.sel, before, "header and footer do not select");
+        let _ = std::fs::remove_dir_all(&app.paths.home);
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            app.key(KeyEvent::from(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn counts_repeat_row_motions_and_clamp() {
+        let mut app = App::new(temp_paths("count"));
+        app.rows = group_rows(30);
+        press(&mut app, "5j");
+        assert_eq!((app.sel, app.count), (5, 0));
+        press(&mut app, "12k");
+        assert_eq!(app.sel, 0, "clamped at the first row");
+        press(&mut app, "10");
+        assert_eq!(app.count, 10, "0 continues a count");
+        app.key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.sel, 10, "arrows take counts");
+        press(&mut app, "999j");
+        assert_eq!(app.sel, 29, "clamped at the last row");
+        press(&mut app, "0j");
+        assert_eq!(app.sel, 29, "a leading 0 starts no count");
+        press(&mut app, "3J");
+        assert_eq!(app.count, 0, "a non-motion key drops the count");
+        press(&mut app, "4");
+        app.key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.count, 0);
+        press(&mut app, "k");
+        assert_eq!(app.sel, 28, "the dropped count does not leak into k");
+        press(&mut app, "3");
+        app.key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+        assert_eq!(app.count, 0, "ctrl+digit is not a count");
+        let _ = std::fs::remove_dir_all(&app.paths.home);
+    }
+
+    #[test]
+    fn counts_apply_in_settings() {
+        let mut app = App::new(temp_paths("count-set"));
+        let rows = (0..8).map(|i| json!({ "key": format!("k{i}") })).collect();
+        app.mode = Mode::Settings { rows, sel: 0 };
+        press(&mut app, "3j");
+        assert!(matches!(app.mode, Mode::Settings { sel: 3, .. }));
+        press(&mut app, "20k");
+        assert!(matches!(app.mode, Mode::Settings { sel: 0, .. }));
         let _ = std::fs::remove_dir_all(&app.paths.home);
     }
 

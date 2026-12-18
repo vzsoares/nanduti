@@ -312,6 +312,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     };
     f.render_widget(Paragraph::new(foot_text), foot);
     draw_mode(f, app, body, foot);
+    if app.count > 0 {
+        let n = Line::styled(format!("{} ", app.count), Style::default().fg(Color::Yellow));
+        f.render_widget(Paragraph::new(n).right_aligned(), foot);
+    }
 }
 
 fn inset(r: Rect) -> Rect {
