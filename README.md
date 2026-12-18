@@ -57,8 +57,8 @@ Settings live in the database: `nanduti settings list`.
 
 `nanduti import`/`export` take one section upstream lacks, `terminals`:
 terminals the daemon opens when it starts, when it restarts a lost tmux
-server, and on import, unless a live terminal with that name and group is
-running. `command` is typed into each new shell. An imported list replaces
+server, and on an import that names `--terminals`, unless a live terminal
+with that name and group is running. `command` is typed into each new shell. An imported list replaces
 the stored one.
 
 ```json

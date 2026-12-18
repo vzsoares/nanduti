@@ -1185,13 +1185,16 @@ pub fn open_startup_terminals(d: &Daemon) {
 }
 
 fn open_startup_terminal(d: &Daemon, t: &StartupTerminal) -> RpcResult<()> {
-    let existing = d
+    let matches: Vec<Session> = d
         .store()
         .sessions(false)?
         .into_iter()
-        .find(|s| s.is_terminal() && s.name == t.name && s.group == t.group);
-    let id = match existing {
-        Some(s) if d.running(&s.id) => return Ok(()),
+        .filter(|s| s.is_terminal() && s.name == t.name && s.group == t.group)
+        .collect();
+    if matches.iter().any(|s| d.running(&s.id)) {
+        return Ok(());
+    }
+    let id = match matches.into_iter().next() {
         Some(s) => {
             reopen_terminal(d, &s)?;
             s.id
@@ -1349,7 +1352,10 @@ struct ConnIn {
 }
 
 fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
-    let a: Sections = args::<Sections>(p)?.normalized();
+    let a: Sections = args::<Sections>(p)?;
+    // Commands run on import only when the caller named the section.
+    let open_now = a.terminals;
+    let a = a.normalized();
     let mut c: Config =
         serde_json::from_value(a.data.clone()).map_err(|e| RpcError::new(format!("read configuration: {e}")))?;
     if c.version != 1 {
@@ -1412,6 +1418,21 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
         }
     }
     let st = d.store();
+    for t in c.terminals.iter().flatten() {
+        if t.group.is_empty() || seen.contains(&t.group) {
+            continue;
+        }
+        match st.group(&t.group)? {
+            Some(g) if !g.archived => {}
+            _ => {
+                return Err(RpcError::new(format!(
+                    "terminal {} needs group {}, which is neither stored nor imported",
+                    go_quote(&t.name),
+                    go_quote(&t.group)
+                )));
+            }
+        }
+    }
     let tx = st.conn.unchecked_transaction()?;
     for (k, v) in &c.settings {
         tx.execute(
@@ -1460,11 +1481,18 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
         c.connections.len()
     );
     if let Some(list) = &c.terminals {
-        text.push_str(&format!(
-            "\nStartup terminals set to {}; any not running opens now and whenever the daemon starts.",
-            list.len()
-        ));
-        crate::spawn_startup_terminals(d);
+        if open_now {
+            text.push_str(&format!(
+                "\nStartup terminals set to {}; any not running opens now and whenever the daemon starts.",
+                list.len()
+            ));
+            crate::spawn_startup_terminals(d);
+        } else {
+            text.push_str(&format!(
+                "\nStartup terminals set to {}; they open when the daemon next starts. Review their commands with export --terminals.",
+                list.len()
+            ));
+        }
     }
     out(Value::Null, text)
 }

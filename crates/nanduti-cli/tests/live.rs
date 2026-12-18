@@ -999,9 +999,24 @@ fn startup_terminals_open_and_come_back() {
         String::from_utf8_lossy(&o.stderr)
     );
 
+    let o = import_json(&e, &["--terminals"], &config);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("needs group \"ops\""),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // An import without --terminals stores them but runs nothing yet.
     let o = import_json(&e, &[], &config);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("Startup terminals set to 1"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("they open when the daemon next starts"));
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(runs(), 0);
+    assert!(panes().is_empty());
+
+    let o = import_json(&e, &["--terminals"], &config);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("opens now"));
     assert!(
         e.until(Duration::from_secs(20), || runs() == 1),
         "cockpit never ran its command"
