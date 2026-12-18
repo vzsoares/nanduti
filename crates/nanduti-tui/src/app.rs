@@ -391,6 +391,7 @@ impl App {
     }
 
     pub fn key(&mut self, k: KeyEvent) {
+        self.end_drag();
         let mode = std::mem::replace(&mut self.mode, Mode::List);
         self.mode = match mode {
             Mode::List => {
@@ -1038,11 +1039,12 @@ impl App {
     /// A mouse event on a frame of `area`; true when it changed what is shown.
     pub fn mouse_event(&mut self, m: MouseEvent, area: Rect) -> bool {
         if !matches!(self.mode, Mode::List) {
-            self.drag = false;
+            self.end_drag();
             return false;
         }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.end_drag();
                 self.drag = view::on_divider(area, self.split, m.column, m.row);
                 false
             }
@@ -1067,6 +1069,13 @@ impl App {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Save a drag whose release never arrived.
+    fn end_drag(&mut self) {
+        if std::mem::take(&mut self.drag) {
+            self.set_split(self.split);
         }
     }
 
@@ -1396,6 +1405,12 @@ mod tests {
         app.mouse_event(mouse(left, 59, 10), AREA);
         app.mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 10), AREA);
         assert_eq!(app.split, view::SPLIT_MAX);
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        assert_eq!(
+            load_split(&paths),
+            view::SPLIT_MAX,
+            "a lost release still saves the width"
+        );
         let _ = std::fs::remove_dir_all(&paths.home);
     }
 

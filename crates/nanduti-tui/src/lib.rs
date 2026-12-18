@@ -157,6 +157,11 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         thread::spawn(move || subscribe(paths, tx));
     }
     let mut term = ratatui::init();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        set_mouse(false);
+        hook(info);
+    }));
     let mut mouse_on = app.mouse;
     set_mouse(mouse_on);
     let mut area = Rect::default();
