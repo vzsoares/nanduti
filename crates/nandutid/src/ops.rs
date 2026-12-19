@@ -362,6 +362,7 @@ pub fn cli(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
         "archive" => archive(d, ctx, p),
         "kill" => kill_cmd(d, ctx, p),
         "revive" => revive(d, ctx, p),
+        "switch" => switch(d, ctx, p),
         "delete" => delete(d, ctx, p),
         "rename" => rename_self(d, ctx, p),
         "rename-session" => rename_session(d, ctx, p),
@@ -1595,6 +1596,117 @@ fn revive(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     v["running"] = json!(true);
     let text = format!("revived {}", format_session(&v));
     out(v, text)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SwitchArgs {
+    session_id: String,
+    tool: Option<String>,
+    environment: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    yolo: Option<bool>,
+    prompt: String,
+}
+
+fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: SwitchArgs = params(p)?;
+    let mut row = agent(d, ctx, &a.session_id)?;
+    if row.archived {
+        return Err(RpcError::new("restore the session before switching it"));
+    }
+    let tool_name = a.tool.as_deref().unwrap_or(&row.tool).trim().to_string();
+    let tool = launch::tool(&tool_name).ok_or_else(|| {
+        RpcError::new(format!(
+            "tool {tool_name:?} is not configured; configured tools are {}",
+            AGENT_TOOLS.join(", ")
+        ))
+    })?;
+    if tool.command.is_empty() {
+        return Err(RpcError::new(format!("tool {tool_name:?} opens a shell, not an agent")));
+    }
+    let environment = a.environment.as_deref().unwrap_or(&row.environment).trim();
+    let profile = check_env(&d.store(), environment)?;
+    let changed_tool = tool.name != row.tool;
+    let conversation = if changed_tool {
+        uuid_v4()
+    } else {
+        row.agent_session_id.clone()
+    };
+    if d.running(&row.id) {
+        kill_session(d, &row)?;
+    }
+    let mut own = if changed_tool || row.launch_options.is_empty() {
+        LaunchOptions::default()
+    } else {
+        serde_json::from_str(&row.launch_options)
+            .map_err(|e| RpcError::new(format!("session {} has unreadable launch options: {e}", row.id)))?
+    };
+    own.yolo = a.yolo.or(own.yolo);
+    own.check(&tool).map_err(RpcError::new)?;
+    let launch_options = if own.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&own).map_err(|e| RpcError::new(e.to_string()))?
+    };
+    {
+        let st = d.store();
+        st.set_field(&row.id, SessionColumn::Tool, tool.name)?;
+        st.set_field(&row.id, SessionColumn::Environment, environment)?;
+        st.set_field(
+            &row.id,
+            SessionColumn::Model,
+            a.model.as_deref().unwrap_or(if changed_tool { "" } else { &row.model }),
+        )?;
+        st.set_field(
+            &row.id,
+            SessionColumn::Effort,
+            a.effort
+                .as_deref()
+                .unwrap_or(if changed_tool { "" } else { &row.effort }),
+        )?;
+        st.set_field(&row.id, SessionColumn::LaunchOptions, &launch_options)?;
+        if changed_tool {
+            st.follow_conversation(&row.id, &conversation)?;
+        }
+    }
+    row = d.store().require_session(&row.id)?;
+    let now = now_ns();
+    let plan = Plan {
+        fork_from: String::new(),
+        id: row.id.clone(),
+        tool,
+        prompt: if changed_tool {
+            launch::compose_prompt(true, &a.prompt)
+        } else {
+            String::new()
+        },
+        conversation,
+        resume: !changed_tool && !row.agent_session_id.is_empty(),
+        model: row.model.clone(),
+        effort: row.effort.clone(),
+        launch: now,
+    };
+    {
+        let st = d.store();
+        st.set_int(&row.id, SessionIntColumn::AgentLaunchedAt, now)?;
+        st.set_status(&row.id, "starting")?;
+        st.set_int(&row.id, SessionIntColumn::Acked, 0)?;
+        st.set_field(&row.id, SessionColumn::TmuxSocket, d.socket_name())?;
+    }
+    start_pane(d, &row, &plan, &profile, false)?;
+    let _ = d.refresh_panes();
+    d.changed(&row.id);
+    let fresh = d.store().require_session(&row.id)?;
+    let value = view(d, &fresh, false);
+    let text = format!(
+        "switched {} to {}{}",
+        row.name,
+        tool_name,
+        if changed_tool { " with a fresh conversation" } else { "" }
+    );
+    out(value, text)
 }
 
 /// Remove a session for good: pane, nested terminals, hook files, row, and

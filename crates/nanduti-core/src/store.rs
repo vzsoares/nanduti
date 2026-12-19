@@ -1096,6 +1096,10 @@ pub enum SessionColumn {
     Snapshot,
     Tool,
     WorktreeBranch,
+    Environment,
+    Model,
+    Effort,
+    LaunchOptions,
 }
 
 impl SessionColumn {
@@ -1111,6 +1115,10 @@ impl SessionColumn {
             SessionColumn::Snapshot => "snapshot",
             SessionColumn::Tool => "tool",
             SessionColumn::WorktreeBranch => "worktree_branch",
+            SessionColumn::Environment => "environment",
+            SessionColumn::Model => "model",
+            SessionColumn::Effort => "effort",
+            SessionColumn::LaunchOptions => "launch_options",
         }
     }
 }

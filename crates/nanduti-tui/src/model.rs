@@ -293,6 +293,7 @@ pub struct PromptFile {
     pub yolo: Option<String>,
     pub args: Option<String>,
     pub env: Option<String>,
+    pub profile: Option<String>,
 }
 
 pub fn parse_prompt_file(text: &str) -> PromptFile {
@@ -313,6 +314,8 @@ pub fn parse_prompt_file(text: &str) -> PromptFile {
             out.args = Some(v.trim().to_string());
         } else if let Some(v) = l.strip_prefix("#! env:") {
             out.env = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("#! profile:") {
+            out.profile = Some(v.trim().to_string());
         } else if !l.starts_with('#') {
             prompt.push(l);
         }

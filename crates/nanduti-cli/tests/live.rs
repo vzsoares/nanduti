@@ -1518,6 +1518,27 @@ fn codex_and_agy_resume_and_report_status_from_the_pane() {
 }
 
 #[test]
+fn switch_keeps_the_row_and_starts_a_fresh_provider_conversation() {
+    let e = Env::new();
+    let id = e.spawn("switch-me", "original task");
+    assert!(e.until(Duration::from_secs(10), || {
+        !e.session(&id)["agent_session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    }));
+    let old = e.session(&id)["agent_session_id"].as_str().unwrap().to_string();
+    let switched = e.json(&["switch", &id, "--tool", "agy", "--prompt", "Continue the original task"]);
+    assert_eq!(switched["id"], id);
+    assert!(e.until(Duration::from_secs(10), || {
+        e.agent_logs().iter().any(|entry| entry["tool"] == "agy")
+    }));
+    let session = e.session(&id);
+    assert_eq!(session["tool"], "agy");
+    assert_ne!(session["agent_session_id"], old);
+}
+
+#[test]
 fn group_default_tool_is_inherited_and_overridable() {
     let e = Env::new();
     let g = e.json(&["create-group", "pi-team", "--tool", "pi"]);

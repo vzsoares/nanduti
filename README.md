@@ -63,6 +63,13 @@ agent-manager started their agents still reach the same daemon.
 
 Settings live in the database: `nanduti settings list`.
 
+Switch an existing session's provider or account profile with
+`nanduti switch <session-id> --tool agy --env <profile>`. Changing only the
+environment resumes the same provider conversation; changing the CLI starts a
+fresh conversation. Add `--prompt "<handoff>"` to pass context to the new CLI.
+The TUI's `S` editor shows configured tools and environment profiles and lets
+you set the model, effort, and `yolo` boolean.
+
 `nanduti import`/`export` take two sections upstream lacks. Each, when
 imported, replaces what is stored.
 

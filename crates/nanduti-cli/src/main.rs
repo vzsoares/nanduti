@@ -100,6 +100,11 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
                 "relaunch an agent that exited",
             ),
             cmd(
+                "switch",
+                "switch <session-id> [--tool <cli>] [--env <name>] [--model <model>] [--effort <level>] [--yolo[=true|false]] [--prompt <handoff>] [--json]",
+                "switch a session's CLI, account profile, or launch options",
+            ),
+            cmd(
                 "delete",
                 "delete <session-id> [--json]",
                 "delete a session and its worktree when clean",
@@ -603,6 +608,37 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                 &p,
                 method,
                 json!({ "session_id": p.operands[0], "enter": name == "focus" }),
+            )
+        }
+        "switch" => {
+            let p = parse(
+                usage,
+                rest,
+                &[
+                    ("tool", Val),
+                    ("env", Val),
+                    ("model", Val),
+                    ("effort", Val),
+                    ("yolo", Bool),
+                    ("prompt", Val),
+                    J,
+                ],
+                1,
+                1,
+            )?;
+            run(
+                paths,
+                &p,
+                "switch",
+                obj(&[
+                    ("session_id", json!(p.operands[0])),
+                    ("tool", opt(p.opt_str("tool"))),
+                    ("environment", opt(p.opt_str("env"))),
+                    ("model", opt(p.opt_str("model"))),
+                    ("effort", opt(p.opt_str("effort"))),
+                    ("yolo", p.opt_bool("yolo").map(Value::Bool).unwrap_or(Value::Null)),
+                    ("prompt", json!(p.str("prompt"))),
+                ]),
             )
         }
         "archive" => {

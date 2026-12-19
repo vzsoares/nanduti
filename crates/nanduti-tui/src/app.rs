@@ -104,6 +104,10 @@ pub enum After {
         file: PathBuf,
         subject: String,
     },
+    Switch {
+        id: String,
+        file: PathBuf,
+    },
 }
 
 pub struct App {
@@ -665,6 +669,60 @@ impl App {
                         Confirm::Restart(s.id.clone()),
                         format!("restart {} with a fresh conversation?", s.name),
                     );
+                }
+            }
+            KeyCode::Char('S') => {
+                if let Some(s) = sel.filter(|s| !s.terminal) {
+                    let file = self.paths.home.join(format!("switch-{}.md", std::process::id()));
+                    let tools = self
+                        .call("tui.launch-defaults", json!({ "group": group }))
+                        .ok()
+                        .and_then(|v| v["json"]["tools"].as_array().cloned())
+                        .map(|v| {
+                            v.into_iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "configured tools unavailable".into());
+                    let effort_levels = self
+                        .call("tui.launch-defaults", json!({ "tool": &s.tool }))
+                        .ok()
+                        .and_then(|v| v["json"]["options"]["effort"].as_array().cloned())
+                        .map(|v| {
+                            v.into_iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "none reported".into());
+                    let profiles = self
+                        .call("env.list", json!({}))
+                        .ok()
+                        .and_then(|v| v["json"].as_array().cloned())
+                        .map(|v| {
+                            v.into_iter()
+                                .filter_map(|x| x["name"].as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "none".into());
+                    let header = format!(
+                        "#! tool: {}\n#! profile: {}\n#! model: {}\n\n# Available CLIs: {tools}\n# Available profiles: {profiles}\n# Effort levels for {}: {effort_levels}\n# Add #! effort: <level> and #! yolo: true|false as needed.\n# A CLI change starts a fresh conversation; add a handoff prompt below.\n",
+                        s.tool, s.environment, s.model, s.tool
+                    );
+                    if let Err(e) = std::fs::write(&file, header) {
+                        self.say(format!("write {}: {e}", file.display()));
+                    } else {
+                        self.pending = Some(External::Script {
+                            script: format!("exec ${{EDITOR:-nvim}} {}", sh_quote(&file.to_string_lossy())),
+                            dir: PathBuf::from(&s.directory),
+                            after: After::Switch { id: s.id, file },
+                        });
+                    }
                 }
             }
             KeyCode::Char('x') => {
@@ -1426,6 +1484,32 @@ impl App {
                         .collect();
                     let _ = std::fs::write(&file, header);
                     self.say(format!("sent {} review comment(s)", notes.len()));
+                }
+            }
+            After::Switch { id, file } => {
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                let _ = std::fs::remove_file(&file);
+                let parsed = model::parse_prompt_file(&text);
+                let yolo = parsed.yolo.as_deref().and_then(|v| v.parse::<bool>().ok());
+                if parsed.yolo.is_some() && yolo.is_none() {
+                    self.say("yolo must be true or false");
+                    return;
+                }
+                let Some(s) = self.snap.session(&id).cloned() else {
+                    return;
+                };
+                let tool = parsed.tool.filter(|v| v != &s.tool);
+                let environment = parsed.profile.filter(|v| v != &s.environment);
+                let model = parsed.model.filter(|v| v != &s.model);
+                let effort = parsed.effort.filter(|v| !v.is_empty());
+                let params = json!({
+                    "session_id": id, "tool": tool, "environment": environment,
+                    "model": model, "effort": effort, "yolo": yolo,
+                    "prompt": parsed.prompt,
+                });
+                if self.act("switch", params).is_some() {
+                    self.refresh();
+                    self.say(format!("switched {}", s.name));
                 }
             }
         }
