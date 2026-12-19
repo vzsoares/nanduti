@@ -78,6 +78,7 @@ impl Env {
             .env("TERM", "xterm-256color")
             .env("LANG", "en_US.UTF-8")
             .env("FAKE_CLAUDE_LOG", self.log())
+            .env("FAKE_AGENT_LOG", self.dir.path().join("agents.log"))
             .current_dir(self.work());
         for (k, v) in &self.extra {
             c.env(k, v);
@@ -235,6 +236,14 @@ impl Env {
             .unwrap_or_default()
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    fn agent_logs(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("agents.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
     }
 
@@ -1327,10 +1336,10 @@ fn launch_options_apply_per_tool_and_per_session() {
     let yolo = "--dangerously-skip-permissions";
     let config = json!({
         "version": 1,
-        "launch": { "claude": { "args": [yolo], "env": { "LAUNCH_PROBE": "tool" } } }
+        "launch": { "claude": { "yolo": true, "args": ["--verbose-default"], "env": { "LAUNCH_PROBE": "tool" } } }
     });
     for (bad, want) in [
-        (json!({ "codex": { "args": ["--x"] } }), "which nanduti does not launch"),
+        (json!({ "bogus": { "args": ["--x"] } }), "which nanduti does not launch"),
         (json!({ "claude": { "args": ["--settings", "x"] } }), "set by nanduti"),
         (
             json!({ "claude": { "env": { "1BAD": "x" } } }),
@@ -1375,6 +1384,7 @@ fn launch_options_apply_per_tool_and_per_session() {
     let plain = e.spawn("plain", "");
     let l = started(&plain, 1);
     assert!(l[0].0.iter().any(|a| a == yolo), "{:?}", l[0].0);
+    assert!(l[0].0.iter().any(|a| a == "--verbose-default"), "{:?}", l[0].0);
     assert_eq!(l[0].1, "tool");
 
     let own = e.json(&[
@@ -1395,10 +1405,10 @@ fn launch_options_apply_per_tool_and_per_session() {
         "{:?}",
         l[0].0
     );
-    assert!(!l[0].0.iter().any(|a| a == yolo));
+    assert!(l[0].0.iter().any(|a| a == yolo));
     assert_eq!(l[0].1, "own");
 
-    let none = e.json(&["spawn", "--name", "none", "--args", ""])["id"]
+    let none = e.json(&["spawn", "--name", "none", "--args", "", "--yolo=false"])["id"]
         .as_str()
         .expect("id")
         .to_string();
@@ -1433,6 +1443,125 @@ fn launch_options_apply_per_tool_and_per_session() {
     let o = e.run(&["export", "--launch", "-"]);
     let out: Value = serde_json::from_slice(&o.stdout).expect("export json");
     assert_eq!(out["launch"], config["launch"]);
+}
+
+#[test]
+fn codex_and_agy_resume_and_report_status_from_the_pane() {
+    let e = Env::timed();
+    for (name, tool, conversation, yolo_flag) in [
+        (
+            "codex-resume",
+            "codex",
+            "codex-session-id",
+            "--dangerously-bypass-approvals-and-sandbox",
+        ),
+        ("agy-resume", "agy", "agy-session-id", "--dangerously-skip-permissions"),
+    ] {
+        let agent_log = e.dir.path().join("agents.log").to_string_lossy().to_string();
+        let session = e.json(&[
+            "spawn",
+            "--name",
+            name,
+            "--tool",
+            tool,
+            "--resume",
+            conversation,
+            "--yolo",
+            "--launch-env",
+            &format!("FAKE_AGENT_LOG={agent_log}"),
+        ]);
+        let id = session["id"].as_str().expect("session id");
+        assert_eq!(session["agent_session_id"], conversation);
+        let status = e.wait_status(id, &["finished", "dead"], Duration::from_secs(15));
+        assert_eq!(
+            status,
+            "finished",
+            "tool={tool}; logs={:?}; session={:?}",
+            e.agent_logs(),
+            e.session(id)
+        );
+        let logs = e.agent_logs();
+        let entry = logs
+            .into_iter()
+            .find(|entry| entry["tool"] == tool)
+            .unwrap_or_else(|| panic!("missing {tool} agent log; session={:?}", e.session(id)));
+        let argv = entry["argv"].as_array().expect("argv");
+        assert!(argv.iter().any(|arg| arg == conversation), "{argv:?}");
+        assert!(argv.iter().any(|arg| arg == yolo_flag), "{argv:?}");
+
+        e.ok(&["kill", id]);
+        e.ok(&["revive", id]);
+        assert!(e.until(Duration::from_secs(10), || {
+            e.agent_logs().iter().filter(|entry| entry["tool"] == tool).count() >= 2
+        }));
+        let status = e.wait_status(id, &["finished", "dead"], Duration::from_secs(15));
+        assert_eq!(
+            status,
+            "finished",
+            "tool={tool}; logs={:?}; session={:?}",
+            e.agent_logs(),
+            e.session(id)
+        );
+        let revived = e
+            .agent_logs()
+            .into_iter()
+            .filter(|entry| entry["tool"] == tool)
+            .rev()
+            .find(|entry| entry["tool"] == tool)
+            .expect("revived agent log");
+        assert!(
+            revived["argv"]
+                .as_array()
+                .is_some_and(|args| { args.iter().any(|arg| arg == conversation) })
+        );
+    }
+}
+
+#[test]
+fn group_default_tool_is_inherited_and_overridable() {
+    let e = Env::new();
+    let g = e.json(&["create-group", "pi-team", "--tool", "pi"]);
+    assert_eq!(g["tool"], "pi");
+    e.ok(&["create-group", "pi-team/sub"]);
+
+    let paths = nanduti_core::paths::Paths {
+        home: e.home(),
+        socket_name: "ntest".into(),
+    };
+    let mut client = nanduti_core::rpc::Client::connect(&paths, nanduti_core::rpc::Caller::default()).expect("connect");
+    let d = client
+        .call("tui.launch-defaults", json!({ "group": "pi-team/sub" }))
+        .expect("launch-defaults");
+    assert_eq!(d["json"]["tool"], "pi");
+    assert_eq!(d["json"]["tools"], json!(["claude", "pi", "opencode", "codex", "agy"]));
+
+    let inherited = e.json(&["spawn", "--name", "inh", "--group", "pi-team/sub"]);
+    assert_eq!(inherited["tool"], "pi");
+
+    let overridden = e.json(&["spawn", "--name", "ovr", "--group", "pi-team/sub", "--tool", "claude"]);
+    assert_eq!(overridden["tool"], "claude");
+
+    let o = e.run(&["create-group", "bad-team", "--tool", "nope"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("invalid tool"));
+}
+
+#[test]
+fn restart_replaces_daemon_pid() {
+    let e = Env::new();
+    e.ok(&["serve"]);
+    let before = std::fs::read_to_string(e.home().join("daemon.lock"))
+        .expect("lock before")
+        .trim()
+        .to_string();
+    let out = e.ok(&["restart"]);
+    assert!(out.contains("restarted nanduti daemon"), "{out}");
+    let after = std::fs::read_to_string(e.home().join("daemon.lock"))
+        .expect("lock after")
+        .trim()
+        .to_string();
+    assert!(!after.is_empty());
+    assert_ne!(before, after);
 }
 
 #[test]

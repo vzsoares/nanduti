@@ -69,6 +69,7 @@ fn group_json(st: &Store, g: &Group) -> RpcResult<Value> {
         ("worktree", &g.worktree),
         ("base", &g.base),
         ("environment", &g.environment),
+        ("tool", &g.tool),
     ] {
         if !val.is_empty() {
             m.insert(k.into(), json!(val));
@@ -92,7 +93,7 @@ fn groups(d: &Daemon, _p: &Value) -> RpcResult {
         list.iter()
             .map(|g| {
                 let mut l = format!("- {}; sessions={}", g["path"].as_str().unwrap_or(""), g["sessions"]);
-                for k in ["directory", "worktree", "base"] {
+                for k in ["directory", "worktree", "base", "tool"] {
                     if let Some(v) = g.get(k).and_then(Value::as_str) {
                         l.push_str(&format!("; {k}={v}"));
                     }
@@ -113,6 +114,7 @@ fn groups(d: &Daemon, _p: &Value) -> RpcResult {
 struct GroupArgs {
     path: String,
     directory: String,
+    tool: String,
     with_sessions: Option<String>,
     name: String,
 }
@@ -148,10 +150,19 @@ fn create_group(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
             go_quote(parent)
         )));
     }
+    let tool = a.tool.trim().to_string();
+    if !tool.is_empty() && !AGENT_TOOLS.contains(&tool.as_str()) {
+        return Err(RpcError::new(format!(
+            "invalid tool {}; tools are {}",
+            go_quote(&tool),
+            AGENT_TOOLS.join(", ")
+        )));
+    }
     st.ensure_group(&path)?;
     st.upsert_group(&Group {
         name: path.clone(),
         path: dir.clone(),
+        tool: tool.clone(),
         ..Default::default()
     })?;
     drop(st);
@@ -159,6 +170,9 @@ fn create_group(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let mut v = json!({ "path": path });
     if !dir.is_empty() {
         v["directory"] = json!(dir);
+    }
+    if !tool.is_empty() {
+        v["tool"] = json!(tool);
     }
     v["archived"] = json!(false);
     v["sessions"] = json!(0);
@@ -1303,7 +1317,7 @@ fn export(d: &Daemon, p: &Value) -> RpcResult {
         let list: Vec<Value> = st
             .groups()?
             .into_iter()
-            .map(|g| json!({ "name": g.name, "path": g.path, "worktree": g.worktree, "base": g.base, "environment": g.environment }))
+            .map(|g| json!({ "name": g.name, "path": g.path, "worktree": g.worktree, "base": g.base, "environment": g.environment, "tool": g.tool }))
             .collect();
         if !list.is_empty() {
             v.insert("groups".into(), Value::Array(list));
@@ -1380,6 +1394,8 @@ struct GroupIn {
     base: String,
     #[serde(default)]
     environment: String,
+    #[serde(default)]
+    tool: String,
 }
 
 #[derive(Deserialize)]
@@ -1459,6 +1475,14 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
                 go_quote(&g.name)
             )));
         }
+        if !g.tool.is_empty() && !AGENT_TOOLS.contains(&g.tool.as_str()) {
+            return Err(RpcError::new(format!(
+                "invalid tool {} for group {}; tools are {}",
+                go_quote(&g.tool),
+                go_quote(&g.name),
+                AGENT_TOOLS.join(", ")
+            )));
+        }
         if !seen.insert(g.name.clone()) {
             return Err(RpcError::new(format!("duplicate group {}", go_quote(&g.name))));
         }
@@ -1494,10 +1518,18 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
     }
     for (i, g) in c.groups.iter().enumerate() {
         tx.execute(
-            "INSERT INTO groups (name, sort_order, path, worktree, base, environment) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+            "INSERT INTO groups (name, sort_order, path, worktree, base, environment, tool) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT(name) DO UPDATE SET sort_order = excluded.sort_order, path = excluded.path, worktree = excluded.worktree, \
-             base = excluded.base, environment = excluded.environment",
-            params![g.name, i64::try_from(i).unwrap_or(0), g.path, g.worktree, g.base, g.environment],
+             base = excluded.base, environment = excluded.environment, tool = excluded.tool",
+            params![
+                g.name,
+                i64::try_from(i).unwrap_or(0),
+                g.path,
+                g.worktree,
+                g.base,
+                g.environment,
+                g.tool
+            ],
         )?;
     }
     for (i, cn) in c.connections.iter().enumerate() {
@@ -2237,6 +2269,8 @@ struct TuiArgs {
     comments: Vec<ReviewNote>,
     subject: String,
     repo: String,
+    tool: String,
+    group: String,
     /// The preview's text area; 0 when the caller sends none.
     cols: u16,
     rows: u16,
@@ -2460,6 +2494,16 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             let st = d.store();
             let col = match a.field.as_str() {
                 "path" | "worktree" | "base" | "environment" => a.field.as_str(),
+                "tool" => {
+                    if !a.value.is_empty() && !AGENT_TOOLS.contains(&a.value.as_str()) {
+                        return Err(RpcError::new(format!(
+                            "invalid tool {}; tools are {}",
+                            go_quote(&a.value),
+                            AGENT_TOOLS.join(", ")
+                        )));
+                    }
+                    "tool"
+                }
                 "archived" => {
                     st.set_group_archived(&a.name, a.value == "true")?;
                     drop(st);
@@ -2671,10 +2715,42 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             out(Value::Null, "")
         }
         "launch-defaults" => {
-            let tool = ops::default_tool(d)?;
-            let o = launch_defaults(&d.store())?.remove(&tool).unwrap_or_default();
+            let tool = if !a.tool.is_empty() {
+                a.tool.clone()
+            } else {
+                let from_group = if a.group.is_empty() {
+                    String::new()
+                } else {
+                    inherit(&d.store(), &a.group, |g| g.tool.clone())?
+                };
+                if !from_group.is_empty() {
+                    from_group
+                } else {
+                    ops::default_tool(d)?
+                }
+            };
+            let all = launch_defaults(&d.store())?;
+            let o = all.get(&tool).cloned().unwrap_or_default();
             out(
-                json!({ "tool": tool, "args": o.args.unwrap_or_default(), "env": o.env.unwrap_or_default() }),
+                json!({
+                    "tool": tool,
+                    "args": o.args.unwrap_or_default(),
+                    "env": o.env.unwrap_or_default(),
+                    "yolo": o.yolo.unwrap_or(false),
+                    "options": {
+                        "model": !matches!(tool.as_str(), "opencode"),
+                        "effort": match tool.as_str() {
+                            "claude" | "codex" => vec!["low", "medium", "high"],
+                            "pi" => vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                            "agy" => vec!["none", "low", "medium", "high", "xhigh", "max"],
+                            _ => vec![],
+                        },
+                        "yolo": !launch::yolo_flag(&launch::tool(&tool).expect("configured tool")).is_empty(),
+                        "custom_args": true,
+                        "environment": true,
+                    },
+                    "tools": ops::AGENT_TOOLS,
+                }),
                 "",
             )
         }

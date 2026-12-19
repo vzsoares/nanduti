@@ -22,6 +22,7 @@ pub enum Purpose {
     Rename(String),
     RenameGroup(String),
     NewGroup,
+    GroupTool(String),
     Move(String),
     Quick(String),
     NewSession { group: String, directory: String },
@@ -35,6 +36,7 @@ impl Purpose {
             Purpose::Search => "search",
             Purpose::Rename(_) | Purpose::RenameGroup(_) => "rename to",
             Purpose::NewGroup => "new group path",
+            Purpose::GroupTool(_) => "group tool (empty clears)",
             Purpose::Move(_) => "move to group",
             Purpose::Quick(_) => "prompt",
             Purpose::NewSession { .. } => "new session name",
@@ -91,6 +93,8 @@ pub enum After {
         directory: String,
         file: PathBuf,
         /// The `#!` lines as written, to tell an edit from the defaults.
+        tool: String,
+        yolo: bool,
         args: String,
         env: String,
     },
@@ -576,6 +580,21 @@ impl App {
                     buf,
                 };
             }
+            KeyCode::Char('G') => {
+                if let Some(Row::Group { path, .. }) = row {
+                    let cur = self
+                        .snap
+                        .groups
+                        .iter()
+                        .find(|g| g.path == path)
+                        .map(|g| g.tool.clone())
+                        .unwrap_or_default();
+                    self.mode = Mode::Input {
+                        purpose: Purpose::GroupTool(path),
+                        buf: cur,
+                    };
+                }
+            }
             KeyCode::Char('C') => self.say("SSH connections are not part of nanduti"),
             KeyCode::Char('f') => {
                 if let Some(s) = sel {
@@ -787,6 +806,20 @@ impl App {
             Purpose::NewGroup => {
                 self.act("create-group", json!({ "path": text }));
             }
+            Purpose::GroupTool(path) => {
+                if self
+                    .act("tui.group-set", json!({ "name": path, "field": "tool", "value": text }))
+                    .is_some()
+                {
+                    let msg = if text.is_empty() {
+                        format!("cleared default tool for {path}")
+                    } else {
+                        format!("set default tool for {path} to {text}")
+                    };
+                    self.say(msg);
+                    self.refresh();
+                }
+            }
             Purpose::Move(id) => {
                 self.act("move", json!({ "session_id": id, "group": text }));
             }
@@ -815,10 +848,18 @@ impl App {
                     return;
                 }
                 let file = self.paths.home.join(format!("prompt-{}.md", std::process::id()));
-                let mut header = "\n# Write the first prompt above, save and quit. Lines starting with # are dropped;\n# an empty prompt starts the session idle.\n".to_string();
-                let (mut args, mut env) = (String::new(), String::new());
-                if let Ok(v) = self.call("tui.launch-defaults", json!({})) {
+                let (mut tool, mut args, mut env, mut yolo) = (String::new(), String::new(), String::new(), false);
+                let mut tools = "claude, pi, opencode, codex, agy".to_string();
+                if let Ok(v) = self.call("tui.launch-defaults", json!({ "group": group })) {
                     let j = &v["json"];
+                    tool = s(j, "tool");
+                    yolo = j["yolo"].as_bool().unwrap_or(false);
+                    if let Some(list) = j["tools"].as_array() {
+                        let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+                        if !names.is_empty() {
+                            tools = names.join(", ");
+                        }
+                    }
                     let list: Vec<String> = j["args"]
                         .as_array()
                         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -832,11 +873,8 @@ impl App {
                         })
                         .unwrap_or_default();
                     (args, env) = model::launch_lines(&list, &vars);
-                    header.push_str(&format!(
-                        "# Launch options for {}, this session only; edit the #! lines to change them:\n#! args: {args}\n#! env: {env}\n",
-                        s(j, "tool")
-                    ));
                 }
+                let header = prompt_header(&tools, &tool, &group, &args, &env, yolo, &self.snap.groups);
                 if let Err(e) = std::fs::write(&file, header) {
                     self.say(format!("write {}: {e}", file.display()));
                     return;
@@ -849,6 +887,8 @@ impl App {
                         group,
                         directory,
                         file,
+                        tool,
+                        yolo,
                         args,
                         env,
                     },
@@ -1327,30 +1367,26 @@ impl App {
                 group,
                 directory,
                 file,
+                tool,
+                yolo,
                 args,
                 env,
             } => {
                 let text = std::fs::read_to_string(&file).unwrap_or_default();
                 let _ = std::fs::remove_file(&file);
-                let (prompt, args_line, env_line) = model::parse_prompt_file(&text);
-                let mut params = json!({ "name": name, "prompt": prompt, "group": group, "directory": directory });
-                match (
-                    model::launch_args(args_line.as_deref(), &args),
-                    model::launch_env(env_line.as_deref(), &env),
-                ) {
-                    (Ok(a), Ok(e)) => {
-                        if let Some(a) = a {
-                            params["args"] = json!(a);
-                        }
-                        if let Some(e) = e {
-                            params["launch_env"] = json!(e);
-                        }
-                    }
-                    (Err(e), _) | (_, Err(e)) => {
+                let initial = LaunchDefaults {
+                    tool: &tool,
+                    yolo,
+                    args: &args,
+                    env: &env,
+                };
+                let params = match build_spawn_params(&name, &group, &directory, initial, &text) {
+                    Ok(p) => p,
+                    Err(e) => {
                         self.say(e);
                         return;
                     }
-                }
+                };
                 if let Some(v) = self.act("spawn", params) {
                     let id = s(&v["json"], "id");
                     self.refresh();
@@ -1454,6 +1490,118 @@ fn label(group: &str) -> &str {
 
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn prompt_header(
+    tools: &str,
+    tool: &str,
+    group: &str,
+    args: &str,
+    env: &str,
+    yolo: bool,
+    groups: &[model::Group],
+) -> String {
+    let group_list: Vec<String> = groups
+        .iter()
+        .filter(|g| !g.archived)
+        .map(|g| {
+            if g.tool.is_empty() {
+                g.path.clone()
+            } else {
+                format!("{} ({})", g.path, g.tool)
+            }
+        })
+        .collect();
+    let groups_line = if group_list.is_empty() {
+        "(none — leave empty for root)".to_string()
+    } else {
+        group_list.join(", ")
+    };
+    format!(
+        "\n\
+         # Write the first prompt above, save and quit. Lines starting with # are dropped;\n\
+         # an empty prompt starts the session idle.\n\
+         # Changing #! tool keeps the new tool's default args/env unless you edit those lines.\n\
+         #! tool: {tool}\n\
+         #! group: {group}\n\
+         #! model:\n\
+         #! effort:\n\
+         #! yolo: {yolo}\n\
+         #! args: {args}\n\
+         #! env: {env}\n\
+         #\n\
+         # Reference\n\
+         #   tools:   {tools}\n\
+         #   groups:  {groups_line}\n\
+         #   model:   e.g. opus, sonnet, gpt-5, provider/id (not on opencode launch)\n\
+         #   effort:  claude/codex: low|medium|high\n\
+         #            pi: off|minimal|low|medium|high|xhigh|max\n\
+         #            agy: none|low|medium|high|xhigh|max (not on opencode launch)\n\
+         #   yolo:    true|false; pi has no permission prompts\n\
+         #   args:    space-separated flags; leave empty to clear tool defaults\n\
+         #            claude:   --dangerously-skip-permissions\n\
+         #            pi:       (no permission prompts)\n\
+         #            opencode: --auto\n\
+         #            codex:    --dangerously-bypass-approvals-and-sandbox\n\
+         #            agy:      --dangerously-skip-permissions\n\
+         #   env:     KEY=value KEY2=value2\n"
+    )
+}
+
+#[derive(Clone, Copy)]
+struct LaunchDefaults<'a> {
+    tool: &'a str,
+    yolo: bool,
+    args: &'a str,
+    env: &'a str,
+}
+
+fn build_spawn_params(
+    name: &str,
+    initial_group: &str,
+    directory: &str,
+    initial: LaunchDefaults<'_>,
+    text: &str,
+) -> Result<Value, String> {
+    let pf = model::parse_prompt_file(text);
+    let group = pf.group.as_deref().unwrap_or(initial_group);
+    let mut params = json!({ "name": name, "prompt": pf.prompt, "group": group, "directory": directory });
+    // If `#! group:` changed and `#! tool:` wasn't edited, omit `tool` so the
+    // daemon resolves the new group's default tool.
+    match pf.tool.as_deref() {
+        Some(t) if t != initial.tool => {
+            if !t.is_empty() {
+                params["tool"] = json!(t);
+            }
+        }
+        _ if group == initial_group && !initial.tool.is_empty() => {
+            params["tool"] = json!(initial.tool);
+        }
+        _ => {}
+    }
+    if let Some(m) = pf.model.filter(|v| !v.is_empty()) {
+        params["model"] = json!(m);
+    }
+    if let Some(e) = pf.effort.filter(|v| !v.is_empty()) {
+        params["effort"] = json!(e);
+    }
+    if let Some(value) = pf.yolo.as_deref() {
+        let yolo = match value {
+            "true" => true,
+            "false" => false,
+            _ => return Err("yolo must be true or false".into()),
+        };
+        if yolo != initial.yolo {
+            params["yolo"] = json!(yolo);
+        }
+    }
+    if let Some(a) = model::launch_args(pf.args.as_deref(), initial.args)? {
+        params["args"] = json!(a);
+    }
+    if let Some(e) = model::launch_env(pf.env.as_deref(), initial.env)? {
+        params["launch_env"] = json!(e);
+    }
+    Ok(params)
 }
 
 /// The commented line, for the review prompt's code excerpt.
@@ -1760,5 +1908,134 @@ mod tests {
         std::fs::write(split_file(&paths), "wide\n").unwrap();
         assert_eq!(load_split(&paths), SPLIT_DEFAULT);
         let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
+    #[test]
+    fn spawn_params_respects_prompt_directives() {
+        let defaults = LaunchDefaults {
+            tool: "claude",
+            yolo: false,
+            args: "--yolo",
+            env: "",
+        };
+        let unchanged = "#! tool: claude\n#! group: work\n#! model:\n#! effort:\n#! args: --yolo\n#! env:\n";
+        let p = build_spawn_params("s1", "work", "/tmp", defaults, unchanged).unwrap();
+        assert_eq!(p["tool"], "claude");
+        assert_eq!(p["group"], "work");
+        assert!(p.get("model").is_none());
+        assert!(p.get("effort").is_none());
+        assert!(p.get("args").is_none());
+        assert!(p.get("launch_env").is_none());
+
+        let switched_tool =
+            "hello\n#! tool: pi\n#! group: work\n#! model: opus\n#! effort: high\n#! args: --yolo\n#! env: A=1\n";
+        let p = build_spawn_params("s2", "work", "/tmp", defaults, switched_tool).unwrap();
+        assert_eq!(p["prompt"], "hello");
+        assert_eq!(p["tool"], "pi");
+        assert_eq!(p["model"], "opus");
+        assert_eq!(p["effort"], "high");
+        assert!(p.get("args").is_none(), "unchanged args keep new tool defaults");
+        assert_eq!(p["launch_env"], json!({ "A": "1" }));
+
+        let switched_group = "#! tool: claude\n#! group: other\n";
+        let p = build_spawn_params(
+            "s3",
+            "work",
+            "/tmp",
+            LaunchDefaults { args: "", ..defaults },
+            switched_group,
+        )
+        .unwrap();
+        assert_eq!(p["group"], "other");
+        assert!(
+            p.get("tool").is_none(),
+            "changing group without changing tool lets daemon inherit group tool"
+        );
+
+        let cleared_tool = "#! tool:\n#! group: work\n";
+        let p = build_spawn_params(
+            "s4",
+            "work",
+            "/tmp",
+            LaunchDefaults { args: "", ..defaults },
+            cleared_tool,
+        )
+        .unwrap();
+        assert!(p.get("tool").is_none());
+    }
+
+    #[test]
+    fn prompt_header_includes_reference_and_parses_cleanly() {
+        let groups = vec![
+            model::Group {
+                path: "work".into(),
+                tool: "pi".into(),
+                ..Default::default()
+            },
+            model::Group {
+                path: "old".into(),
+                archived: true,
+                ..Default::default()
+            },
+        ];
+        let text = prompt_header("claude, pi, opencode, codex, agy", "pi", "work", "", "", false, &groups);
+        assert!(text.contains("# Reference"));
+        assert!(text.contains("work (pi)"));
+        assert!(!text.contains("old"));
+        assert!(text.contains("--dangerously-bypass-approvals-and-sandbox"));
+        assert!(text.contains("opencode: --auto"));
+        let pf = model::parse_prompt_file(&text);
+        assert!(pf.prompt.is_empty());
+        assert_eq!(pf.tool.as_deref(), Some("pi"));
+        assert_eq!(pf.group.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn prompt_yolo_is_a_boolean_spawn_option() {
+        let text = "#! yolo: true\n";
+        let p = build_spawn_params(
+            "s5",
+            "work",
+            "/tmp",
+            LaunchDefaults {
+                tool: "codex",
+                yolo: false,
+                args: "",
+                env: "",
+            },
+            text,
+        )
+        .unwrap();
+        assert_eq!(p["yolo"], true);
+
+        let off = build_spawn_params(
+            "s6",
+            "work",
+            "/tmp",
+            LaunchDefaults {
+                tool: "codex",
+                yolo: true,
+                args: "",
+                env: "",
+            },
+            "#! yolo: false\n",
+        )
+        .unwrap();
+        assert_eq!(off["yolo"], false);
+        assert!(
+            build_spawn_params(
+                "s7",
+                "work",
+                "/tmp",
+                LaunchDefaults {
+                    tool: "codex",
+                    yolo: false,
+                    args: "",
+                    env: ""
+                },
+                "#! yolo: yes\n"
+            )
+            .is_err()
+        );
     }
 }

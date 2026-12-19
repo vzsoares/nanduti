@@ -60,7 +60,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             ),
             cmd(
                 "spawn",
-                "spawn [--name <name>] [--prompt <text>] [--saved <name>] [--tool <cli>] [--model <model>] [--effort <level>] [--profile <name>] [--env <name>] [--group <path>] [--directory <path>] [--worktree] [--resume <id>] [--args <shell words>] [--launch-env <KEY=value>]... [--json]",
+                "spawn [--name <name>] [--prompt <text>] [--saved <name>] [--tool <cli>] [--model <model>] [--effort <level>] [--yolo[=true|false]] [--profile <name>] [--env <name>] [--group <path>] [--directory <path>] [--worktree] [--resume <id>] [--args <shell words>] [--launch-env <KEY=value>]... [--json]",
                 "start a new agent session",
             ),
             cmd(
@@ -138,7 +138,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd("groups", "groups [--json]", "list groups"),
             cmd(
                 "create-group",
-                "create-group <path> [--directory <path>] [--json]",
+                "create-group <path> [--directory <path>] [--tool <name>] [--json]",
                 "add a group",
             ),
             cmd(
@@ -233,6 +233,11 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
                 "run the daemon in the foreground (clients start it on demand)",
             ),
             cmd("serve", "serve [--background]", "make sure the daemon runs"),
+            cmd(
+                "restart",
+                "restart",
+                "restart the daemon (live tmux sessions keep running)",
+            ),
             cmd("mcp", "mcp", "the MCP server over stdio"),
             cmd(
                 "import-state",
@@ -499,6 +504,10 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
             call(paths, "ping", json!({}))?;
             Ok(())
         }
+        "restart" => {
+            parse(usage, rest, &[], 0, 0)?;
+            restart_daemon(paths)
+        }
         "mcp" => {
             parse(usage, rest, &[], 0, 0)?;
             nanduti_mcp::run(paths).map_err(Fail::Msg)
@@ -639,12 +648,12 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
             run(paths, &p, name, json!({}))
         }
         "create-group" => {
-            let p = parse(usage, rest, &[("directory", Val), J], 1, 1)?;
+            let p = parse(usage, rest, &[("directory", Val), ("tool", Val), J], 1, 1)?;
             run(
                 paths,
                 &p,
                 name,
-                json!({ "path": p.operands[0], "directory": p.str("directory") }),
+                json!({ "path": p.operands[0], "directory": p.str("directory"), "tool": p.str("tool") }),
             )
         }
         "delete-group" => {
@@ -749,6 +758,7 @@ fn spawn(paths: &Paths, usage: &str, rest: &[String]) -> Res {
             ("tool", Val),
             ("model", Val),
             ("effort", Val),
+            ("yolo", Bool),
             ("profile", Val),
             ("env", Val),
             ("group", Val),
@@ -770,6 +780,9 @@ fn spawn(paths: &Paths, usage: &str, rest: &[String]) -> Res {
             p.opt_bool("worktree").map(Value::Bool).unwrap_or(Value::Null),
         ),
     ]);
+    if let Some(yolo) = p.opt_bool("yolo") {
+        params["yolo"] = Value::Bool(yolo);
+    }
     for k in [
         "name",
         "prompt",
@@ -1049,6 +1062,39 @@ fn import(paths: &Paths, usage: &str, rest: &[String]) -> Res {
     params["data"] = data;
     let r = call(paths, "import", params)?;
     println!("{}", r["text"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+/// Stops the running daemon (if any) and starts a fresh one via `ping`.
+fn restart_daemon(paths: &Paths) -> Result<(), Fail> {
+    let lock_path = paths.home.join("daemon.lock");
+    let old_pid: Option<i32> = std::fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&pid| pid > 0);
+    if let Some(pid) = old_pid {
+        // SAFETY: sending SIGTERM to the PID recorded by this home's daemon.lock.
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        if rc == 0 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                // SAFETY: signal 0 only checks whether the process still exists.
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(Fail::Msg(format!("daemon pid {pid} did not stop within 5s")));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    call(paths, "ping", json!({}))?;
+    if old_pid.is_some() {
+        println!("restarted nanduti daemon");
+    } else {
+        println!("started nanduti daemon");
+    }
     Ok(())
 }
 

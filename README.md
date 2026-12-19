@@ -1,7 +1,8 @@
 # nanduti
 
 A Rust rewrite of [agent-manager](https://github.com/YoanWai/agent-manager)
-v0.50.0: a tmux-backed manager for coding-agent sessions (Claude Code, pi).
+v0.50.0: a tmux-backed manager for coding-agent sessions (Claude Code, pi,
+OpenCode, Codex, agy).
 It keeps upstream's command line, MCP tools and session names, so scripts
 and agents written for agent-manager run unchanged.
 
@@ -69,17 +70,18 @@ imported, replaces what is stored.
   lost tmux server, and on an import that names `--terminals`, unless a live
   terminal with that name and group is running. `command` is typed into each
   new shell.
-- `launch`: per tool, extra `args` for the agent's command line and `env`
-  set over the session's environment profile. Every launch, revive and fork
+- `launch`: per tool, a `yolo` boolean, extra `args` for the agent's command
+  line, and `env` set over the session's environment profile. Every launch, revive and fork
   uses them. A session can carry its own: `spawn --args '<words>'
-  --launch-env KEY=value`, `create_session` `args`/`launch_env`, or the `#!`
-  lines of the TUI's first-prompt file. A field given there replaces the
-  tool's whole field (`--args ''` launches with none). Flags nanduti sets
-  itself (`--settings`, `--session-id`, `--model`, …) are refused.
-  Yolo (no permission prompts) is `--dangerously-skip-permissions` for
-  claude; pi has no prompts. For tools nanduti does not launch yet: codex
-  `--dangerously-bypass-approvals-and-sandbox`, agy (Antigravity)
-  `--dangerously-skip-permissions`.
+  --launch-env KEY=value`, `create_session` `args`/`launch_env`, or the `#!` lines (`tool`, `group`,
+  `model`, `effort`, `yolo`, `args`, `env`) of the TUI's first-prompt file.
+  A field given there replaces the tool's whole field (`--args ''` launches with none).
+  Flags nanduti sets itself (`--settings`, `--session-id`, `--model`, …) are
+  refused. Groups can also set a default tool (`create-group --tool`, `G` in
+  the TUI, or `groups[].tool` in import/export). Yolo (no permission prompts)
+  is `--dangerously-skip-permissions` for claude and agy (Antigravity),
+  `--dangerously-bypass-approvals-and-sandbox` for codex, `--auto` for
+  opencode; pi has no prompts.
 
 ```json
 { "version": 1,
@@ -101,8 +103,8 @@ relaunched.
 
 ## Differences from upstream
 
-- Only the `claude` and `pi` tools; no SSH remotes, self-update or
-  `report_issue`.
+- The `claude`, `pi`, `opencode`, `codex` and `agy` tools; no SSH remotes,
+  self-update or `report_issue`.
 - `sessions` lists non-archived sessions; `--all` adds archived ones.
 - Two live sessions cannot share a name.
 - `--json` output has sorted keys.

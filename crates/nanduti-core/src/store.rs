@@ -128,6 +128,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE sessions ADD COLUMN agent_pid INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE sessions ADD COLUMN launch_options TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE groups ADD COLUMN tool TEXT NOT NULL DEFAULT ''",
 ];
 
 /// Unix nanoseconds, as agent-manager stores times.
@@ -252,6 +253,7 @@ pub struct Group {
     pub worktree: String,
     pub base: String,
     pub environment: String,
+    pub tool: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -580,7 +582,7 @@ impl Store {
 
     pub fn groups(&self) -> rusqlite::Result<Vec<Group>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT name, sort_order, path, archived, worktree, base, environment FROM groups ORDER BY sort_order, name",
+            "SELECT name, sort_order, path, archived, worktree, base, environment, tool FROM groups ORDER BY sort_order, name",
         )?;
         st.query_map([], |r| {
             Ok(Group {
@@ -591,6 +593,7 @@ impl Store {
                 worktree: r.get(4)?,
                 base: r.get(5)?,
                 environment: r.get(6)?,
+                tool: r.get(7)?,
             })
         })?
         .collect()
@@ -625,8 +628,8 @@ impl Store {
     pub fn upsert_group(&self, g: &Group) -> rusqlite::Result<()> {
         self.ensure_group(&g.name)?;
         self.conn.execute(
-            "UPDATE groups SET path = ?2, worktree = ?3, base = ?4, environment = ?5 WHERE name = ?1",
-            params![g.name, g.path, g.worktree, g.base, g.environment],
+            "UPDATE groups SET path = ?2, worktree = ?3, base = ?4, environment = ?5, tool = ?6 WHERE name = ?1",
+            params![g.name, g.path, g.worktree, g.base, g.environment, g.tool],
         )?;
         Ok(())
     }

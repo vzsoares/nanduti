@@ -317,6 +317,10 @@
       "null",
       "boolean"
      ]
+    },
+    "yolo": {
+     "description": "true enables the chosen CLI's unrestricted mode for this new session (Codex: bypasses approvals and filesystem sandbox); false disables it",
+     "type": "boolean"
     }
    },
    "type": "object"

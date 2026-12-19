@@ -38,6 +38,7 @@ pub fn sh_quote(s: &str) -> String {
 pub struct Tool {
     pub name: &'static str,
     pub command: &'static str,
+    pub prompt_flag: &'static str,
     pub session_id_flag: &'static str,
     pub resume_by_id: &'static str,
     /// Starts a copy of conversation `{id}`; the new id follows via `session_id_flag`.
@@ -52,6 +53,7 @@ pub struct Tool {
 pub const CLAUDE: Tool = Tool {
     name: "claude",
     command: "claude",
+    prompt_flag: "",
     session_id_flag: "--session-id",
     resume_by_id: "claude --resume {id}",
     fork_by_id: "claude --resume {id} --fork-session",
@@ -64,6 +66,7 @@ pub const CLAUDE: Tool = Tool {
 pub const PI: Tool = Tool {
     name: "pi",
     command: "pi",
+    prompt_flag: "",
     session_id_flag: "--session-id",
     resume_by_id: "pi --session {id}",
     fork_by_id: "pi --fork {id}",
@@ -73,9 +76,49 @@ pub const PI: Tool = Tool {
     default_status: "finished",
 };
 
+pub const OPENCODE: Tool = Tool {
+    name: "opencode",
+    command: "opencode",
+    prompt_flag: "--prompt",
+    session_id_flag: "--session",
+    resume_by_id: "opencode --session {id}",
+    fork_by_id: "",
+    model_flag: "",
+    effort_flag: "",
+    hooks: false,
+    default_status: "finished",
+};
+
+pub const CODEX: Tool = Tool {
+    name: "codex",
+    command: "codex",
+    prompt_flag: "",
+    session_id_flag: "",
+    resume_by_id: "codex resume {id}",
+    fork_by_id: "",
+    model_flag: "--model",
+    effort_flag: "",
+    hooks: false,
+    default_status: "finished",
+};
+
+pub const AGY: Tool = Tool {
+    name: "agy",
+    command: "agy",
+    prompt_flag: "--prompt-interactive",
+    session_id_flag: "",
+    resume_by_id: "agy --conversation {id}",
+    fork_by_id: "",
+    model_flag: "--model",
+    effort_flag: "--effort",
+    hooks: false,
+    default_status: "finished",
+};
+
 pub const TERMINAL: Tool = Tool {
     name: "terminal",
     command: "",
+    prompt_flag: "",
     session_id_flag: "",
     resume_by_id: "",
     fork_by_id: "",
@@ -89,6 +132,9 @@ pub fn tool(name: &str) -> Option<Tool> {
     match name {
         "claude" => Some(CLAUDE),
         "pi" => Some(PI),
+        "opencode" => Some(OPENCODE),
+        "codex" => Some(CODEX),
+        "agy" => Some(AGY),
         "terminal" | "shell" => Some(TERMINAL),
         _ => None,
     }
@@ -252,6 +298,10 @@ pub fn agent_command(files: &Files, plan: &Plan) -> Result<String> {
     } else {
         let mut c = t.command.to_string();
         if !plan.prompt.is_empty() {
+            if !t.prompt_flag.is_empty() {
+                c.push(' ');
+                c.push_str(t.prompt_flag);
+            }
             c.push(' ');
             c.push_str(&sh_quote(&plan.prompt));
         }
@@ -261,10 +311,20 @@ pub fn agent_command(files: &Files, plan: &Plan) -> Result<String> {
         c
     };
     if !plan.model.is_empty() {
+        if t.model_flag.is_empty() {
+            anyhow::bail!("{} does not accept --model on launch", t.name);
+        }
         cmd.push_str(&format!(" {} {}", t.model_flag, sh_quote(&plan.model)));
     }
     if !plan.effort.is_empty() {
-        cmd.push_str(&format!(" {} {}", t.effort_flag, sh_quote(&plan.effort)));
+        if t.name == "codex" {
+            let val = serde_json::to_string(&plan.effort)?;
+            cmd.push_str(&format!(" -c {}", sh_quote(&format!("model_reasoning_effort={val}"))));
+        } else if t.effort_flag.is_empty() {
+            anyhow::bail!("{} does not accept effort on launch", t.name);
+        } else {
+            cmd.push_str(&format!(" {} {}", t.effort_flag, sh_quote(&plan.effort)));
+        }
     }
     if t.name == "claude" {
         write_if_changed(&files.mcp_file(), files.mcp_json().to_string().as_bytes())?;
@@ -373,6 +433,8 @@ pub fn valid_env_key(k: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct LaunchOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yolo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
@@ -380,23 +442,28 @@ pub struct LaunchOptions {
 
 impl LaunchOptions {
     pub fn is_empty(&self) -> bool {
-        self.args.is_none() && self.env.is_none()
+        self.yolo.is_none() && self.args.is_none() && self.env.is_none()
     }
 
     /// The options in effect: each field of `self` over the same field of `defaults`.
-    pub fn over(&self, defaults: &LaunchOptions) -> (Vec<String>, BTreeMap<String, String>) {
+    pub fn over(&self, defaults: &LaunchOptions) -> (Vec<String>, BTreeMap<String, String>, bool) {
         (
             self.args.clone().or_else(|| defaults.args.clone()).unwrap_or_default(),
             self.env.clone().or_else(|| defaults.env.clone()).unwrap_or_default(),
+            self.yolo.or(defaults.yolo).unwrap_or(false),
         )
     }
 
     /// Refuses flags nanduti sets itself, control characters and bad env names.
     pub fn check(&self, t: &Tool) -> std::result::Result<(), String> {
-        let mut managed = vec![t.session_id_flag, t.model_flag, t.effort_flag];
+        let mut managed = vec![t.prompt_flag, t.session_id_flag, t.model_flag, t.effort_flag];
+        managed.push(yolo_flag(t));
         match t.name {
             "claude" => managed.extend(["--settings", "--mcp-config", "--resume", "-r", "--fork-session"]),
             "pi" => managed.extend(["--session", "--fork", "-e", "--extension"]),
+            "opencode" => managed.extend(["--session", "-s", "--prompt"]),
+            "codex" => managed.extend(["--model", "-m"]),
+            "agy" => managed.extend(["--conversation", "-r", "--resume", "--prompt-interactive", "-i"]),
             _ => {}
         }
         for a in self.args.iter().flatten() {
@@ -420,6 +487,15 @@ impl LaunchOptions {
             }
         }
         Ok(())
+    }
+}
+
+pub fn yolo_flag(t: &Tool) -> &'static str {
+    match t.name {
+        "claude" | "agy" => "--dangerously-skip-permissions",
+        "codex" => "--dangerously-bypass-approvals-and-sandbox",
+        "opencode" => "--auto",
+        _ => "",
     }
 }
 
@@ -559,34 +635,105 @@ mod tests {
     #[test]
     fn launch_options_override_whole_fields_and_refuse_managed_flags() {
         let defaults = LaunchOptions {
+            yolo: Some(true),
             args: Some(vec!["--yolo".into()]),
             env: Some(BTreeMap::from([("A".into(), "1".into())])),
         };
         assert_eq!(
             LaunchOptions::default().over(&defaults),
-            (vec!["--yolo".into()], BTreeMap::from([("A".into(), "1".into())]))
+            (vec!["--yolo".into()], BTreeMap::from([("A".into(), "1".into())]), true)
         );
         let own = LaunchOptions {
+            yolo: Some(false),
             args: Some(vec![]),
             env: None,
         };
         assert_eq!(
             own.over(&defaults),
-            (vec![], BTreeMap::from([("A".into(), "1".into())]))
+            (vec![], BTreeMap::from([("A".into(), "1".into())]), false)
         );
         let bad = |args: &[&str]| LaunchOptions {
+            yolo: None,
             args: Some(args.iter().map(|a| a.to_string()).collect()),
             env: None,
         };
-        assert!(bad(&["--dangerously-skip-permissions"]).check(&CLAUDE).is_ok());
+        assert!(bad(&["--dangerously-skip-permissions"]).check(&CLAUDE).is_err());
         assert!(bad(&["--settings=x"]).check(&CLAUDE).is_err());
         assert!(bad(&["--session-id", "x"]).check(&CLAUDE).is_err());
         assert!(bad(&["-e", "x"]).check(&PI).is_err());
         assert!(bad(&["a\nb"]).check(&CLAUDE).is_err());
         let env = LaunchOptions {
+            yolo: None,
             args: None,
             env: Some(BTreeMap::from([("AGENT_MANAGER_SESSION_ID".into(), "x".into())])),
         };
         assert!(env.check(&CLAUDE).is_err());
+    }
+
+    #[test]
+    fn opencode_codex_and_agy_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files {
+            hooks_dir: dir.path(),
+            exe: Path::new("/bin/nanduti"),
+        };
+        let plan = |t: Tool, prompt: &str, model: &str, effort: &str, resume: bool| Plan {
+            fork_from: String::new(),
+            id: "x".into(),
+            tool: t,
+            prompt: prompt.into(),
+            conversation: "c1".into(),
+            resume,
+            model: model.into(),
+            effort: effort.into(),
+            launch: 1,
+        };
+        assert_eq!(
+            agent_command(&files, &plan(OPENCODE, "hi", "", "", false)).unwrap(),
+            "opencode --prompt 'hi' --session c1"
+        );
+        assert_eq!(
+            agent_command(&files, &plan(OPENCODE, "", "", "", true)).unwrap(),
+            "opencode --session 'c1'"
+        );
+        assert!(agent_command(&files, &plan(OPENCODE, "", "m", "", false)).is_err());
+        assert!(agent_command(&files, &plan(OPENCODE, "", "", "high", false)).is_err());
+        assert!(agent_command(&files, &plan(OPENCODE, "", "", "", false)).is_ok());
+
+        assert_eq!(
+            agent_command(&files, &plan(CODEX, "hi", "gpt-5", "high", false)).unwrap(),
+            "codex 'hi' --model 'gpt-5' -c 'model_reasoning_effort=\"high\"'"
+        );
+        assert_eq!(
+            agent_command(&files, &plan(CODEX, "", "", "", true)).unwrap(),
+            "codex resume 'c1'"
+        );
+
+        assert_eq!(
+            agent_command(&files, &plan(AGY, "hi", "gemini", "medium", false)).unwrap(),
+            "agy --prompt-interactive 'hi' --model 'gemini' --effort 'medium'"
+        );
+        assert_eq!(
+            agent_command(&files, &plan(AGY, "", "", "", true)).unwrap(),
+            "agy --conversation 'c1'"
+        );
+
+        let bad = |args: &[&str]| LaunchOptions {
+            yolo: None,
+            args: Some(args.iter().map(|a| a.to_string()).collect()),
+            env: None,
+        };
+        assert!(bad(&["--prompt", "x"]).check(&OPENCODE).is_err());
+        assert!(bad(&["--auto"]).check(&OPENCODE).is_err());
+        assert!(bad(&["-m", "x"]).check(&CODEX).is_err());
+        assert!(
+            bad(&["--dangerously-bypass-approvals-and-sandbox"])
+                .check(&CODEX)
+                .is_err()
+        );
+        assert_eq!(yolo_flag(&CODEX), "--dangerously-bypass-approvals-and-sandbox");
+        assert_eq!(yolo_flag(&PI), "");
+        assert!(bad(&["-i", "x"]).check(&AGY).is_err());
+        assert!(bad(&["--dangerously-skip-permissions"]).check(&AGY).is_err());
     }
 }

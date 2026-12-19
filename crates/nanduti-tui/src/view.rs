@@ -15,9 +15,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("enter / A", "attach (ctrl+q detaches) · fold a group"),
     ("→/l ←/h", "step into / out of a group"),
     ("K J / shift+↑↓", "reorder"),
-    ("n", "new session (prompt in $EDITOR)"),
+    ("n", "new session (prompt & options in $EDITOR)"),
     ("T", "new terminal"),
     ("g", "new group"),
+    ("G", "set a group's default tool"),
     ("f", "fork the conversation"),
     ("space", "quick prompt"),
     ("ctrl+r", "review the diff in nvim, comments go to the agent"),
@@ -466,10 +467,16 @@ fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
                 Line::styled(path.clone(), Style::default().add_modifier(Modifier::BOLD)),
                 Line::raw(format!("{count} session(s)")),
             ];
-            if let Some(g) = app.snap.groups.iter().find(|g| &g.path == path)
-                && !g.directory.is_empty()
-            {
-                lines.push(Line::styled(g.directory.clone(), Style::default().fg(Color::DarkGray)));
+            if let Some(g) = app.snap.groups.iter().find(|g| &g.path == path) {
+                if !g.tool.is_empty() {
+                    lines.push(Line::styled(
+                        format!("tool: {}", g.tool),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                }
+                if !g.directory.is_empty() {
+                    lines.push(Line::styled(g.directory.clone(), Style::default().fg(Color::DarkGray)));
+                }
             }
             f.render_widget(Paragraph::new(lines), area);
         }

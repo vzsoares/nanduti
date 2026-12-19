@@ -25,7 +25,7 @@ const MAX_SENDER_NAME: usize = 64;
 const RESTING: &[&str] = &["finished", "waiting", "idle", "errored", "dead"];
 const WAIT_DEFAULT: Duration = Duration::from_secs(50);
 const WAIT_MAX: Duration = Duration::from_secs(300);
-pub const AGENT_TOOLS: &[&str] = &["claude", "pi"];
+pub const AGENT_TOOLS: &[&str] = &["claude", "pi", "opencode", "codex", "agy"];
 
 /// Which surface's command names go into error text.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -945,6 +945,8 @@ pub struct SpawnArgs {
     pub resume: String,
     /// A session whose conversation the new one starts as a copy of.
     pub fork: String,
+    /// Enables the selected agent CLI's unrestricted, approval-free mode.
+    pub yolo: Option<bool>,
     /// Replaces the tool's default launch arguments for this session.
     pub args: Option<Vec<String>>,
     /// Replaces the tool's default launch env for this session.
@@ -1043,12 +1045,21 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
     let a: SpawnArgs = params(p)?;
     let caller = ctx.optional(d)?;
     let caller_agent = caller.as_ref().filter(|c| !c.is_terminal());
+    let (group, explicit_group) = match &a.group {
+        Some(g) => (trim_group(g), true),
+        None => (caller.as_ref().map(|c| c.group.clone()).unwrap_or_default(), false),
+    };
     let tool_name = if !a.tool.is_empty() {
         a.tool.clone()
     } else if let Some(c) = caller_agent {
         c.tool.clone()
     } else {
-        default_tool(d)?
+        let from_group = inherit(&d.store(), &group, |g| g.tool.clone())?;
+        if !from_group.is_empty() {
+            from_group
+        } else {
+            default_tool(d)?
+        }
     };
     let tool = launch::tool(&tool_name).ok_or_else(|| {
         RpcError::new(format!(
@@ -1065,6 +1076,7 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
         )));
     }
     let own = LaunchOptions {
+        yolo: a.yolo,
         args: a.args.clone(),
         env: a.launch_env.clone(),
     };
@@ -1075,10 +1087,6 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
         serde_json::to_string(&own).map_err(|e| RpcError::new(e.to_string()))?
     };
     let _spawning = lock(&d.spawn_lock);
-    let (group, explicit_group) = match &a.group {
-        Some(g) => (trim_group(g), true),
-        None => (caller.as_ref().map(|c| c.group.clone()).unwrap_or_default(), false),
-    };
     let (dir, env_name, env_vars, preset_prompt, want_worktree, base) = {
         let st = d.store();
         check_group(&st, ctx, &group)?;
@@ -1308,7 +1316,7 @@ pub fn new_id(d: &Daemon) -> RpcResult<String> {
 }
 
 /// The arguments and env a session's agent launches with: its own options over its tool's defaults.
-pub fn session_launch_options(d: &Daemon, s: &Session) -> RpcResult<(Vec<String>, BTreeMap<String, String>)> {
+pub fn session_launch_options(d: &Daemon, s: &Session) -> RpcResult<(Vec<String>, BTreeMap<String, String>, bool)> {
     let own: LaunchOptions = if s.launch_options.is_empty() {
         LaunchOptions::default()
     } else {
@@ -1357,7 +1365,7 @@ pub fn start_pane(
 ) -> RpcResult<()> {
     let files = d.files();
     let mut command = launch::agent_command(&files, plan)?;
-    let (args, tool_env) = if command.is_empty() {
+    let (args, tool_env, yolo) = if command.is_empty() {
         Default::default()
     } else {
         session_launch_options(d, s)?
@@ -1365,6 +1373,13 @@ pub fn start_pane(
     for a in &args {
         command.push(' ');
         command.push_str(&launch::sh_quote(a));
+    }
+    if yolo {
+        let flag = launch::yolo_flag(&plan.tool);
+        if !flag.is_empty() {
+            command.push(' ');
+            command.push_str(flag);
+        }
     }
     let mut profile = profile.clone();
     profile.extend(tool_env);

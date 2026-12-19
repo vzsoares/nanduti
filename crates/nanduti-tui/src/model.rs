@@ -36,6 +36,7 @@ pub struct Group {
     pub path: String,
     pub directory: String,
     pub archived: bool,
+    pub tool: String,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -280,21 +281,44 @@ pub fn launch_lines(args: &[String], env: &std::collections::BTreeMap<String, St
     (args, env)
 }
 
-/// What the first-prompt file holds: the prompt, then the `#! args:` and
-/// `#! env:` lines when present. Other `#` lines are dropped.
-pub fn parse_prompt_file(text: &str) -> (String, Option<String>, Option<String>) {
-    let (mut args, mut env) = (None, None);
+/// What the first-prompt file holds: the prompt and optional `#!` directive lines.
+/// Other `#` lines are dropped.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PromptFile {
+    pub prompt: String,
+    pub tool: Option<String>,
+    pub group: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub yolo: Option<String>,
+    pub args: Option<String>,
+    pub env: Option<String>,
+}
+
+pub fn parse_prompt_file(text: &str) -> PromptFile {
+    let mut out = PromptFile::default();
     let mut prompt = Vec::new();
     for l in text.lines() {
-        if let Some(v) = l.strip_prefix("#! args:") {
-            args = Some(v.trim().to_string());
+        if let Some(v) = l.strip_prefix("#! tool:") {
+            out.tool = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("#! group:") {
+            out.group = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("#! model:") {
+            out.model = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("#! effort:") {
+            out.effort = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("#! yolo:") {
+            out.yolo = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("#! args:") {
+            out.args = Some(v.trim().to_string());
         } else if let Some(v) = l.strip_prefix("#! env:") {
-            env = Some(v.trim().to_string());
+            out.env = Some(v.trim().to_string());
         } else if !l.starts_with('#') {
             prompt.push(l);
         }
     }
-    (prompt.join("\n").trim().to_string(), args, env)
+    out.prompt = prompt.join("\n").trim().to_string();
+    out
 }
 
 /// Launch options from edited `#!` lines; `None` when the line is missing or
@@ -577,11 +601,17 @@ mod tests {
         let (args, envs) = launch_lines(&["--yolo".into(), "two words".into()], &env);
         assert_eq!(args, "--yolo 'two words'");
         assert_eq!(envs, "K='a b'");
-        let text = format!("do it\n\n# note\n#! args: {args}\n#! env: {envs}\n");
-        let (prompt, a, e) = parse_prompt_file(&text);
-        assert_eq!(prompt, "do it");
-        assert_eq!(launch_args(a.as_deref(), &args), Ok(None));
-        assert_eq!(launch_env(e.as_deref(), &envs), Ok(None));
+        let text = format!(
+            "do it\n\n# note\n#! tool: pi\n#! group: work/api\n#! model: sonnet\n#! effort: high\n#! args: {args}\n#! env: {envs}\n"
+        );
+        let pf = parse_prompt_file(&text);
+        assert_eq!(pf.prompt, "do it");
+        assert_eq!(pf.tool.as_deref(), Some("pi"));
+        assert_eq!(pf.group.as_deref(), Some("work/api"));
+        assert_eq!(pf.model.as_deref(), Some("sonnet"));
+        assert_eq!(pf.effort.as_deref(), Some("high"));
+        assert_eq!(launch_args(pf.args.as_deref(), &args), Ok(None));
+        assert_eq!(launch_env(pf.env.as_deref(), &envs), Ok(None));
         assert_eq!(launch_args(Some(""), &args), Ok(Some(vec![])));
         assert_eq!(
             launch_args(Some("--x 'y z'"), &args),
