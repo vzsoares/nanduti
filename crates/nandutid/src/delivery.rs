@@ -397,7 +397,10 @@ pub fn interrupt(d: &Daemon, id: &str) -> RpcResult<()> {
     let pane = pane_lock(id);
     let _held = lock(&pane);
     let s = d.store().require_session(id)?;
-    if let Some(why) = refusal(&s.tool, &s.status, d.running(id)) {
+    // A dialog's hook write may not have reached the store yet.
+    let dialog = status_mark(d, &s).is_some_and(|(_, raw)| launch::hook_status(&raw) == Some("waiting"));
+    let status = if dialog { "waiting" } else { &s.status };
+    if let Some(why) = refusal(&s.tool, status, d.running(id)) {
         return Err(RpcError::new(format!("session {id} was not interrupted: {why}")));
     }
     let target = Daemon::target(id);
@@ -428,9 +431,12 @@ pub fn interrupt(d: &Daemon, id: &str) -> RpcResult<()> {
             "no Interrupted seen on session {id}; read the session's screen"
         )));
     }
-    // Claude fires no Stop hook on an interrupt.
-    fs::write(d.status_file_for(&s), "idle").map_err(|e| RpcError::new(format!("status file: {e}")))?;
-    d.reconcile(&s);
+    // Claude fires no Stop hook on an interrupt. A newer status stays.
+    let s = d.store().require_session(id)?;
+    if s.status == "working" {
+        fs::write(d.status_file_for(&s), "idle").map_err(|e| RpcError::new(format!("status file: {e}")))?;
+        d.reconcile(&s);
+    }
     Ok(())
 }
 
@@ -765,7 +771,6 @@ mod tests {
         let before = lines(&["  ⎿  Interrupted · What should Claude do instead?", "✻ Working"]);
         let baseline = interrupt_marks(&before);
         assert_eq!(baseline, 1);
-        assert!(interrupt_marks(&before) <= baseline);
         let mut after = before.clone();
         after.push("  ⎿  Interrupted · What should Claude do instead?".into());
         assert!(interrupt_marks(&after) > baseline);
