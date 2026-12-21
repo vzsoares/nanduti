@@ -2567,6 +2567,8 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             out(Value::Null, "")
         }
         "restart" => {
+            let gate = ops::relaunch_lock(&a.id);
+            let _gate = lock(&gate);
             let s = d.store().require_session(&a.id)?;
             if s.archived {
                 return Err(RpcError::new(format!(
@@ -2590,7 +2592,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 agent_session_id: String::new(),
                 ..s
             };
-            ops::revive_session(d, &row)?;
+            ops::revive_locked(d, &row)?;
             d.store().set_field(&row.id, SessionColumn::Name, &row.name)?;
             out(Value::Null, "")
         }

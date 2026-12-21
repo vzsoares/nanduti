@@ -243,7 +243,8 @@ pub fn when_resting<T>(d: &Daemon, id: &str, f: impl FnOnce() -> RpcResult<T>) -
     let _held = lock(&pane);
     let s = d.store().require_session(id)?;
     let head = d.store().head_message(id, now_ns(), DEFAULT_INBOX_LIMITS)?;
-    if let Some(why) = busy(&s.status, head.as_ref()) {
+    let typed = lock(&d.typed).contains_key(id);
+    if let Some(why) = busy(&s.status, head.as_ref(), typed) {
         return Err(RpcError::new(format!(
             "session {} is busy: {why}; try again once it is idle",
             s.name
@@ -252,8 +253,8 @@ pub fn when_resting<T>(d: &Daemon, id: &str, f: impl FnOnce() -> RpcResult<T>) -
     f()
 }
 
-fn busy(status: &str, head: Option<&InboxMessage>) -> Option<String> {
-    if head.is_some_and(|m| m.claimed_at != 0) {
+fn busy(status: &str, head: Option<&InboxMessage>, typed: bool) -> Option<String> {
+    if typed || head.is_some_and(|m| m.claimed_at != 0) {
         return Some("a message is being typed into it or has not been taken yet".into());
     }
     (status != "idle" && status != "finished").then(|| format!("its status is {status}"))
@@ -265,11 +266,12 @@ fn busy_while_working_or_a_message_is_claimed() {
         claimed_at: 1,
         ..Default::default()
     };
-    assert_eq!(busy("idle", None), None);
-    assert_eq!(busy("finished", Some(&InboxMessage::default())), None);
-    assert!(busy("working", None).is_some());
-    assert!(busy("starting", None).is_some());
-    assert!(busy("idle", Some(&claimed)).is_some());
+    assert_eq!(busy("idle", None, false), None);
+    assert_eq!(busy("finished", Some(&InboxMessage::default()), false), None);
+    assert!(busy("working", None, false).is_some());
+    assert!(busy("starting", None, false).is_some());
+    assert!(busy("idle", Some(&claimed), false).is_some());
+    assert!(busy("idle", None, true).is_some());
 }
 
 /// Paste text into the pane and press Enter, serialized per pane.

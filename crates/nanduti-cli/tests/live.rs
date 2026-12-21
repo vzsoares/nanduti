@@ -1748,6 +1748,26 @@ fn only_the_user_changes_yolo() {
 }
 
 #[test]
+fn an_agent_cannot_reach_yolo_through_a_tool_default() {
+    let e = Env::new();
+    let config = json!({ "version": 1, "launch": { "codex": { "yolo": true } } });
+    let o = import_json(&e, &["--launch"], &config);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let (target, conv) = idle_session(&e, "target");
+    let (agent, _) = idle_session(&e, "agent");
+    let o = e.run_as(&agent, &["switch", &target, "--tool", "codex"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("only the user can change YOLO"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let row = e.session(&target);
+    assert_eq!(row["tool"], "claude");
+    assert_eq!(row["agent_session_id"], conv.as_str());
+    assert_eq!(row["running"], true);
+}
+
+#[test]
 fn the_verified_cockpit_changes_yolo() {
     let e = Env::new();
     // The cockpit check reads `zen-inbox watch` off the process table; bash

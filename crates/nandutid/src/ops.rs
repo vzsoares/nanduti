@@ -444,7 +444,7 @@ fn require_user(d: &Daemon, peer: Option<i32>) -> RpcResult<()> {
 }
 
 /// Held across a relaunch so switch and revive never both start a pane.
-fn relaunch_lock(id: &str) -> Arc<Mutex<()>> {
+pub(crate) fn relaunch_lock(id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     Arc::clone(
         lock(LOCKS.get_or_init(Default::default))
@@ -1673,6 +1673,11 @@ pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {
             s.name
         )));
     }
+    revive_locked(d, s)
+}
+
+/// Revive with the session's relaunch lock already held.
+pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
     if s.archived {
         return Err(RpcError::new(format!(
             "session {} is archived; restore it before reviving",
@@ -1831,7 +1836,20 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     } else {
         serde_json::to_string(&own).map_err(|e| RpcError::new(e.to_string()))?
     };
-    ops_more::launch_defaults(&d.store())?;
+    let defaults = ops_more::launch_defaults(&d.store())?;
+    // A tool change drops the session's own yolo, so a tool default can turn it on.
+    if a.yolo.is_none() && changed_tool {
+        let yolo_on = |t: &launch::Tool, own: Option<bool>| {
+            !launch::yolo_flag(t).is_empty()
+                && own
+                    .or_else(|| defaults.get(t.name).and_then(|o| o.yolo))
+                    .unwrap_or(false)
+        };
+        let before = launch::tool(&row.tool).is_some_and(|t| yolo_on(&t, own_options(&row).ok().and_then(|o| o.yolo)));
+        if yolo_on(&tool, own.yolo) && !before {
+            require_user(d, ctx.peer)?;
+        }
+    }
     if a.expect_conversation.is_some() {
         delivery::when_resting(d, &row.id, || kill_session(d, &row))?;
     } else if d.running(&row.id) {
