@@ -14,7 +14,7 @@ use nanduti_core::store::{DEFAULT_INBOX_LIMITS, InboxMessage, Session, SessionCo
 use serde_json::json;
 
 use crate::ops::{self, Ctx, go_quote, rand_hex};
-use crate::{Daemon, lock, permission};
+use crate::{Daemon, Kick, lock, permission};
 
 const CLAIM_GRACE: Duration = Duration::from_secs(30);
 const ECHO_WAIT: Duration = Duration::from_secs(1);
@@ -44,8 +44,12 @@ pub fn try_deliver(d: &Arc<Daemon>, id: &str) {
     let d2 = Arc::clone(d);
     let owned = id.to_string();
     let spawned = thread::Builder::new().name("deliver".into()).spawn(move || {
-        deliver_head(&d2, &owned);
+        let typed = deliver_head(&d2, &owned);
         lock(&d2.delivering).remove(&owned);
+        // Kicks that arrived while the slot was taken were ignored.
+        if typed {
+            d2.kick(Kick::Deliver(owned));
+        }
     });
     if spawned.is_err() {
         lock(&d.delivering).remove(id);
@@ -150,17 +154,20 @@ pub fn draft_at(lines: &[String], cx: usize, cy: usize) -> bool {
     cx > prefix
 }
 
-fn deliver_head(d: &Arc<Daemon>, id: &str) {
-    let Ok(Some(s)) = d.store().session(id) else { return };
+/// Whether this call typed a message in.
+fn deliver_head(d: &Arc<Daemon>, id: &str) -> bool {
+    let Ok(Some(s)) = d.store().session(id) else {
+        return false;
+    };
     if s.archived || s.is_terminal() || !d.running(id) {
-        return;
+        return false;
     }
     let now = now_ns();
     let Ok(Some(head)) = d.store().head_message(id, now, DEFAULT_INBOX_LIMITS) else {
-        return;
+        return false;
     };
     if head.submitted_at != 0 {
-        return;
+        return false;
     }
     if head.claimed_at != 0 {
         // Typing was cut off (a daemon stop mid-paste): it may be in the
@@ -173,20 +180,22 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
                 head.sender_name
             );
         }
-        return;
+        return false;
     }
     if !(s.status == "idle" || s.status == "finished") || !d.agent_alive(&s) || composer_has_draft(d, &s) {
-        return;
+        return false;
     }
     let pane = pane_lock(id);
     let _held = lock(&pane);
     // Re-read: status may have moved while waiting for the pane.
-    let Ok(Some(s)) = d.store().session(id) else { return };
+    let Ok(Some(s)) = d.store().session(id) else {
+        return false;
+    };
     if !(s.status == "idle" || s.status == "finished") || permission::ensure_clear(d, &s).is_err() {
-        return;
+        return false;
     }
     if !d.store().claim_message(head.id, now_ns()).unwrap_or(false) {
-        return;
+        return false;
     }
     let sender = if head.sender_id.is_empty() {
         None
@@ -238,6 +247,7 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
     if typed && s.tool == "claude" {
         unstick_paste(d, &s, before);
     }
+    typed
 }
 
 /// Press Enter once if Claude left the typed message in its composer as a
