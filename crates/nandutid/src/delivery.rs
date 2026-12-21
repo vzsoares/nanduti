@@ -20,6 +20,8 @@ const CLAIM_GRACE: Duration = Duration::from_secs(30);
 const ECHO_WAIT: Duration = Duration::from_secs(1);
 const ECHO_POLL: Duration = Duration::from_millis(25);
 const PASTE_SETTLE: Duration = Duration::from_millis(100);
+const STUCK_WINDOW: Duration = Duration::from_secs(5);
+const STUCK_POLL: Duration = Duration::from_millis(500);
 const FENCE_PREFIX: &str = "----CROSS-SESSION-MESSAGE-";
 
 static PASTE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -198,6 +200,7 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
     let result = paste_locked(d, id, &text);
     let st = d.store();
     let tool = launch::tool(&s.tool);
+    let typed = result.is_ok();
     match result {
         Ok(()) => {
             if tool.is_some_and(|t| t.hooks) {
@@ -232,6 +235,88 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
     }
     d.changed(id);
     d.emit(json!({ "event": "message", "id": head.id, "session": id }));
+    if typed && s.tool == "claude" {
+        unstick_paste(d, &s, before);
+    }
+}
+
+/// Press Enter once if Claude left the typed message in its composer as a
+/// paste placeholder. The caller holds the pane lock.
+fn unstick_paste(d: &Daemon, s: &Session, before: u64) {
+    let target = Daemon::target(&s.id);
+    let start = Instant::now();
+    let mut streak = 0;
+    while start.elapsed() < STUCK_WINDOW {
+        if prompt_count(d, s) > before {
+            return;
+        }
+        thread::sleep(STUCK_POLL);
+        let Ok(lines) = d.tmux(&["capture-pane", "-p", "-t", &target]) else {
+            return;
+        };
+        match paste_step(&mut streak, prompt_count(d, s) > before, stuck_paste(&lines)) {
+            Step::Wait => {}
+            Step::Press => {
+                let _ = d.tmux(&["send-keys", "-t", &target, "Enter"]);
+                return;
+            }
+            Step::Stop => return,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Wait,
+    Press,
+    Stop,
+}
+
+fn paste_step(streak: &mut u32, taken: bool, stuck: bool) -> Step {
+    if taken {
+        return Step::Stop;
+    }
+    *streak = if stuck { *streak + 1 } else { 0 };
+    if *streak >= 2 { Step::Press } else { Step::Wait }
+}
+
+/// The composer, framed by `─` rules, holds only unsent paste placeholders.
+fn stuck_paste(lines: &[String]) -> bool {
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|l| l.replace('\u{a0}', " ").trim_end().to_string())
+        .collect();
+    let rule = |l: Option<&String>| l.is_some_and(|l| l.trim().chars().all(|c| c == '─'));
+    let filled = |l: &&String| !l.is_empty();
+    lines.iter().enumerate().any(|(i, l)| {
+        placeholders(l) && rule(lines[..i].iter().rev().find(filled)) && rule(lines[i + 1..].iter().find(filled))
+    })
+}
+
+fn placeholders(line: &str) -> bool {
+    fn number(s: &str) -> Option<&str> {
+        let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        (rest.len() < s.len()).then_some(rest)
+    }
+    fn one(s: &str) -> Option<&str> {
+        let rest = number(s.strip_prefix("[Pasted text #")?)?;
+        match rest.strip_prefix(" +") {
+            Some(count) => number(count)?.strip_prefix(" lines]"),
+            None => rest.strip_prefix(']'),
+        }
+    }
+    let Some(mut rest) = line.strip_prefix("❯ ") else {
+        return false;
+    };
+    loop {
+        let Some(after) = one(rest) else {
+            return false;
+        };
+        if after.is_empty() {
+            return true;
+        }
+        rest = after.strip_prefix(' ').unwrap_or(after);
+    }
 }
 
 /// The status file's mtime and content, to tell a new write from a repeat
@@ -550,6 +635,48 @@ mod tests {
         );
         assert!(remote.contains("Message from a sender on another of the user's machines: \"fix login\""));
         assert!(remote.ends_with("so do not try to send one."));
+    }
+
+    #[test]
+    fn lone_paste_placeholders_are_stuck() {
+        for composer in [
+            "❯ [Pasted text #1 +12 lines]",
+            "❯ [Pasted text #1 +12 lines] [Pasted text #2 +3 lines]",
+            "❯ [Pasted text #7]",
+            "❯\u{a0}[Pasted text #1 +2 lines]   ",
+        ] {
+            assert!(
+                stuck_paste(&lines(&["out", "───", "", composer, "", "───"])),
+                "{composer}"
+            );
+        }
+    }
+
+    #[test]
+    fn anything_else_is_not_stuck() {
+        for screen in [
+            &["───", "❯ hi [Pasted text #1]", "───"][..],
+            &["───", "❯ [Pasted text #1] and more", "───"],
+            &["❯ [Pasted text #1 +2 lines]", "output"],
+            &["───", "❯ [Pasted text #1]", "output"],
+            &["───", "❯ [Pasted text #1]"],
+            &["───", "❯ ", "───"],
+            &["───", "❯ [Pasted text #]", "───"],
+        ] {
+            assert!(!stuck_paste(&lines(screen)), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn enter_is_pressed_after_two_stuck_captures_only() {
+        let mut streak = 0;
+        assert_eq!(paste_step(&mut streak, false, true), Step::Wait);
+        assert_eq!(paste_step(&mut streak, false, true), Step::Press);
+        let mut streak = 0;
+        assert_eq!(paste_step(&mut streak, false, true), Step::Wait);
+        assert_eq!(paste_step(&mut streak, false, false), Step::Wait);
+        assert_eq!(paste_step(&mut streak, false, true), Step::Wait);
+        assert_eq!(paste_step(&mut streak, true, true), Step::Stop);
     }
 
     #[test]
