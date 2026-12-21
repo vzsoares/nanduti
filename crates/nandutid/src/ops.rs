@@ -599,27 +599,7 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     }
     let (sender_id, sender_name) = match &a.from {
         Some(from) => {
-            if let Some(me) = ctx.optional(d)? {
-                return Err(RpcError::new(format!(
-                    "a sender name is for a caller with no session on this machine; this runs as session {}, which is the sender",
-                    me.id
-                )));
-            }
-            if from.is_empty() {
-                return Err(RpcError::new("sender name is empty"));
-            }
-            if from.len() > MAX_SENDER_NAME {
-                return Err(RpcError::new(format!(
-                    "sender name is {} bytes, over the {MAX_SENDER_NAME} byte limit",
-                    from.len()
-                )));
-            }
-            if from.chars().any(char::is_control) {
-                return Err(RpcError::new(format!(
-                    "sender name {} holds a control character",
-                    go_quote(from)
-                )));
-            }
+            outside_sender(d, ctx, from)?;
             (String::new(), from.clone())
         }
         None => {
@@ -664,6 +644,71 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         json!({ "message_id": id, "queue_position": pos, "manager_awake": awake }),
         text,
     )
+}
+
+/// `--from` is only for a caller with no session, under a usable name.
+fn outside_sender(d: &Daemon, ctx: &Ctx, from: &str) -> RpcResult<()> {
+    if let Some(me) = ctx.optional(d)? {
+        return Err(RpcError::new(format!(
+            "a sender name is for a caller with no session on this machine; this runs as session {}, which is the sender",
+            me.id
+        )));
+    }
+    match bad_sender_name(from) {
+        Some(why) => Err(RpcError::new(why)),
+        None => Ok(()),
+    }
+}
+
+fn bad_sender_name(from: &str) -> Option<String> {
+    if from.is_empty() {
+        Some("sender name is empty".into())
+    } else if from.len() > MAX_SENDER_NAME {
+        Some(format!(
+            "sender name is {} bytes, over the {MAX_SENDER_NAME} byte limit",
+            from.len()
+        ))
+    } else if from.chars().any(char::is_control) {
+        Some(format!("sender name {} holds a control character", go_quote(from)))
+    } else {
+        None
+    }
+}
+
+/// An outside sender's name reaches only messages no session sent.
+fn sent_by(m: &InboxMessage, me: Option<&str>, from: Option<&str>) -> bool {
+    match from {
+        Some(name) => m.sender_id.is_empty() && m.sender_name == name,
+        None => me.is_some_and(|me| m.sender_id == me),
+    }
+}
+
+#[test]
+fn a_message_is_visible_to_its_sender_only() {
+    let by_session = InboxMessage {
+        sender_id: "a1".into(),
+        sender_name: "zenha".into(),
+        ..Default::default()
+    };
+    let outside = InboxMessage {
+        sender_name: "zenha".into(),
+        ..Default::default()
+    };
+    assert!(sent_by(&by_session, Some("a1"), None));
+    assert!(!sent_by(&by_session, Some("b2"), None));
+    assert!(sent_by(&outside, None, Some("zenha")));
+    assert!(!sent_by(&outside, None, Some("zen-inbox")));
+    assert!(!sent_by(&by_session, None, Some("zenha")));
+    assert!(!sent_by(&outside, Some("a1"), None));
+    assert!(!sent_by(&outside, None, None));
+}
+
+#[test]
+fn sender_names_are_checked() {
+    assert_eq!(bad_sender_name("zen-inbox"), None);
+    assert!(bad_sender_name("").is_some());
+    assert!(bad_sender_name(&"x".repeat(MAX_SENDER_NAME + 1)).is_some());
+    assert!(bad_sender_name("a\nb").is_some());
 }
 
 /// Something can take a message: a pane with a live or still-launching agent.
@@ -983,6 +1028,7 @@ fn awaits_delivery(d: &Daemon, caller: &str, s: &Session) -> bool {
 #[serde(default)]
 struct StatusArgs {
     message_id: Value,
+    from: Option<String>,
 }
 
 fn message_id(p: &Value) -> RpcResult<i64> {
@@ -1005,23 +1051,21 @@ fn message_id(p: &Value) -> RpcResult<i64> {
     })
 }
 
-fn own_message(d: &Daemon, id: i64, sender_id: &str) -> RpcResult<InboxMessage> {
-    d.store()
-        .message(id)?
-        .filter(|m| m.sender_id == sender_id)
-        .ok_or_else(|| {
-            RpcError::new(format!(
-                "message {id} was not sent by this session, or has aged out of the log"
-            ))
-        })
+fn own_message(d: &Daemon, id: i64, me: Option<&str>, from: Option<&str>) -> RpcResult<InboxMessage> {
+    d.store().message(id)?.filter(|m| sent_by(m, me, from)).ok_or_else(|| {
+        let who = from.map_or_else(|| "this session".to_string(), go_quote);
+        RpcError::new(format!(
+            "message {id} was not sent by {who}, or has aged out of the log"
+        ))
+    })
 }
 
 fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
     let me = ctx.require(d)?;
-    let sid = own_message(d, id, &me.id)?.session_id;
+    let sid = own_message(d, id, Some(&me.id), None)?.session_id;
     if !d.store().cancel_message(id, &me.id)? {
-        let m = own_message(d, id, &me.id)?;
+        let m = own_message(d, id, Some(&me.id), None)?;
         let state = if m.delivered_at == 0 {
             String::new()
         } else {
@@ -1041,8 +1085,15 @@ fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
 
 fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
-    let me = ctx.require(d)?;
-    let m = own_message(d, id, &me.id)?;
+    let from = params::<StatusArgs>(p)?.from;
+    let me = match &from {
+        Some(from) => {
+            outside_sender(d, ctx, from)?;
+            None
+        }
+        None => Some(ctx.require(d)?.id),
+    };
+    let m = own_message(d, id, me.as_deref(), from.as_deref())?;
     let mut state = m.status().to_string();
     let mut reason = match state.as_str() {
         "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away, or could not press Enter or finish typing it. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
@@ -1057,8 +1108,9 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
             state = "held".into();
             reason = held;
         } else if d.store().paced(&m, now_ns(), DEFAULT_INBOX_LIMITS)? {
+            let who = if from.is_some() { "sender" } else { "session" };
             reason = format!(
-                "session {} took {} messages from this session in the last minute, so this one waits and is typed in once that rate allows",
+                "session {} took {} messages from this {who} in the last minute, so this one waits and is typed in once that rate allows",
                 m.session_id, DEFAULT_INBOX_LIMITS.rate_cap
             );
         }

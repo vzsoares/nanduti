@@ -121,6 +121,8 @@ relaunched.
   refused: the rest are typed in as the rate allows, and `message-status`
   gives their `queue_position`. One sender may hold ten undelivered
   messages in a recipient's queue (twenty in all).
+- `message-status <id> --from <name>` reports a message queued with
+  `send --from <name>` to a caller with no session.
 - `cancel-message` (`cancel_message`) withdraws your own message while it is
   still queued or held.
 - A message may be 64 KiB (upstream: 8000 bytes). `limits --json` reports

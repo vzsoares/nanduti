@@ -70,7 +70,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             ),
             cmd(
                 "message-status",
-                "message-status <message-id> [--json]",
+                "message-status <message-id> [--from <name>] [--json]",
                 "where a message you sent stands",
             ),
             cmd(
@@ -596,7 +596,12 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
             run(paths, &p, "send", params)
         }
         "message-status" | "cancel-message" => {
-            let p = parse(usage, rest, &[J], 1, 1)?;
+            let flags: &[(&str, Kind)] = if name == "message-status" {
+                &[("from", Val), J]
+            } else {
+                &[J]
+            };
+            let p = parse(usage, rest, flags, 1, 1)?;
             let raw = &p.operands[0];
             let id: i64 = raw.parse().map_err(|_| {
                 Fail::Msg(format!(
@@ -604,7 +609,8 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                     flags::quote(raw)
                 ))
             })?;
-            run(paths, &p, name, json!({ "message_id": id }))
+            let params = obj(&[("message_id", json!(id)), ("from", opt(p.opt_str("from")))]);
+            run(paths, &p, name, params)
         }
         "read" => {
             let p = parse(usage, rest, &[("styled", Bool), J], 1, 1)?;
