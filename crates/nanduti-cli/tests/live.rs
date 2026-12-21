@@ -585,7 +585,7 @@ fn over_rate_sends_queue_and_wait() {
         st["reason"].as_str().unwrap_or("").contains("once that rate allows"),
         "{st}"
     );
-    fits_released_message_status_schema(&st);
+    fits_message_status_schema(&st);
     let text = |id: i64| {
         let o = e.run_as(&sender, &["message-status", &id.to_string()]);
         String::from_utf8_lossy(&o.stdout).into_owned()
@@ -594,10 +594,16 @@ fn over_rate_sends_queue_and_wait() {
     assert!(text(ids[6]).contains("is queued at position 2"), "{}", text(ids[6]));
 }
 
-/// Sessions started before an install keep the released message_status
-/// outputSchema (closed), so the daemon must not add fields to it.
-fn fits_released_message_status_schema(v: &Value) {
-    const RELEASED: [&str; 6] = ["body", "delivered_at", "message_id", "reason", "session_id", "state"];
+fn fits_message_status_schema(v: &Value) {
+    const LISTED: [&str; 7] = [
+        "body",
+        "delivered_at",
+        "message_id",
+        "queue_position",
+        "reason",
+        "session_id",
+        "state",
+    ];
     let tools: Value = serde_json::from_str(include_str!("../../nanduti-mcp/src/tools-onrequest.json")).expect("tools");
     let schema = tools
         .as_array()
@@ -611,10 +617,10 @@ fn fits_released_message_status_schema(v: &Value) {
         .map(String::as_str)
         .collect();
     listed.sort_unstable();
-    assert_eq!(listed, RELEASED, "message_status outputSchema changed");
+    assert_eq!(listed, LISTED, "message_status outputSchema changed");
     assert_eq!(schema["additionalProperties"], false);
     for k in v.as_object().expect("object").keys() {
-        assert!(RELEASED.contains(&k.as_str()), "{k} is not in the released schema: {v}");
+        assert!(LISTED.contains(&k.as_str()), "{k} is not in the schema: {v}");
     }
 }
 
@@ -637,7 +643,7 @@ fn unconfirmed_claim_reads_unsubmitted_not_dropped() {
     };
     assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, id)["state"]
         == "unsubmitted"));
-    fits_released_message_status_schema(&e.status_of(&sender, id));
+    fits_message_status_schema(&e.status_of(&sender, id));
 }
 
 #[test]

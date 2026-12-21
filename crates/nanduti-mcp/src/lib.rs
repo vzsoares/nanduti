@@ -333,6 +333,25 @@ mod tests {
     }
 
     #[test]
+    fn message_status_keeps_queue_position() {
+        for file in [TOOLS_ON_REQUEST, TOOLS_PROACTIVE] {
+            let tools: Value = serde_json::from_str(file).expect("tools json");
+            let schema = tools
+                .as_array()
+                .expect("array")
+                .iter()
+                .find(|t| t["name"] == "message_status")
+                .map(|t| t["outputSchema"].clone())
+                .expect("message_status");
+            let v = fit_schema(
+                &schema,
+                json!({ "message_id": 1, "state": "queued", "queue_position": 2 }),
+            );
+            assert_eq!(v["queue_position"], 2);
+        }
+    }
+
+    #[test]
     fn initialize_echoes_legacy_versions() {
         let dir = std::env::temp_dir().join(format!("nanduti-mcp-test-{}", std::process::id()));
         let mut s = Server {
