@@ -257,7 +257,8 @@ pub fn when_resting<T>(d: &Daemon, id: &str, f: impl FnOnce() -> RpcResult<T>) -
     let s = d.store().require_session(id)?;
     let head = d.store().head_message(id, now_ns(), DEFAULT_INBOX_LIMITS)?;
     let typed = lock(&d.typed).contains_key(id);
-    if let Some(why) = busy(&s.status, head.as_ref(), typed) {
+    let dialog = permission::pending(d, &s)?;
+    if let Some(why) = busy(&s.status, head.as_ref(), typed, dialog) {
         return Err(RpcError::new(format!(
             "session {} is busy: {why}; try again once it is idle",
             s.name
@@ -266,7 +267,10 @@ pub fn when_resting<T>(d: &Daemon, id: &str, f: impl FnOnce() -> RpcResult<T>) -
     f()
 }
 
-fn busy(status: &str, head: Option<&InboxMessage>, typed: bool) -> Option<String> {
+fn busy(status: &str, head: Option<&InboxMessage>, typed: bool, dialog: bool) -> Option<String> {
+    if dialog {
+        return Some("it is waiting on a permission dialog".into());
+    }
     if typed || head.is_some_and(|m| m.claimed_at != 0) {
         return Some("a message is being typed into it or has not been taken yet".into());
     }
@@ -279,12 +283,13 @@ fn busy_while_working_or_a_message_is_claimed() {
         claimed_at: 1,
         ..Default::default()
     };
-    assert_eq!(busy("idle", None, false), None);
-    assert_eq!(busy("finished", Some(&InboxMessage::default()), false), None);
-    assert!(busy("working", None, false).is_some());
-    assert!(busy("starting", None, false).is_some());
-    assert!(busy("idle", Some(&claimed), false).is_some());
-    assert!(busy("idle", None, true).is_some());
+    assert_eq!(busy("idle", None, false, false), None);
+    assert_eq!(busy("finished", Some(&InboxMessage::default()), false, false), None);
+    assert!(busy("working", None, false, false).is_some());
+    assert!(busy("starting", None, false, false).is_some());
+    assert!(busy("idle", Some(&claimed), false, false).is_some());
+    assert!(busy("idle", None, true, false).is_some());
+    assert!(busy("finished", None, false, true).is_some());
 }
 
 /// Paste text into the pane and press Enter, serialized per pane.
