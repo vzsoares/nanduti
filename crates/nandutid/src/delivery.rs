@@ -44,10 +44,10 @@ pub fn try_deliver(d: &Arc<Daemon>, id: &str) {
     let d2 = Arc::clone(d);
     let owned = id.to_string();
     let spawned = thread::Builder::new().name("deliver".into()).spawn(move || {
-        let typed = deliver_head(&d2, &owned);
+        let recheck = deliver_head(&d2, &owned);
         lock(&d2.delivering).remove(&owned);
         // Kicks that arrived while the slot was taken were ignored.
-        if typed {
+        if recheck {
             d2.kick(Kick::Deliver(owned));
         }
     });
@@ -154,7 +154,7 @@ pub fn draft_at(lines: &[String], cx: usize, cy: usize) -> bool {
     cx > prefix
 }
 
-/// Whether this call typed a message in.
+/// Whether the queue needs another look: the head was typed in or withdrawn.
 fn deliver_head(d: &Arc<Daemon>, id: &str) -> bool {
     let Ok(Some(s)) = d.store().session(id) else {
         return false;
@@ -194,8 +194,11 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) -> bool {
     if !(s.status == "idle" || s.status == "finished") || permission::ensure_clear(d, &s).is_err() {
         return false;
     }
-    if !d.store().claim_message(head.id, now_ns()).unwrap_or(false) {
-        return false;
+    match d.store().claim_message(head.id, now_ns()) {
+        Ok(true) => {}
+        // Cancelled since it was read; the next one is now the head.
+        Ok(false) => return true,
+        Err(_) => return false,
     }
     let sender = if head.sender_id.is_empty() {
         None
