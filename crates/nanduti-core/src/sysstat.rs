@@ -12,7 +12,7 @@ pub struct Host {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
 pub struct Proc {
-    /// Total CPU time in nanoseconds (user + system).
+    /// Total CPU time in nanoseconds, including reaped children.
     pub cpu_ns: u64,
     pub rss: u64,
 }
@@ -195,7 +195,15 @@ fn one(pid: i32) -> Proc {
         return Proc::default();
     }
     let (numer, denom) = timebase();
-    let ticks = info.pti_total_user + info.pti_total_system;
+    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: usage holds the buffer required by RUSAGE_INFO_V2.
+    let r = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, std::ptr::from_mut(&mut usage).cast()) };
+    let child_ticks = if r == 0 {
+        usage.ri_child_user_time + usage.ri_child_system_time
+    } else {
+        0
+    };
+    let ticks = info.pti_total_user + info.pti_total_system + child_ticks;
     Proc {
         cpu_ns: ticks.saturating_mul(numer) / denom.max(1),
         rss: info.pti_resident_size,
@@ -258,7 +266,7 @@ fn one(pid: i32) -> Proc {
     // SAFETY: sysconf has no preconditions.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1).unsigned_abs();
     Proc {
-        cpu_ns: (num(11) + num(12)) * 1_000_000_000 / hz,
+        cpu_ns: (num(11) + num(12) + num(13) + num(14)) * 1_000_000_000 / hz,
         rss: num(21) * page,
     }
 }
@@ -340,6 +348,33 @@ mod tests {
             h.mem_used,
             m.used
         );
+    }
+
+    #[test]
+    fn tree_counts_reaped_children_cpu_time() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "(i=0; while [ $i -lt 200000 ]; do i=$((i + 1)); done); echo ready; read -r _ || :",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn shell");
+        let pid = i32::try_from(child.id()).expect("pid");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        let read = stdout.read_line(&mut line);
+        let cpu_ns = tree(pid).cpu_ns;
+        drop(child.stdin.take());
+        let status = child.wait().expect("wait");
+        assert!(status.success());
+        assert!(read.is_ok());
+        assert_eq!(line.trim(), "ready");
+        assert!(cpu_ns >= 50_000_000, "tree CPU time {cpu_ns} ns");
     }
 
     #[test]
