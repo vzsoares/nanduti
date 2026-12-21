@@ -371,6 +371,88 @@ fn delivery_waits_for_rest_and_types_once() {
 }
 
 #[test]
+fn codex_permission_is_visible_and_blocks_delivery_at_rest() {
+    let e = Env::new();
+    let trigger = e.dir.path().join("permission");
+    let agent_log = e.dir.path().join("agents.log");
+    let sender = e.spawn("sender", "");
+    let target = e.json(&[
+        "spawn",
+        "--name",
+        "codex-target-with-a-long-name",
+        "--tool",
+        "codex",
+        "--launch-env",
+        &format!("FAKE_AGENT_LOG={}", agent_log.display()),
+        "--launch-env",
+        &format!("FAKE_CODEX_PERMISSION={}", trigger.display()),
+    ]);
+    let target = target["id"].as_str().unwrap();
+    assert_eq!(
+        e.wait_status(target, &["finished"], Duration::from_secs(15)),
+        "finished"
+    );
+    let paths = nanduti_core::paths::Paths {
+        home: e.home(),
+        socket_name: "ntest".into(),
+    };
+    let mut client = nanduti_core::rpc::Client::connect(&paths, nanduti_core::rpc::Caller::default()).unwrap();
+    e.start_tui();
+    e.tmux(&["resize-window", "-t", "tui", "-x", "42", "-y", "40"]);
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    for status in ["finished", "idle"] {
+        if status == "idle" {
+            client.call("tui.ack", json!({"id":target})).unwrap();
+        }
+        std::fs::write(&trigger, "").unwrap();
+        assert!(
+            e.until(Duration::from_secs(5), || e.session(target)["permission_pending"]
+                == true)
+        );
+        assert_eq!(e.session(target)["status"], status);
+        assert!(
+            e.until(Duration::from_secs(5), || screen().contains("PERM!")),
+            "{}",
+            screen()
+        );
+        let denied = client.call("tui.type", json!({"id":target,"text":"do not type this"}));
+        assert!(denied.unwrap_err().message.contains("waiting for permission"));
+        let msg = send_as(&e, &sender, target, &format!("queued until dismissal while {status}"))["message_id"]
+            .as_i64()
+            .unwrap();
+        let held = e.status_of(&sender, msg);
+        assert_eq!(held["state"], "held");
+        assert!(held["reason"].as_str().unwrap().contains("sitting on a dialog"));
+        assert!(
+            e.agent_logs()
+                .iter()
+                .all(|entry| entry.get("permission_input").is_none())
+        );
+        std::fs::remove_file(&trigger).unwrap();
+        assert!(
+            e.until(Duration::from_secs(5), || e.session(target)["permission_pending"]
+                == false)
+        );
+        assert!(
+            e.until(Duration::from_secs(5), || !screen().contains("PERM!")),
+            "{}",
+            screen()
+        );
+        assert!(e.until(Duration::from_secs(15), || e.status_of(&sender, msg)["state"]
+            == "delivered"));
+        assert!(
+            e.agent_logs()
+                .iter()
+                .all(|entry| entry.get("permission_input").is_none())
+        );
+        assert_eq!(
+            e.wait_status(target, &["finished"], Duration::from_secs(15)),
+            "finished"
+        );
+    }
+}
+
+#[test]
 fn never_typed_onto_a_permission_prompt() {
     let e = Env::new();
     let sender = e.spawn("sender", "");
@@ -1495,7 +1577,7 @@ fn codex_and_agy_resume_and_report_status_from_the_pane() {
         assert!(e.until(Duration::from_secs(10), || {
             e.agent_logs().iter().filter(|entry| entry["tool"] == tool).count() >= 2
         }));
-        let status = e.wait_status(id, &["finished", "dead"], Duration::from_secs(15));
+        let status = e.wait_status(id, &["finished"], Duration::from_secs(15));
         assert_eq!(
             status,
             "finished",

@@ -14,6 +14,7 @@ pub struct Session {
     pub group: String,
     pub directory: String,
     pub status: String,
+    pub permission_pending: bool,
     pub running: bool,
     pub archived: bool,
     pub branch: String,
@@ -84,13 +85,15 @@ impl Filter {
         match self {
             Filter::All => true,
             Filter::Attention => needs_attention(s),
-            Filter::Working => matches!(s.status.as_str(), "working" | "submitted" | "starting"),
+            Filter::Working => {
+                !s.permission_pending && matches!(s.status.as_str(), "working" | "submitted" | "starting")
+            }
         }
     }
 }
 
 pub fn needs_attention(s: &Session) -> bool {
-    s.status == "waiting" || (s.status == "finished" && !s.acked)
+    s.permission_pending || s.status == "waiting" || (s.status == "finished" && !s.acked)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

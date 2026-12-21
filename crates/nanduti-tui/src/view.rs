@@ -98,6 +98,16 @@ fn row_item<'a>(app: &'a App, row: &'a Row, now: i64) -> ListItem<'a> {
                 Span::styled(format!("{g} "), Style::default().fg(color)),
                 Span::raw(s.name.clone()),
             ];
+            if s.permission_pending {
+                spans = vec![
+                    Span::styled(
+                        "PERM! ",
+                        Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  ".repeat(*depth)),
+                    Span::raw(s.name.clone()),
+                ];
+            }
             if !s.terminal && s.tool != "claude" {
                 spans.push(Span::styled(
                     format!(" {}", s.tool),
@@ -131,7 +141,7 @@ fn header(app: &App) -> Line<'static> {
         .snap
         .sessions
         .iter()
-        .filter(|s| matches!(s.status.as_str(), "working" | "submitted"))
+        .filter(|s| !s.permission_pending && matches!(s.status.as_str(), "working" | "submitted"))
         .count();
     let attention = app.snap.sessions.iter().filter(|s| model::needs_attention(s)).count();
     let mut spans = vec![

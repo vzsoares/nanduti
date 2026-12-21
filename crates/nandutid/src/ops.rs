@@ -241,6 +241,7 @@ pub fn session_json(d: &Daemon, s: &Session, is_self: bool, panes: &HashMap<Stri
         "group": s.group,
         "directory": pane.map(|p| p.path.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| s.cwd.clone()),
         "status": s.status,
+        "permission_pending": d.permission_pending(s),
         "running": pane.is_some(),
         "archived": s.archived,
     });
@@ -256,7 +257,6 @@ pub fn session_json(d: &Daemon, s: &Session, is_self: bool, panes: &HashMap<Stri
         }
     }
     m.insert("self".into(), json!(is_self));
-    let _ = d;
     v
 }
 

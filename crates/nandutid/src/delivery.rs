@@ -14,7 +14,7 @@ use nanduti_core::store::{DEFAULT_INBOX_LIMITS, InboxMessage, Session, SessionCo
 use serde_json::json;
 
 use crate::ops::{self, Ctx, go_quote, rand_hex};
-use crate::{Daemon, lock};
+use crate::{Daemon, lock, permission};
 
 const CLAIM_GRACE: Duration = Duration::from_secs(30);
 const ECHO_WAIT: Duration = Duration::from_secs(1);
@@ -86,7 +86,11 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
             ctx.t("read")
         );
     }
-    if s.status == "waiting" {
+    let permission = match permission::pending(d, &s) {
+        Ok(pending) => pending,
+        Err(_) => return format!("cannot verify session {id} is clear of a Codex permission dialog"),
+    };
+    if s.status == "waiting" || permission {
         return format!(
             "session {id} is sitting on a dialog, and nothing is typed into a session while one is on its screen; read that screen and answer it"
         );
@@ -172,7 +176,7 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
     let _held = lock(&pane);
     // Re-read: status may have moved while waiting for the pane.
     let Ok(Some(s)) = d.store().session(id) else { return };
-    if !(s.status == "idle" || s.status == "finished") {
+    if !(s.status == "idle" || s.status == "finished") || permission::ensure_clear(d, &s).is_err() {
         return;
     }
     if !d.store().claim_message(head.id, now_ns()).unwrap_or(false) {
@@ -294,6 +298,8 @@ impl From<RpcError> for Paste {
 }
 
 fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
+    let s = d.store().require_session(id)?;
+    permission::ensure_clear(d, &s)?;
     let target = Daemon::target(id);
     let opening = opening(text);
     let count = |d: &Daemon| -> Option<usize> {
@@ -314,6 +320,10 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     let loaded = d.tmux(&["load-buffer", "-b", &buf, &file_s]);
     let _ = fs::remove_file(&file);
     loaded?;
+    if let Err(err) = permission::ensure_clear(d, &s) {
+        let _ = d.tmux(&["delete-buffer", "-b", &buf]);
+        return Err(err.into());
+    }
     if let Err(e) = d.tmux(&["paste-buffer", "-p", "-r", "-d", "-b", &buf, "-t", &target]) {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
         return Err(e.into());
@@ -331,6 +341,7 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
         }
         _ => thread::sleep(ECHO_WAIT),
     }
+    permission::ensure_clear(d, &s).map_err(|err| Paste { pasted: true, err })?;
     d.tmux(&["send-keys", "-t", &target, "Enter"])
         .map_err(|err| Paste { pasted: true, err })?;
     Ok(())

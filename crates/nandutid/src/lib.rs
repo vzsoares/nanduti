@@ -7,6 +7,7 @@ mod delivery;
 mod mcp;
 mod ops;
 mod ops_more;
+mod permission;
 mod upstream;
 
 use std::collections::{HashMap, HashSet};
@@ -58,6 +59,7 @@ pub(crate) enum Kick {
 struct Activity {
     hash: u64,
     quiet: u32,
+    permission_pending: bool,
 }
 
 pub struct Daemon {
@@ -452,6 +454,13 @@ impl Daemon {
         let _ = self.store().set_setting("poller_socket", &self.server.socket);
     }
 
+    pub(crate) fn permission_pending(&self, s: &Session) -> bool {
+        s.tool == "codex"
+            && !s.archived
+            && self.running(&s.id)
+            && lock(&self.activity).get(&s.id).is_some_and(|a| a.permission_pending)
+    }
+
     /// Pane-rule status for tools without hooks: output that moves is work,
     /// a quiet pane is the end of a turn.
     fn poll_pane_tools(&self) -> bool {
@@ -468,6 +477,12 @@ impl Daemon {
             .collect();
         for s in &rows {
             if !self.agent_alive(s) {
+                let cleared = lock(&self.activity)
+                    .get_mut(&s.id)
+                    .is_some_and(|a| std::mem::take(&mut a.permission_pending));
+                if cleared {
+                    self.changed(&s.id);
+                }
                 self.reconcile(s);
                 continue;
             }
@@ -478,6 +493,16 @@ impl Daemon {
             let hash = fnv(text.trim_end());
             let mut acts = lock(&self.activity);
             let a = acts.entry(s.id.clone()).or_default();
+            let pending = s.tool == "codex" && permission::codex_prompt(&lines);
+            if a.permission_pending != pending {
+                a.permission_pending = pending;
+                self.changed(&s.id);
+            }
+            if pending {
+                a.hash = hash;
+                a.quiet = 0;
+                continue;
+            }
             if a.hash != hash {
                 a.hash = hash;
                 a.quiet = 0;
