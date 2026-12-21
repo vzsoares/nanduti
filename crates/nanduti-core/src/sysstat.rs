@@ -22,12 +22,12 @@ pub fn host() -> Host {
     // SAFETY: getloadavg writes at most 3 doubles into the buffer.
     let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let (mem_total, mem_used) = memory();
+    let memory = crate::usage::memory();
     Host {
         load1: if n > 0 { load[0] } else { 0.0 },
         cpus,
-        mem_total,
-        mem_used,
+        mem_total: memory.total,
+        mem_used: memory.used,
     }
 }
 
@@ -78,31 +78,6 @@ pub(crate) fn sysctl_u64(name: &str) -> u64 {
     }
     // 32-bit values fill only the low bytes.
     if len == 4 { v & 0xffff_ffff } else { v }
-}
-
-#[cfg(target_os = "macos")]
-fn memory() -> (u64, u64) {
-    let total = sysctl_u64("hw.memsize");
-    let page = sysctl_u64("hw.pagesize").max(1);
-    let free = sysctl_u64("vm.page_free_count") + sysctl_u64("vm.page_speculative_count");
-    (total, total.saturating_sub(free * page))
-}
-
-#[cfg(target_os = "linux")]
-fn memory() -> (u64, u64) {
-    let Ok(s) = std::fs::read_to_string("/proc/meminfo") else {
-        return (0, 0);
-    };
-    let field = |k: &str| -> u64 {
-        s.lines()
-            .find(|l| l.starts_with(k))
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-            * 1024
-    };
-    let total = field("MemTotal:");
-    (total, total.saturating_sub(field("MemAvailable:")))
 }
 
 #[cfg(target_os = "macos")]
@@ -351,6 +326,20 @@ mod tests {
         let h = host();
         assert!(h.cpus >= 1);
         assert!(h.mem_total > 0);
+    }
+
+    #[test]
+    fn host_memory_matches_monitor() {
+        let h = host();
+        let m = crate::usage::memory();
+        assert_eq!(h.mem_total, m.total);
+        assert!(h.mem_used <= h.mem_total);
+        assert!(
+            h.mem_used.abs_diff(m.used) <= m.total / 20,
+            "header used {}, monitor used {}",
+            h.mem_used,
+            m.used
+        );
     }
 
     #[test]
