@@ -1294,14 +1294,9 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
     if want_worktree {
         match git::repo_root(&dir) {
             Ok(root) => {
-                let base = if base.is_empty() {
-                    git::default_base(&root)
-                } else {
-                    base
-                };
-                if d.store().setting("worktree_fetch")?.as_deref() != Some("off") {
-                    git::fetch_base(&root, &base);
-                }
+                let fetch = d.store().setting("worktree_fetch")?.as_deref() != Some("off");
+                let (base, base_warning) = git::spawn_base(&root, &base, fetch);
+                warning = base_warning.unwrap_or_default();
                 let wt_name = if git::sanitize_name(&name).is_empty() {
                     &id
                 } else {

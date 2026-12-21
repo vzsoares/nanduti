@@ -58,17 +58,21 @@ pub fn worktree_path(root: &Path, name: &str) -> PathBuf {
         .join(sanitize_name(name))
 }
 
-/// The base a new worktree starts from: `upstream`, then `origin`, then any
-/// remote's default branch; else local main/master; else HEAD.
-pub fn default_base(root: &Path) -> String {
+fn ranked_remotes(root: &Path) -> Vec<String> {
     let remotes = git(root, &["remote"]).unwrap_or_default();
-    let mut ranked: Vec<&str> = remotes.lines().collect();
-    ranked.sort_by_key(|r| match *r {
+    let mut ranked: Vec<String> = remotes.lines().map(str::to_string).collect();
+    ranked.sort_by_key(|r| match r.as_str() {
         "upstream" => 0,
         "origin" => 1,
         _ => 2,
     });
-    for r in ranked {
+    ranked
+}
+
+/// The base a new worktree starts from: `upstream`, then `origin`, then any
+/// remote's default branch; else local main/master; else HEAD.
+pub fn default_base(root: &Path) -> String {
+    for r in ranked_remotes(root) {
         if let Ok(head) = git(root, &["symbolic-ref", "--short", &format!("refs/remotes/{r}/HEAD")]) {
             return head;
         }
@@ -81,20 +85,74 @@ pub fn default_base(root: &Path) -> String {
     "HEAD".to_string()
 }
 
-/// Fetch the base's branch from its remote; failures are ignored.
-pub fn fetch_base(root: &Path, base: &str) {
-    let Some((remote, branch)) = base.split_once('/') else {
-        return;
+fn ref_exists(root: &Path, reference: &str) -> bool {
+    git(root, &["show-ref", "--verify", "--quiet", reference]).is_ok()
+}
+
+fn is_ancestor(root: &Path, ancestor: &str, tip: &str) -> bool {
+    git(root, &["merge-base", "--is-ancestor", ancestor, tip]).is_ok()
+}
+
+/// Resolve the freshest usable branch tip, keeping unpushed local base commits.
+pub fn spawn_base(root: &Path, configured: &str, fetch: bool) -> (String, Option<String>) {
+    let remotes = ranked_remotes(root);
+    let base = if configured.is_empty() {
+        if fetch && let Some(remote) = remotes.first() {
+            let _ = git(root, &["remote", "set-head", remote, "--auto"]);
+        }
+        default_base(root)
+    } else {
+        configured.to_string()
     };
-    let _ = crate::command("git")
-        .arg("-C")
-        .arg(root)
-        .args(["fetch", "--quiet", remote, branch])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let (remote, branch) = match base.split_once('/') {
+        Some((remote, branch)) if remotes.iter().any(|r| r == remote) => (remote, branch),
+        _ => {
+            let local = format!("refs/heads/{base}");
+            if !ref_exists(root, &local)
+                && git(
+                    root,
+                    &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")],
+                )
+                .is_ok()
+            {
+                return (base, None);
+            }
+            let Some(remote) = remotes
+                .iter()
+                .find(|r| ref_exists(root, &format!("refs/remotes/{r}/{base}")))
+                .or_else(|| remotes.first())
+            else {
+                return (base, None);
+            };
+            (remote.as_str(), base.as_str())
+        }
+    };
+    let tracking = format!("{remote}/{branch}");
+    let tracking_ref = format!("refs/remotes/{tracking}");
+    let local_ref = format!("refs/heads/{branch}");
+    let mut warning = None;
+    if fetch && git(root, &["fetch", "--quiet", remote, branch]).is_err() && ref_exists(root, &tracking_ref) {
+        warning = Some(format!("could not fetch {tracking}; the worktree base may be stale"));
+    }
+    if ref_exists(root, &tracking_ref) {
+        if ref_exists(root, &local_ref) {
+            if is_ancestor(root, &tracking_ref, &local_ref) {
+                return (branch.to_string(), warning);
+            }
+            if !is_ancestor(root, &local_ref, &tracking_ref) {
+                let diverged = format!("local {branch} and {tracking} have diverged; using {tracking}");
+                warning = Some(match warning {
+                    Some(w) => format!("{w}; {diverged}"),
+                    None => diverged,
+                });
+            }
+        }
+        return (tracking, warning);
+    }
+    if ref_exists(root, &local_ref) {
+        return (branch.to_string(), warning);
+    }
+    (base, warning)
 }
 
 pub fn add_worktree(root: &Path, name: &str, base: &str) -> Result<(PathBuf, String)> {
@@ -148,13 +206,19 @@ pub fn remove_worktree_if_clean(root: &Path, path: &Path, branch: &str) -> Optio
         _ => return Some(format!("worktree kept (has work): {}", path.display())),
     }
     let base = default_base(root);
+    let local_base = base.split_once('/').and_then(|(remote, name)| {
+        (ranked_remotes(root).iter().any(|r| r == remote) && ref_exists(root, &format!("refs/heads/{name}")))
+            .then_some(name)
+    });
     let mut merged = true;
     for tip in ["HEAD", branch] {
         if tip.is_empty() {
             continue;
         }
-        let ahead = git(path, &["rev-list", "--count", &format!("{base}..{tip}")]).unwrap_or_else(|_| "1".into());
-        if ahead == "0" || squash_merged(path, &base, tip) {
+        if std::iter::once(base.as_str())
+            .chain(local_base)
+            .any(|base| is_ancestor(path, tip, base) || squash_merged(path, base, tip))
+        {
             continue;
         }
         merged = false;
@@ -166,7 +230,7 @@ pub fn remove_worktree_if_clean(root: &Path, path: &Path, branch: &str) -> Optio
     if git(root, &["worktree", "remove", &path.to_string_lossy()]).is_err() {
         return Some(format!("worktree kept (has work): {}", path.display()));
     }
-    if merged && !branch.is_empty() && branch != base {
+    if merged && !branch.is_empty() && branch != base && local_base != Some(branch) {
         let _ = git(root, &["branch", "-D", branch]);
     }
     None
@@ -197,6 +261,140 @@ mod tests {
             git(&root, &args).unwrap();
         }
         d
+    }
+
+    fn remote_repo() -> tempfile::TempDir {
+        let d = repo();
+        git(d.path(), &["clone", "--bare", "repo", "remote"]).unwrap();
+        git(d.path(), &["clone", "remote", "local"]).unwrap();
+        d
+    }
+
+    fn commit(root: &Path, message: &str) -> String {
+        git(
+            root,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        )
+        .unwrap();
+        git(root, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    fn advance_remote(d: &tempfile::TempDir, branch: &str) -> String {
+        let source = d.path().join("repo");
+        let tip = commit(&source, "remote change");
+        git(
+            &d.path().join("remote"),
+            &["fetch", "../repo", &format!("{branch}:{branch}")],
+        )
+        .unwrap();
+        tip
+    }
+
+    #[test]
+    fn spawn_base_uses_remote_when_local_is_behind() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        let remote_tip = advance_remote(&d, "main");
+        let (base, warning) = spawn_base(&local, "origin/main", true);
+        assert_eq!(base, "origin/main");
+        assert_eq!(warning, None);
+        assert_eq!(git(&local, &["rev-parse", &base]).unwrap(), remote_tip);
+    }
+
+    #[test]
+    fn spawn_base_uses_local_when_ahead_and_removes_untouched_worktree() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        let local_tip = commit(&local, "local change");
+        let (base, warning) = spawn_base(&local, "", true);
+        assert_eq!(base, "main");
+        assert_eq!(warning, None);
+        let (path, branch) = add_worktree(&local, "ahead", &base).unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), local_tip);
+        assert_eq!(remove_worktree_if_clean(&local, &path, &branch), None);
+        assert!(!path.exists());
+        assert!(!ref_exists(&local, &format!("refs/heads/{branch}")));
+        assert_eq!(git(&local, &["rev-parse", "main"]).unwrap(), local_tip);
+    }
+
+    #[test]
+    fn spawn_base_fetches_local_name() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        let source = d.path().join("repo");
+        git(&source, &["switch", "-c", "dev"]).unwrap();
+        advance_remote(&d, "dev");
+        git(&local, &["fetch", "origin"]).unwrap();
+        git(&local, &["switch", "-c", "dev", "origin/dev"]).unwrap();
+        let remote_tip = advance_remote(&d, "dev");
+        let (base, warning) = spawn_base(&local, "dev", true);
+        assert_eq!(base, "origin/dev");
+        assert_eq!(warning, None);
+        assert_eq!(git(&local, &["rev-parse", &base]).unwrap(), remote_tip);
+    }
+
+    #[test]
+    fn spawn_base_warns_on_fetch_failure() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        git(&local, &["remote", "set-url", "origin", "../missing"]).unwrap();
+        let (_, warning) = spawn_base(&local, "origin/main", true);
+        assert_eq!(
+            warning.as_deref(),
+            Some("could not fetch origin/main; the worktree base may be stale")
+        );
+        assert_eq!(spawn_base(&local, "origin/main", false), ("main".into(), None));
+    }
+
+    #[test]
+    fn spawn_base_prefers_tracking_when_diverged() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        let remote_tip = advance_remote(&d, "main");
+        commit(&local, "local change");
+        let (base, warning) = spawn_base(&local, "origin/main", true);
+        assert_eq!(base, "origin/main");
+        assert!(warning.unwrap().contains("local main and origin/main have diverged"));
+        assert_eq!(git(&local, &["rev-parse", &base]).unwrap(), remote_tip);
+    }
+
+    #[test]
+    fn spawn_base_refreshes_remote_default() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        let source = d.path().join("repo");
+        git(&source, &["switch", "-c", "dev"]).unwrap();
+        let tip = advance_remote(&d, "dev");
+        git(&d.path().join("remote"), &["symbolic-ref", "HEAD", "refs/heads/dev"]).unwrap();
+        git(&local, &["fetch", "origin"]).unwrap();
+        assert_eq!(default_base(&local), "origin/main");
+        assert_eq!(spawn_base(&local, "", false), ("main".into(), None));
+        let (base, warning) = spawn_base(&local, "", true);
+        assert_eq!(base, "origin/dev");
+        assert_eq!(warning, None);
+        assert_eq!(default_base(&local), "origin/dev");
+        assert_eq!(git(&local, &["rev-parse", &base]).unwrap(), tip);
+    }
+
+    #[test]
+    fn spawn_base_preserves_tag_and_sha() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        let tip = git(&local, &["rev-parse", "HEAD"]).unwrap();
+        git(&local, &["tag", "stable"]).unwrap();
+        advance_remote(&d, "main");
+        assert_eq!(spawn_base(&local, "stable", true), ("stable".into(), None));
+        assert_eq!(spawn_base(&local, &tip, true), (tip, None));
     }
 
     #[test]
