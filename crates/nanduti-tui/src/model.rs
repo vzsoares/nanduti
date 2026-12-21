@@ -92,8 +92,12 @@ impl Filter {
     }
 }
 
+/// Only sessions blocked on the user count: a permission prompt, a question
+/// dialog ("waiting") or a failed turn ("errored", which includes usage limits).
+/// A turn that ended normally is not attention: the session usually waits on
+/// another agent.
 pub fn needs_attention(s: &Session) -> bool {
-    s.permission_pending || s.status == "waiting" || (s.status == "finished" && !s.acked)
+    !s.terminal && (s.permission_pending || matches!(s.status.as_str(), "waiting" | "errored"))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -526,13 +530,30 @@ mod tests {
             filter: Filter::Attention,
             ..v
         };
-        assert_eq!(keys(&rows(&snap(), &v)), ["g:work", "g:work/api", "s:b", "s:c"]);
+        assert_eq!(keys(&rows(&snap(), &v)), ["g:work", "g:work/api", "s:b"]);
         let v = View {
             filter: Filter::All,
             search: "N-A",
             ..v
         };
         assert_eq!(keys(&rows(&snap(), &v)), ["g:work", "s:a"]);
+    }
+
+    #[test]
+    fn only_sessions_blocked_on_the_user_need_attention() {
+        let with = |status: &str, acked: bool, perm: bool| Session {
+            acked,
+            permission_pending: perm,
+            ..s("x", "", status)
+        };
+        for status in ["finished", "idle", "working", "submitted", "starting", "dead"] {
+            assert!(!needs_attention(&with(status, false, false)), "{status}");
+            assert!(!needs_attention(&with(status, true, false)), "{status}");
+        }
+        assert!(needs_attention(&with("waiting", false, false)));
+        assert!(needs_attention(&with("errored", true, false)));
+        assert!(needs_attention(&with("working", false, true)));
+        assert!(needs_attention(&with("finished", true, true)));
     }
 
     #[test]

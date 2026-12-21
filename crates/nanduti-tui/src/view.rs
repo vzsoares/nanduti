@@ -63,6 +63,7 @@ fn glyph(s: &Session) -> (&'static str, Color) {
         "working" | "submitted" => ("●", Color::Yellow),
         "starting" => ("◌", Color::Yellow),
         "waiting" => ("◆", Color::Red),
+        "errored" => ("✖", Color::Red),
         "finished" if !s.acked => ("✔", Color::Green),
         "finished" | "idle" => ("○", Color::Gray),
         _ => ("✖", Color::DarkGray),
@@ -135,6 +136,10 @@ fn row_item<'a>(app: &'a App, row: &'a Row, now: i64) -> ListItem<'a> {
     }
 }
 
+fn needs_you_span(count: usize) -> Option<Span<'static>> {
+    (count > 0).then(|| Span::styled(format!("{count} need you"), Style::default().fg(Color::Red)))
+}
+
 fn header(app: &App) -> Line<'static> {
     let agents = app.snap.sessions.iter().filter(|s| !s.terminal).count();
     let working = app
@@ -152,13 +157,13 @@ fn header(app: &App) -> Line<'static> {
                 .bg(Color::Blue)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(" {agents} sessions · {working} working · ")),
-        Span::styled(
-            format!("{attention} need you"),
-            Style::default().fg(if attention > 0 { Color::Red } else { Color::Gray }),
-        ),
-        Span::raw(format!(" · {} archived", app.snap.archived_count)),
+        Span::raw(format!(" {agents} sessions · {working} working")),
     ];
+    if let Some(span) = needs_you_span(attention) {
+        spans.push(Span::raw(" · "));
+        spans.push(span);
+    }
+    spans.push(Span::raw(format!(" · {} archived", app.snap.archived_count)));
     if let Some(load) = app.stats["load1"].as_f64() {
         spans.push(Span::styled(
             format!(" · load {load:.2}/{}", app.stats["cpus"].as_i64().unwrap_or(0)),
@@ -695,6 +700,15 @@ mod tests {
     fn divider(area: Rect, split: u16) -> u16 {
         let left = regions(area, split)[2];
         left.x + left.width - 1
+    }
+
+    #[test]
+    fn header_hides_needs_you_at_zero() {
+        assert!(needs_you_span(0).is_none());
+        assert_eq!(
+            needs_you_span(2).map(|s| s.content.into_owned()).as_deref(),
+            Some("2 need you")
+        );
     }
 
     #[test]
