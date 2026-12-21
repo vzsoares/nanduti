@@ -102,7 +102,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd(
                 "switch",
                 "switch <session-id> [--expect-conversation <id>] [--tool <cli>] [--env <name>] [--model <model>] [--effort <level>] [--yolo[=true|false]] [--prompt <handoff>] [--json]",
-                "switch a session's CLI, account profile, or launch options",
+                "switch a session's CLI, account profile, or launch options; --expect-conversation resumes that same conversation and refuses a busy session or --tool; --yolo only from the user's own shell or the zen-inbox cockpit",
             ),
             cmd(
                 "delete",
@@ -224,7 +224,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd(
                 "user-terminal",
                 "user-terminal [--json]",
-                "verify the caller is the user cockpit watcher",
+                "succeed only when called from the zen-inbox watch cockpit, the unowned startup terminal in group chief",
             ),
             cmd("settings", "settings <list|get|set>", "settings"),
             cmd(
@@ -400,7 +400,7 @@ const VERBS: &[(&str, &[Verb])] = &[
 
 fn help() -> String {
     let mut h = String::from(
-        "Usage: agent-manager [command]\n\nRun the interactive manager when no command is given.\n\nToken limit?\n  agent-manager sessions                         find the session id\n  agent-manager options --json                   list providers and profiles\n  agent-manager switch <id> --env <profile>      change account, resume conversation\n  agent-manager switch <id> --tool agy           change provider, start with handoff\n\n",
+        "Usage: agent-manager [command]\n\nRun the interactive manager when no command is given.\n\nToken limit?\n  agent-manager sessions                         find the session id\n  agent-manager options --json                   list providers and profiles\n  agent-manager switch <id> --env <profile>      change account, resume conversation\n  agent-manager switch <id> --tool agy           change provider, start with handoff\n\nSame conversation, new settings (refused while busy)?\n  agent-manager switch <id> --expect-conversation <conversation> --effort high\n  agent-manager switch <id> --expect-conversation <conversation> --model <model>\n  agent-manager switch <id> --expect-conversation <conversation> --yolo=true\n\n",
     );
     for (title, cmds) in SECTIONS {
         h.push_str(&format!("\n{title}\n"));

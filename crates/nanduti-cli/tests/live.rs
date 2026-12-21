@@ -1518,32 +1518,313 @@ fn codex_and_agy_resume_and_report_status_from_the_pane() {
     }
 }
 
+/// Each fake claude launch whose argv names `conv`, oldest first.
+fn launches(e: &Env, conv: &str) -> Vec<Vec<String>> {
+    e.typed()
+        .into_iter()
+        .filter_map(|v| {
+            let argv: Vec<String> = v["argv"]
+                .as_array()?
+                .iter()
+                .filter_map(|a| a.as_str().map(String::from))
+                .collect();
+            argv.iter().any(|a| a == conv).then_some(argv)
+        })
+        .collect()
+}
+
+/// A fresh session at rest, with its conversation id.
+fn idle_session(e: &Env, name: &str) -> (String, String) {
+    let id = e.spawn(name, "");
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+    let conv = e.session(&id)["agent_session_id"]
+        .as_str()
+        .expect("conversation")
+        .to_string();
+    (id, conv)
+}
+
+fn has_pair(argv: &[String], flag: &str, value: &str) -> bool {
+    argv.windows(2).any(|w| w[0] == flag && w[1] == value)
+}
+
 #[test]
-fn switch_yolo_requires_the_expected_running_conversation() {
+fn switch_resumes_the_same_conversation_with_new_settings() {
     let e = Env::new();
-    let id = e.spawn("toggle", "original task");
-    assert!(e.until(Duration::from_secs(10), || {
-        e.session(&id)["agent_session_id"].is_string()
-    }));
-    let session = e.session(&id);
-    let old = session["agent_session_id"].as_str().unwrap();
+    let yolo = "--dangerously-skip-permissions";
+    let (id, conv) = idle_session(&e, "toggle");
+    assert_eq!(e.session(&id)["yolo"], false);
+    let count = || launches(&e, &conv).len();
+    assert_eq!(count(), 1);
+
     let stale = e.run(&["switch", &id, "--expect-conversation", "stale", "--yolo=true"]);
     assert!(!stale.status.success());
-    assert_eq!(e.session(&id)["running"], true);
-    for enabled in [true, false] {
-        let flag = format!("--yolo={enabled}");
-        let switched = e.json(&["switch", &id, "--expect-conversation", old, &flag]);
-        assert_eq!(switched["id"], id);
-        assert_eq!(switched["agent_session_id"], old);
-        assert_eq!(switched["yolo"], enabled);
-        assert!(e.until(Duration::from_secs(10), || {
-            e.agent_logs().last().is_some_and(|entry| {
-                let args = entry["argv"].as_array().unwrap();
-                args.iter().any(|a| a == "--resume")
-                    && args.iter().any(|a| a == old)
-                    && args.iter().any(|a| a == "--dangerously-skip-permissions") == enabled
-            })
-        }));
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("expected running conversation"),
+        "{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+    let bad = e.run(&["switch", &id, "--expect-conversation", &conv, "--effort", "max"]);
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("not one of claude's levels"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let tool = e.run(&["switch", &id, "--expect-conversation", &conv, "--tool", "codex"]);
+    assert!(!tool.status.success());
+    thread::sleep(Duration::from_millis(500));
+    let row = e.session(&id);
+    assert_eq!(row["running"], true);
+    assert_eq!(row["agent_session_id"], conv.as_str());
+    assert_eq!(row["tool"], "claude");
+    assert_eq!(count(), 1, "a refused switch relaunched: {:?}", e.typed());
+
+    let switch = |flags: &[&str]| -> (Value, Vec<String>) {
+        assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+        let before = count();
+        let mut args = vec!["switch", id.as_str(), "--expect-conversation", conv.as_str()];
+        args.extend(flags);
+        let v = e.json(&args);
+        assert_eq!(v["id"], id.as_str());
+        assert_eq!(v["agent_session_id"], conv.as_str());
+        assert!(v.get("previous_agent_session_id").is_none(), "{v}");
+        assert!(
+            e.until(Duration::from_secs(10), || count() > before),
+            "{flags:?} never relaunched: {:?}",
+            e.typed()
+        );
+        let argv = launches(&e, &conv).pop().expect("launch");
+        assert_eq!(argv[..2], ["--resume", conv.as_str()], "{argv:?}");
+        let listed = e.session(&id);
+        assert_eq!(listed["running"], true);
+        assert_eq!(listed["agent_session_id"], conv.as_str());
+        (listed, argv)
+    };
+
+    let (listed, argv) = switch(&["--yolo=true"]);
+    assert_eq!(listed["yolo"], true);
+    assert!(argv.iter().any(|a| a == yolo), "{argv:?}");
+    let (listed, argv) = switch(&["--yolo=false"]);
+    assert_eq!(listed["yolo"], false);
+    assert!(!argv.iter().any(|a| a == yolo), "{argv:?}");
+    switch(&["--yolo=true"]);
+    let (listed, argv) = switch(&["--model", "opus"]);
+    assert_eq!(listed["model"], "opus");
+    assert_eq!(listed["yolo"], true);
+    assert!(
+        has_pair(&argv, "--model", "opus") && argv.iter().any(|a| a == yolo),
+        "{argv:?}"
+    );
+    let (listed, argv) = switch(&["--effort", "high"]);
+    assert_eq!(listed["effort"], "high");
+    assert!(
+        has_pair(&argv, "--effort", "high") && has_pair(&argv, "--model", "opus"),
+        "{argv:?}"
+    );
+
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+    let before = count();
+    e.ok(&["kill", &id]);
+    e.ok(&["revive", &id]);
+    assert!(e.until(Duration::from_secs(10), || count() > before));
+    let argv = launches(&e, &conv).pop().expect("revived");
+    assert_eq!(argv[..2], ["--resume", conv.as_str()], "{argv:?}");
+    assert!(argv.iter().any(|a| a == yolo), "{argv:?}");
+    assert!(
+        has_pair(&argv, "--effort", "high") && has_pair(&argv, "--model", "opus"),
+        "{argv:?}"
+    );
+
+    // No handoff: nothing was ever typed in as a prompt.
+    assert!(e.typed().iter().all(|v| !v.is_string()), "{:?}", e.typed());
+}
+
+#[test]
+fn switch_refuses_yolo_for_a_tool_without_the_flag() {
+    let e = Env::new();
+    let id = e.json(&["spawn", "--name", "pi", "--tool", "pi"])["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let o = e.run(&["switch", &id, "--yolo=true"]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("tool does not support yolo"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(e.session(&id).get("yolo").is_none());
+}
+
+#[test]
+fn switch_refuses_a_busy_session() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "3");
+    let (id, conv) = idle_session(&e, "busy");
+    let pane = format!("am_{id}:^.0");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "a long turn"]);
+    e.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    assert_eq!(e.wait_status(&id, &["working"], Duration::from_secs(10)), "working");
+    let refused = |why: &str| {
+        let o = e.run(&["switch", &id, "--expect-conversation", &conv, "--yolo=true"]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success());
+        assert!(err.contains("is busy: ") && err.contains(why), "{err}");
+        assert_eq!(e.session(&id)["running"], true);
+        assert_eq!(launches(&e, &conv).len(), 1);
+    };
+    refused("status is working");
+
+    assert!(e.until(Duration::from_secs(10), || {
+        let s = e.session(&id)["status"].clone();
+        s == "finished" || s == "idle"
+    }));
+    let msg = {
+        let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+        db.execute(
+            "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at) \
+             VALUES (?1, ?1, 'busy', 'mid-paste', 'mid-paste', ?2, ?2)",
+            rusqlite::params![id, nanduti_core::store::now_ns()],
+        )
+        .expect("seed");
+        db.last_insert_rowid()
+    };
+    refused("message");
+
+    rusqlite::Connection::open(e.home().join("state.db"))
+        .expect("open")
+        .execute(
+            "UPDATE session_inbox SET delivered_at = ?2 WHERE id = ?1",
+            rusqlite::params![msg, nanduti_core::store::now_ns()],
+        )
+        .expect("settle");
+    let v = e.json(&["switch", &id, "--expect-conversation", &conv, "--yolo=true"]);
+    assert_eq!(v["yolo"], true);
+    assert!(e.until(Duration::from_secs(10), || launches(&e, &conv).len() == 2));
+}
+
+#[test]
+fn only_the_user_changes_yolo() {
+    let e = Env::new();
+    let (target, conv) = idle_session(&e, "target");
+    let (agent, _) = idle_session(&e, "agent");
+    for args in [
+        vec![
+            "switch",
+            target.as_str(),
+            "--expect-conversation",
+            conv.as_str(),
+            "--yolo=true",
+        ],
+        vec!["switch", target.as_str(), "--yolo=false"],
+    ] {
+        let o = e.run_as(&agent, &args);
+        assert!(!o.status.success());
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("only the user can change YOLO"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(launches(&e, &conv).len(), 1);
+    assert_eq!(e.session(&target)["yolo"], false);
+
+    let o = e.run_as(
+        &agent,
+        &["switch", &target, "--expect-conversation", &conv, "--effort", "high"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(e.until(Duration::from_secs(10), || launches(&e, &conv).len() == 2));
+    assert_eq!(e.session(&target)["effort"], "high");
+
+    for o in [e.run(&["user-terminal"]), e.run_as(&agent, &["user-terminal"])] {
+        assert!(!o.status.success());
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("not a verified user cockpit"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+#[test]
+fn the_verified_cockpit_changes_yolo() {
+    let e = Env::new();
+    // The cockpit check reads `zen-inbox watch` off the process table; bash
+    // linked as zen-inbox runs ./watch as that process (macOS kills a copy).
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    std::os::unix::fs::symlink("/bin/bash", bin.join("zen-inbox")).expect("link bash");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!(
+        "{}:{}:{}",
+        bin.display(),
+        fixtures.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let e = e.with("PATH", &path);
+    let (id, conv) = idle_session(&e, "target");
+    let out = e.dir.path().join("cockpit");
+    std::fs::write(
+        e.work().join("watch"),
+        format!(
+            "export NANDUTI_HOME='{home}' NANDUTI_TMUX_SOCKET=ntest TMUX_TMPDIR='{tmux}'\n\
+             '{exe}' user-terminal --json > '{out}.ut' 2>&1\n\
+             '{exe}' switch {id} --expect-conversation {conv} --yolo=true --json > '{out}.switch' 2>&1\n\
+             echo $? > '{out}.code'\n",
+            home = e.home().display(),
+            tmux = e.dir.path().join("tmux").display(),
+            exe = env!("CARGO_BIN_EXE_nanduti"),
+            out = out.display(),
+        ),
+    )
+    .expect("watch script");
+    let config = json!({
+        "version": 1,
+        "groups": [{ "name": "chief", "path": e.work() }],
+        "terminals": [{ "name": "cockpit", "group": "chief", "directory": e.work(), "command": "zen-inbox watch" }],
+    });
+    for flags in [&[][..], &["--terminals"]] {
+        let o = import_json(&e, flags, &config);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let read = |ext: &str| std::fs::read_to_string(format!("{}.{ext}", out.display())).unwrap_or_default();
+    assert!(
+        e.until(Duration::from_secs(30), || !read("code").is_empty()),
+        "cockpit never ran: {:?}",
+        String::from_utf8_lossy(&e.tmux(&["list-sessions", "-F", "#{session_name}"]).stdout)
+            .lines()
+            .map(|n| String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", n]).stdout).into_owned())
+            .collect::<Vec<_>>()
+    );
+    let verified: Value = serde_json::from_str(&read("ut")).unwrap_or_else(|_| panic!("{}", read("ut")));
+    assert_eq!(verified["verified"], true);
+    assert_eq!(read("code").trim(), "0", "{}", read("switch"));
+    assert!(e.until(Duration::from_secs(10), || launches(&e, &conv).len() == 2));
+    let argv = launches(&e, &conv).pop().expect("relaunch");
+    assert!(argv.iter().any(|a| a == "--dangerously-skip-permissions"), "{argv:?}");
+    assert_eq!(e.session(&id)["yolo"], true);
+}
+
+#[test]
+fn switch_and_revive_never_both_start_a_pane() {
+    let e = Env::new();
+    let (id, conv) = idle_session(&e, "race");
+    for effort in ["high", "low", "medium"] {
+        assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+        let before = launches(&e, &conv).len();
+        thread::scope(|s| {
+            let sw = s.spawn(|| e.run(&["switch", &id, "--expect-conversation", &conv, "--effort", effort]));
+            let rv = s.spawn(|| e.run(&["revive", &id]));
+            let sw = sw.join().expect("switch thread");
+            assert!(sw.status.success(), "{}", String::from_utf8_lossy(&sw.stderr));
+            assert!(!rv.join().expect("revive thread").status.success());
+        });
+        assert!(e.until(Duration::from_secs(10), || launches(&e, &conv).len() > before));
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(launches(&e, &conv).len(), before + 1, "{:?}", e.typed());
+        let panes = e.tmux(&["list-panes", "-s", "-t", &format!("am_{id}")]);
+        assert_eq!(String::from_utf8_lossy(&panes.stdout).lines().count(), 1);
     }
 }
 

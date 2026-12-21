@@ -750,7 +750,7 @@ fn serve(d: &Arc<Daemon>, conn: UnixStream) {
         if req.caller.pid.is_some() {
             req.caller.pid = peer.filter(|p| nanduti_core::sysstat::ppid(*p) > 0);
         }
-        let res = dispatch(d, &req);
+        let res = dispatch(d, &req, peer.filter(|p| nanduti_core::sysstat::ppid(*p) > 0));
         if write.write_all(reply_line(&res).as_bytes()).is_err() {
             return;
         }
@@ -781,8 +781,8 @@ pub(crate) fn subscribe_internal(d: &Daemon) -> Receiver<Value> {
     rx
 }
 
-fn dispatch(d: &Arc<Daemon>, req: &Request) -> RpcResult {
-    let ctx = ops::Ctx::new(d, req)?;
+fn dispatch(d: &Arc<Daemon>, req: &Request, peer: Option<i32>) -> RpcResult {
+    let ctx = ops::Ctx::new(d, req, peer)?;
     let p = &req.params;
     match req.method.as_str() {
         "ping" => Ok(json!({
@@ -791,7 +791,7 @@ fn dispatch(d: &Arc<Daemon>, req: &Request) -> RpcResult {
             "pid": std::process::id(),
             "spawned": nanduti_core::spawned(),
         })),
-        "user-terminal" => ops::user_terminal(d, req.caller.pid),
+        "user-terminal" => ops::user_terminal(d, peer),
         "tool" => mcp::call(d, &ctx, p),
         "instructions" => Ok(json!({ "proactive": ops::proactive(d) })),
         "upstream_import" => upstream::import_rpc(d, p),

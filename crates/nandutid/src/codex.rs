@@ -39,6 +39,35 @@ pub(crate) fn thread(pid: i32, row: &Session) -> RpcResult<String> {
     lookup(&db, row, &argv)
 }
 
+/// The thread to resume and the expected id it replaces, when they differ.
+/// Refused when the pane's process changed while it was read, or another
+/// session already holds that thread.
+pub(crate) fn adopt(
+    row_id: &str,
+    expected: &str,
+    thread: String,
+    read_pid: i32,
+    pid_now: Option<i32>,
+    owner: Option<String>,
+) -> RpcResult<(String, Option<String>)> {
+    if pid_now != Some(read_pid) || owner.is_some_and(|id| id != row_id) {
+        return Err(RpcError::new("Codex session changed or belongs to another pane"));
+    }
+    let previous = (thread != expected).then(|| expected.to_string());
+    Ok((thread, previous))
+}
+
+#[test]
+fn adopt_refuses_a_changed_pane_or_another_sessions_thread() {
+    let ok = adopt("a", "old", "new".into(), 7, Some(7), None).unwrap();
+    assert_eq!(ok, ("new".to_string(), Some("old".to_string())));
+    let same = adopt("a", "t", "t".into(), 7, Some(7), Some("a".into())).unwrap();
+    assert_eq!(same, ("t".to_string(), None));
+    assert!(adopt("a", "old", "new".into(), 7, Some(8), None).is_err());
+    assert!(adopt("a", "old", "new".into(), 7, None, None).is_err());
+    assert!(adopt("a", "old", "new".into(), 7, Some(7), Some("b".into())).is_err());
+}
+
 fn file_list(output: std::process::Output) -> RpcResult<String> {
     if !output.status.success() {
         return Err(RpcError::new("cannot verify Codex open files"));

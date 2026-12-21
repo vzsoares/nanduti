@@ -675,22 +675,26 @@ fn env_list(d: &Daemon) -> RpcResult {
     out(Value::Array(v), text)
 }
 
+/// The effort levels a tool takes on launch.
+pub(crate) fn efforts(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "claude" | "codex" => &["low", "medium", "high"],
+        "pi" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        "agy" => &["none", "low", "medium", "high", "xhigh", "max"],
+        _ => &[],
+    }
+}
+
 fn switch_options(d: &Daemon) -> RpcResult {
     let profiles: Vec<String> = d.store().env_profiles()?.into_iter().map(|(name, _)| name).collect();
     let tools: Vec<Value> = ops::AGENT_TOOLS
         .iter()
         .filter_map(|name| {
             let tool = nanduti_core::launch::tool(name)?;
-            let effort: &[&str] = match *name {
-                "claude" | "codex" => &["low", "medium", "high"],
-                "pi" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-                "agy" => &["none", "low", "medium", "high", "xhigh", "max"],
-                _ => &[],
-            };
             Some(json!({
                 "name": name,
                 "model": *name != "opencode",
-                "effort": effort,
+                "effort": efforts(name),
                 "yolo": !nanduti_core::launch::yolo_flag(&tool).is_empty(),
             }))
         })
@@ -1270,6 +1274,7 @@ fn open_startup_terminal(d: &Daemon, t: &StartupTerminal) -> RpcResult<()> {
         None => {
             let ctx = Ctx {
                 caller: None,
+                peer: None,
                 cwd: None,
                 vocab: ops::Vocab::Cli,
             };
@@ -2396,11 +2401,10 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 d.reader()
                     .conn
                     .query_row("SELECT COUNT(*) FROM sessions WHERE archived = 1", [], |r| r.get(0))?;
-            let defaults = launch_defaults(&d.reader()).ok();
             let list: Vec<Value> = rows
                 .iter()
                 .map(|s| {
-                    let mut v = ops::session_json(defaults.as_ref(), s, false, &panes);
+                    let mut v = ops::session_json(d, s, false, &panes);
                     v["parent_id"] = json!(s.parent_id);
                     v["terminal"] = json!(s.is_terminal());
                     v["acked"] = json!(s.acked);
@@ -2428,11 +2432,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         "archived" => {
             let rows = d.store().archived_sessions(a.limit.max(1), a.offset.max(0))?;
             let panes = d.panes();
-            let defaults = launch_defaults(&d.reader()).ok();
-            let list: Vec<Value> = rows
-                .iter()
-                .map(|s| ops::session_json(defaults.as_ref(), s, false, &panes))
-                .collect();
+            let list: Vec<Value> = rows.iter().map(|s| ops::session_json(d, s, false, &panes)).collect();
             out(Value::Array(list), "")
         }
         "stats" => {

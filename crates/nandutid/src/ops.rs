@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nanduti_core::git;
@@ -62,15 +62,18 @@ fn pick(cli: bool, a: &'static str, b: &'static str) -> &'static str {
 /// The request's caller, resolved once.
 pub struct Ctx {
     pub caller: Option<String>,
+    /// The socket peer's pid, whatever pid the request names.
+    pub peer: Option<i32>,
     pub cwd: Option<String>,
     pub vocab: Vocab,
 }
 
 impl Ctx {
-    pub fn new(d: &Daemon, req: &Request) -> RpcResult<Ctx> {
+    pub fn new(d: &Daemon, req: &Request, peer: Option<i32>) -> RpcResult<Ctx> {
         let vocab = if req.method == "tool" { Vocab::Mcp } else { Vocab::Cli };
         Ok(Ctx {
             caller: resolve_caller(d, req),
+            peer,
             cwd: req.caller.cwd.clone(),
             vocab,
         })
@@ -229,12 +232,7 @@ pub fn manager_awake(_d: &Daemon) -> bool {
 
 // ---- session views ----
 
-pub fn session_json(
-    defaults: Option<&BTreeMap<String, LaunchOptions>>,
-    s: &Session,
-    is_self: bool,
-    panes: &HashMap<String, Pane>,
-) -> Value {
+pub fn session_json(d: &Daemon, s: &Session, is_self: bool, panes: &HashMap<String, Pane>) -> Value {
     let pane = panes.get(&s.id);
     let mut v = json!({
         "id": s.id,
@@ -258,6 +256,19 @@ pub fn session_json(
         }
     }
     m.insert("self".into(), json!(is_self));
+    let _ = d;
+    v
+}
+
+/// Model, effort and, for tools with a yolo flag, the yolo in effect. CLI
+/// views only: MCP list schemas are closed and their clients reject new fields.
+pub fn add_launch_fields(v: &mut Value, s: &Session, defaults: Option<&BTreeMap<String, LaunchOptions>>) {
+    let Some(m) = v.as_object_mut() else { return };
+    for (k, val) in [("model", &s.model), ("effort", &s.effort)] {
+        if !val.is_empty() {
+            m.insert(k.into(), json!(val));
+        }
+    }
     if let Some(defaults) = defaults
         && let Some(tool) = launch::tool(&s.tool)
         && !launch::yolo_flag(&tool).is_empty()
@@ -269,16 +280,10 @@ pub fn session_json(
             .unwrap_or(false);
         m.insert("yolo".into(), json!(enabled));
     }
-    v
 }
 
 pub fn view(d: &Daemon, s: &Session, is_self: bool) -> Value {
-    session_json(
-        crate::ops_more::launch_defaults(&d.reader()).ok().as_ref(),
-        s,
-        is_self,
-        &d.panes(),
-    )
+    session_json(d, s, is_self, &d.panes())
 }
 
 fn s_field<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -385,8 +390,13 @@ fn cockpit(s: &Session, command: &str) -> bool {
         && args.next().is_none()
 }
 
-// Only use the socket peer. Inherited session IDs and conversation hints cannot prove ancestry.
+/// Only the socket peer counts: inherited session ids and conversation hints prove nothing.
 pub fn user_terminal(d: &Daemon, peer: Option<i32>) -> RpcResult {
+    verify_cockpit(d, peer)?;
+    out(json!({"verified": true}), "verified user cockpit")
+}
+
+fn verify_cockpit(d: &Daemon, peer: Option<i32>) -> RpcResult<()> {
     let denied = || RpcError::new("not a verified user cockpit");
     let chain = sysstat::ancestry(peer.ok_or_else(denied)?);
     let watcher = *chain.get(1).ok_or_else(denied)?;
@@ -411,7 +421,37 @@ pub fn user_terminal(d: &Daemon, peer: Option<i32>) -> RpcResult {
     if !out_ps.status.success() || !cockpit(&row, &String::from_utf8_lossy(&out_ps.stdout)) {
         return Err(denied());
     }
-    out(json!({"verified": true}), "verified user cockpit")
+    Ok(())
+}
+
+/// 1321.2: only the user changes YOLO, from a shell outside every managed
+/// pane or from the verified cockpit. A process that leaves its pane's
+/// ancestry and tty session on purpose (setsid) is not caught.
+fn require_user(d: &Daemon, peer: Option<i32>) -> RpcResult<()> {
+    let refused = || {
+        RpcError::new(
+            "only the user can change YOLO: run agent-manager switch from a plain shell outside Agent Manager, or from the zen-inbox cockpit; agent sessions cannot",
+        )
+    };
+    let peer = peer.ok_or_else(refused)?;
+    let panes = d.panes();
+    let managed = |pid: i32| pid > 1 && panes.values().any(|p| p.pid == pid);
+    // SAFETY: getsid only reads the process table.
+    let sid = unsafe { libc::getsid(peer) };
+    if !managed(sid) && !sysstat::ancestry(peer).into_iter().any(managed) {
+        return Ok(());
+    }
+    verify_cockpit(d, Some(peer)).map_err(|_| refused())
+}
+
+/// Held across a relaunch so switch and revive never both start a pane.
+fn relaunch_lock(id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    Arc::clone(
+        lock(LOCKS.get_or_init(Default::default))
+            .entry(id.to_string())
+            .or_default(),
+    )
 }
 
 #[test]
@@ -486,11 +526,21 @@ fn sessions(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         rows
     };
     let panes = d.panes();
-    let defaults = crate::ops_more::launch_defaults(&d.reader()).ok();
+    let defaults = if ctx.vocab == Vocab::Cli {
+        Some(ops_more::launch_defaults(&d.reader()).ok())
+    } else {
+        None
+    };
     let list: Vec<Value> = rows
         .iter()
         .filter(|s| !s.is_terminal())
-        .map(|s| session_json(defaults.as_ref(), s, s.id == me, &panes))
+        .map(|s| {
+            let mut v = session_json(d, s, s.id == me, &panes);
+            if let Some(defaults) = &defaults {
+                add_launch_fields(&mut v, s, defaults.as_ref());
+            }
+            v
+        })
         .collect();
     let text = format_list(&list);
     out(Value::Array(list), text)
@@ -1616,6 +1666,14 @@ fn kill_cmd(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
 }
 
 pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {
+    let gate = relaunch_lock(&s.id);
+    let _gate = lock(&gate);
+    if d.store().require_session(&s.id)?.agent_launched_at != s.agent_launched_at {
+        return Err(RpcError::new(format!(
+            "session {} was relaunched while this revive waited; read it again",
+            s.name
+        )));
+    }
     if s.archived {
         return Err(RpcError::new(format!(
             "session {} is archived; restore it before reviving",
@@ -1701,7 +1759,13 @@ struct SwitchArgs {
 
 fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let a: SwitchArgs = params(p)?;
-    let mut row = agent(d, ctx, &a.session_id)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    if a.yolo.is_some() {
+        require_user(d, ctx.peer)?;
+    }
+    let gate = relaunch_lock(&target.id);
+    let _gate = lock(&gate);
+    let mut row = d.store().require_session(&target.id)?;
     if row.archived {
         return Err(RpcError::new("restore the session before switching it"));
     }
@@ -1717,37 +1781,43 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     }
     let environment = a.environment.as_deref().unwrap_or(&row.environment).trim();
     let profile = check_env(&d.store(), environment)?;
+    if a.yolo.is_some() && launch::yolo_flag(&tool).is_empty() {
+        return Err(RpcError::new(format!(
+            "tool does not support yolo: {} has no yolo flag",
+            tool.name
+        )));
+    }
     let changed_tool = tool.name != row.tool;
+    let model = a.model.as_deref().unwrap_or(if changed_tool { "" } else { &row.model });
+    let effort = a
+        .effort
+        .as_deref()
+        .unwrap_or(if changed_tool { "" } else { &row.effort });
+    check_model_effort(
+        &tool,
+        a.model.as_deref().unwrap_or(""),
+        a.effort.as_deref().unwrap_or(""),
+    )?;
     let mut conversation = if changed_tool {
         uuid_v4()
     } else {
         row.agent_session_id.clone()
     };
     let mut previous = None;
-    if let Some(expected) = a.expect_conversation {
+    if let Some(expected) = a.expect_conversation.clone() {
         if changed_tool || expected.trim().is_empty() || expected != row.agent_session_id || !d.running(&row.id) {
             return Err(RpcError::new("session no longer has the expected running conversation"));
         }
-        if a.yolo.is_some() && launch::yolo_flag(&tool).is_empty() {
-            return Err(RpcError::new("tool does not support yolo"));
-        }
         if tool.name == "codex" {
-            let pane = d
+            let pid = d
                 .panes()
                 .get(&row.id)
-                .cloned()
+                .map(|p| p.pid)
                 .ok_or_else(|| RpcError::new("missing Codex pane"))?;
-            conversation = crate::codex::thread(pane.pid, &row)?;
-            if d.panes().get(&row.id).map(|p| p.pid) != Some(pane.pid)
-                || d.store()
-                    .session_by_conversation(&conversation)?
-                    .is_some_and(|id| id != row.id)
-            {
-                return Err(RpcError::new("Codex session changed or belongs to another pane"));
-            }
-            if conversation != expected {
-                previous = Some(expected);
-            }
+            let thread = crate::codex::thread(pid, &row)?;
+            let now = d.panes().get(&row.id).map(|p| p.pid);
+            let owner = d.store().session_by_conversation(&thread)?;
+            (conversation, previous) = crate::codex::adopt(&row.id, &expected, thread, pid, now, owner)?;
         }
     }
     let mut own = if changed_tool {
@@ -1762,26 +1832,18 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     } else {
         serde_json::to_string(&own).map_err(|e| RpcError::new(e.to_string()))?
     };
-    crate::ops_more::launch_defaults(&d.store())?;
-    if d.running(&row.id) {
+    ops_more::launch_defaults(&d.store())?;
+    if a.expect_conversation.is_some() {
+        delivery::when_resting(d, &row.id, || kill_session(d, &row))?;
+    } else if d.running(&row.id) {
         kill_session(d, &row)?;
     }
     {
         let st = d.store();
         st.set_field(&row.id, SessionColumn::Tool, tool.name)?;
         st.set_field(&row.id, SessionColumn::Environment, environment)?;
-        st.set_field(
-            &row.id,
-            SessionColumn::Model,
-            a.model.as_deref().unwrap_or(if changed_tool { "" } else { &row.model }),
-        )?;
-        st.set_field(
-            &row.id,
-            SessionColumn::Effort,
-            a.effort
-                .as_deref()
-                .unwrap_or(if changed_tool { "" } else { &row.effort }),
-        )?;
+        st.set_field(&row.id, SessionColumn::Model, model)?;
+        st.set_field(&row.id, SessionColumn::Effort, effort)?;
         st.set_field(&row.id, SessionColumn::LaunchOptions, &launch_options)?;
         if changed_tool || previous.is_some() {
             st.follow_conversation(&row.id, &conversation)?;
@@ -1831,6 +1893,7 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     d.changed(&row.id);
     let fresh = d.store().require_session(&row.id)?;
     let mut value = view(d, &fresh, false);
+    add_launch_fields(&mut value, &fresh, ops_more::launch_defaults(&d.reader()).ok().as_ref());
     if let Some(old) = previous {
         value["previous_agent_session_id"] = json!(old);
     }
@@ -1841,6 +1904,41 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         if changed_tool { " with a fresh conversation" } else { "" }
     );
     out(value, text)
+}
+
+/// Refuses a requested model or effort the tool cannot launch with, before anything is killed.
+fn check_model_effort(tool: &launch::Tool, model: &str, effort: &str) -> RpcResult<()> {
+    if model.chars().any(char::is_control) || model.trim() != model {
+        return Err(RpcError::new(format!("model {} cannot be used", go_quote(model))));
+    }
+    if !model.is_empty() && tool.model_flag.is_empty() {
+        return Err(RpcError::new(format!("{} does not take a model", tool.name)));
+    }
+    let levels = ops_more::efforts(tool.name);
+    if !effort.is_empty() && !levels.contains(&effort) {
+        return Err(RpcError::new(if levels.is_empty() {
+            format!("{} does not take an effort level", tool.name)
+        } else {
+            format!(
+                "effort {} is not one of {}'s levels: {}",
+                go_quote(effort),
+                tool.name,
+                levels.join(", ")
+            )
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+fn model_and_effort_are_checked_against_the_tool() {
+    assert!(check_model_effort(&launch::CLAUDE, "opus", "high").is_ok());
+    assert!(check_model_effort(&launch::CLAUDE, "", "").is_ok());
+    assert!(check_model_effort(&launch::CLAUDE, "opus", "max").is_err());
+    assert!(check_model_effort(&launch::CLAUDE, "op\nus", "").is_err());
+    assert!(check_model_effort(&launch::CODEX, "gpt-5", "low").is_ok());
+    let opencode = launch::tool("opencode").expect("opencode");
+    assert!(check_model_effort(&opencode, "", "low").is_err());
 }
 
 /// Remove a session for good: pane, nested terminals, hook files, row, and

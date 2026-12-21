@@ -236,6 +236,42 @@ pub(crate) fn prompt_count(d: &Daemon, s: &Session) -> u64 {
     fs::metadata(d.status_file_for(s).with_extension("prompt")).map_or(0, |m| m.len())
 }
 
+/// Runs `f` under the pane's delivery lock while the agent rests with no
+/// message claimed, so nothing is typed between the check and `f`.
+pub fn when_resting<T>(d: &Daemon, id: &str, f: impl FnOnce() -> RpcResult<T>) -> RpcResult<T> {
+    let pane = pane_lock(id);
+    let _held = lock(&pane);
+    let s = d.store().require_session(id)?;
+    let head = d.store().head_message(id, now_ns(), DEFAULT_INBOX_LIMITS)?;
+    if let Some(why) = busy(&s.status, head.as_ref()) {
+        return Err(RpcError::new(format!(
+            "session {} is busy: {why}; try again once it is idle",
+            s.name
+        )));
+    }
+    f()
+}
+
+fn busy(status: &str, head: Option<&InboxMessage>) -> Option<String> {
+    if head.is_some_and(|m| m.claimed_at != 0) {
+        return Some("a message is being typed into it or has not been taken yet".into());
+    }
+    (status != "idle" && status != "finished").then(|| format!("its status is {status}"))
+}
+
+#[test]
+fn busy_while_working_or_a_message_is_claimed() {
+    let claimed = InboxMessage {
+        claimed_at: 1,
+        ..Default::default()
+    };
+    assert_eq!(busy("idle", None), None);
+    assert_eq!(busy("finished", Some(&InboxMessage::default())), None);
+    assert!(busy("working", None).is_some());
+    assert!(busy("starting", None).is_some());
+    assert!(busy("idle", Some(&claimed)).is_some());
+}
+
 /// Paste text into the pane and press Enter, serialized per pane.
 pub fn paste_and_enter(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
     let pane = pane_lock(id);
