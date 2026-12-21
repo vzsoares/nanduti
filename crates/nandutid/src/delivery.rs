@@ -86,9 +86,13 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
             ctx.t("read")
         );
     }
-    let permission = match permission::pending(d, &s) {
-        Ok(pending) => pending,
-        Err(_) => return format!("cannot verify session {id} is clear of a Codex permission dialog"),
+    let permission = if s.status == "waiting" {
+        false
+    } else {
+        match permission::pending(d, &s) {
+            Ok(pending) => pending,
+            Err(_) => return format!("cannot verify session {id} is clear of a Codex permission dialog"),
+        }
     };
     if s.status == "waiting" || permission {
         return format!(
@@ -210,7 +214,12 @@ fn deliver_head(d: &Arc<Daemon>, id: &str) {
             let _ = d.store().set_field(id, SessionColumn::LastPrompt, &text);
             d.set_status(id, "working");
         }
-        Err(Paste { pasted, err }) => {
+        Err(Paste { blocked: true, .. }) => {
+            let _ = st.release_claim(head.id);
+            drop(st);
+            lock(&d.typed).remove(id);
+        }
+        Err(Paste { pasted, err, .. }) => {
             if pasted {
                 let _ = st.mark_unsubmitted(head.id, now_ns());
             } else {
@@ -286,20 +295,34 @@ pub fn paste_and_enter(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
 }
 
 /// A failed paste; `pasted` when the text may already be in the pane.
+/// `blocked`: a permission dialog stopped it and nothing was left typed.
 struct Paste {
     pasted: bool,
+    blocked: bool,
     err: RpcError,
 }
 
 impl From<RpcError> for Paste {
     fn from(err: RpcError) -> Self {
-        Paste { pasted: false, err }
+        Paste {
+            pasted: false,
+            blocked: false,
+            err,
+        }
+    }
+}
+
+fn blocked(err: RpcError) -> Paste {
+    Paste {
+        pasted: false,
+        blocked: true,
+        err,
     }
 }
 
 fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     let s = d.store().require_session(id)?;
-    permission::ensure_clear(d, &s)?;
+    permission::ensure_clear(d, &s).map_err(blocked)?;
     let target = Daemon::target(id);
     let opening = opening(text);
     let count = |d: &Daemon| -> Option<usize> {
@@ -322,7 +345,7 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     loaded?;
     if let Err(err) = permission::ensure_clear(d, &s) {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
-        return Err(err.into());
+        return Err(blocked(err));
     }
     if let Err(e) = d.tmux(&["paste-buffer", "-p", "-r", "-d", "-b", &buf, "-t", &target]) {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
@@ -341,9 +364,15 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
         }
         _ => thread::sleep(ECHO_WAIT),
     }
-    permission::ensure_clear(d, &s).map_err(|err| Paste { pasted: true, err })?;
-    d.tmux(&["send-keys", "-t", &target, "Enter"])
-        .map_err(|err| Paste { pasted: true, err })?;
+    if let Err(err) = permission::ensure_clear(d, &s) {
+        let _ = d.tmux(&["send-keys", "-t", &target, "C-u"]);
+        return Err(blocked(err));
+    }
+    d.tmux(&["send-keys", "-t", &target, "Enter"]).map_err(|err| Paste {
+        pasted: true,
+        blocked: false,
+        err,
+    })?;
     Ok(())
 }
 

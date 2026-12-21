@@ -900,6 +900,14 @@ impl Store {
         )? > 0)
     }
 
+    /// Returns a claimed, undelivered message to the queue.
+    pub fn release_claim(&self, id: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET claimed_at = 0 WHERE id = ?1 AND delivered_at = 0",
+            params![id],
+        )
+    }
+
     pub fn mark_delivered(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
             "UPDATE session_inbox SET delivered_at = ?2 WHERE id = ?1 AND delivered_at = 0",

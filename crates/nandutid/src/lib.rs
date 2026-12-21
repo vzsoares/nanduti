@@ -494,15 +494,23 @@ impl Daemon {
             let mut acts = lock(&self.activity);
             let a = acts.entry(s.id.clone()).or_default();
             let pending = s.tool == "codex" && permission::codex_prompt(&lines);
-            if a.permission_pending != pending {
-                a.permission_pending = pending;
-                self.changed(&s.id);
-            }
+            let flipped = a.permission_pending != pending;
+            a.permission_pending = pending;
             if pending {
                 a.hash = hash;
                 a.quiet = 0;
+                drop(acts);
+                if flipped {
+                    self.changed(&s.id);
+                }
                 continue;
             }
+            if flipped {
+                drop(acts);
+                self.changed(&s.id);
+                acts = lock(&self.activity);
+            }
+            let a = acts.entry(s.id.clone()).or_default();
             if a.hash != hash {
                 a.hash = hash;
                 a.quiet = 0;
