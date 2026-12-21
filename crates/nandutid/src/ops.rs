@@ -401,10 +401,9 @@ fn verify_cockpit(d: &Daemon, peer: Option<i32>) -> RpcResult<()> {
     let chain = sysstat::ancestry(peer.ok_or_else(denied)?);
     let watcher = *chain.get(1).ok_or_else(denied)?;
     let panes = d.panes();
-    let id = chain
+    // The watcher or its parent shell holds the pane.
+    let id = chain[1..chain.len().min(3)]
         .iter()
-        .skip(1)
-        .take(2)
         .find_map(|pid| panes.iter().find(|(_, pane)| pane.pid == *pid).map(|(id, _)| id))
         .ok_or_else(denied)?;
     let row = d.store().require_session(id)?;
