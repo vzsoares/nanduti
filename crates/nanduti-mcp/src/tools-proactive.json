@@ -154,7 +154,7 @@
    "openWorldHint": false,
    "readOnlyHint": false
   },
-  "description": "Delete a terminal nested under this session once its job is finished: kills the pane and removes the row. Leave it running when you opened it for the user (for example an SSH session they may attach to). Refuses agent sessions, un-nested terminals, and terminals under another session.",
+  "description": "Delete a terminal nested under this session or created by this session once its job is finished: kills the pane and removes the row. Leave it running when you opened it for the user (for example an SSH session they may attach to). Refuses agent sessions and terminals outside this session unless this session created them.",
   "inputSchema": {
    "additionalProperties": false,
    "properties": {

@@ -449,6 +449,7 @@ fn terminal_create(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         environment: env_name,
         kind: nanduti_core::store::KIND_TERMINAL.into(),
         opened_without_session: caller.is_none(),
+        created_by: caller.as_ref().map(creator_id).unwrap_or_default().to_string(),
         ..Default::default()
     };
     d.store().insert_session(&row)?;
@@ -489,6 +490,25 @@ fn shell_name(d: &Daemon, parent: Option<&Session>) -> RpcResult<String> {
         .ok_or_else(|| RpcError::new("no free name"))
 }
 
+fn creator_id(caller: &Session) -> &str {
+    if caller.is_terminal() && !caller.parent_id.is_empty() {
+        &caller.parent_id
+    } else {
+        &caller.id
+    }
+}
+
+fn may_drive(caller: &Session, t: &Session) -> bool {
+    let owner = if caller.is_terminal() {
+        &caller.parent_id
+    } else {
+        &caller.id
+    };
+    t.id == caller.id
+        || (!owner.is_empty() && t.parent_id == *owner)
+        || (!t.created_by.is_empty() && t.created_by == creator_id(caller))
+}
+
 /// The terminal a caller may use; `drive` is send or close.
 fn terminal_for(d: &Daemon, ctx: &Ctx, id: &str, drive: bool) -> RpcResult<Session> {
     let id = id.trim();
@@ -514,12 +534,7 @@ fn terminal_for(d: &Daemon, ctx: &Ctx, id: &str, drive: bool) -> RpcResult<Sessi
     }
     match ctx.optional(d)? {
         Some(c) => {
-            let owner = if c.is_terminal() {
-                c.parent_id.clone()
-            } else {
-                c.id.clone()
-            };
-            if drive && t.id != c.id && (owner.is_empty() || t.parent_id != owner) {
+            if drive && !may_drive(&c, &t) {
                 if t.parent_id.is_empty() {
                     return Err(RpcError::new(format!("terminal {id} is not nested under this session")));
                 }
@@ -2881,6 +2896,40 @@ fn review_prompt(d: &Daemon, s: &Session, repo: &Path, subject: &str, notes: &[R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_drive_permissions() {
+        let agent = Session {
+            id: "agent".into(),
+            ..Default::default()
+        };
+        let other = Session {
+            id: "other".into(),
+            ..Default::default()
+        };
+        let mut terminal = Session {
+            id: "shell".into(),
+            kind: nanduti_core::store::KIND_TERMINAL.into(),
+            created_by: agent.id.clone(),
+            ..Default::default()
+        };
+        let nested = Session {
+            id: "nested".into(),
+            parent_id: agent.id.clone(),
+            ..terminal.clone()
+        };
+        assert!(may_drive(&agent, &terminal));
+        assert!(!may_drive(&other, &terminal));
+        assert!(may_drive(&nested, &terminal));
+        assert!(may_drive(&terminal, &terminal));
+        terminal.created_by.clear();
+        assert!(!may_drive(&agent, &terminal));
+        assert!(!may_drive(&nested, &terminal));
+        terminal.parent_id = agent.id.clone();
+        assert!(may_drive(&agent, &terminal));
+        assert!(may_drive(&nested, &terminal));
+        assert!(!may_drive(&other, &terminal));
+    }
 
     fn pane(attached: bool, size: (u16, u16), manual: bool) -> PaneState {
         PaneState {
