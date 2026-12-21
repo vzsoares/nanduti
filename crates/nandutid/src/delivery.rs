@@ -19,6 +19,8 @@ use crate::{Daemon, Kick, lock, permission};
 const CLAIM_GRACE: Duration = Duration::from_secs(30);
 const ECHO_WAIT: Duration = Duration::from_secs(1);
 const ECHO_POLL: Duration = Duration::from_millis(25);
+const FIRST_ESCAPE_WAIT: Duration = Duration::from_secs(1);
+const SECOND_ESCAPE_WAIT: Duration = Duration::from_secs(3);
 const PASTE_SETTLE: Duration = Duration::from_millis(100);
 const STUCK_WINDOW: Duration = Duration::from_secs(5);
 const STUCK_POLL: Duration = Duration::from_millis(500);
@@ -390,6 +392,62 @@ fn busy_while_working_or_a_message_is_claimed() {
     assert!(busy("finished", None, false, true).is_some());
 }
 
+/// Press Escape in a working Claude pane until it shows the turn stopped.
+pub fn interrupt(d: &Daemon, id: &str) -> RpcResult<()> {
+    let pane = pane_lock(id);
+    let _held = lock(&pane);
+    let s = d.store().require_session(id)?;
+    if let Some(why) = refusal(&s.tool, &s.status, d.running(id)) {
+        return Err(RpcError::new(format!("session {id} was not interrupted: {why}")));
+    }
+    let target = Daemon::target(id);
+    let marks = || -> RpcResult<usize> {
+        let lines = d.tmux(&["capture-pane", "-p", "-S", "-200", "-t", &target])?;
+        Ok(interrupt_marks(&lines))
+    };
+    let baseline = marks()?;
+    let escape = |wait: Duration| -> RpcResult<bool> {
+        d.tmux(&["send-keys", "-t", &target, "Escape"])?;
+        let start = Instant::now();
+        while start.elapsed() < wait {
+            if marks()? > baseline {
+                return Ok(true);
+            }
+            thread::sleep(ECHO_POLL);
+        }
+        Ok(marks()? > baseline)
+    };
+    let mut stopped = escape(FIRST_ESCAPE_WAIT)?;
+    // In vim INSERT the first Escape only leaves the mode. A turn that ended
+    // or raised a dialog meanwhile must not get the second.
+    if !stopped && d.store().require_session(id)?.status == "working" {
+        stopped = escape(SECOND_ESCAPE_WAIT)?;
+    }
+    if !stopped {
+        return Err(RpcError::new(format!(
+            "no Interrupted seen on session {id}; read the session's screen"
+        )));
+    }
+    // Claude fires no Stop hook on an interrupt.
+    fs::write(d.status_file_for(&s), "idle").map_err(|e| RpcError::new(format!("status file: {e}")))?;
+    d.reconcile(&s);
+    Ok(())
+}
+
+fn refusal(tool: &str, status: &str, running: bool) -> Option<String> {
+    if !running {
+        Some("it is not running".into())
+    } else if tool != "claude" {
+        Some("only Claude sessions can be interrupted".into())
+    } else {
+        (status != "working").then(|| format!("its status is {status}, not working"))
+    }
+}
+
+fn interrupt_marks(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.matches("Interrupted ·").count()).sum()
+}
+
 /// Paste text into the pane and press Enter, serialized per pane.
 pub fn paste_and_enter(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
     let pane = pane_lock(id);
@@ -690,6 +748,27 @@ mod tests {
         assert_eq!(paste_step(&mut streak, false, false), Step::Wait);
         assert_eq!(paste_step(&mut streak, false, true), Step::Wait);
         assert_eq!(paste_step(&mut streak, true, true), Step::Stop);
+    }
+
+    #[test]
+    fn only_a_working_claude_pane_is_interrupted() {
+        assert_eq!(refusal("claude", "working", true), None);
+        for status in ["waiting", "idle", "finished", "starting", "errored", "dead"] {
+            assert!(refusal("claude", status, true).is_some_and(|w| w.contains(status)));
+        }
+        assert!(refusal("codex", "working", true).is_some_and(|w| w.contains("only Claude")));
+        assert!(refusal("claude", "working", false).is_some());
+    }
+
+    #[test]
+    fn an_old_interrupt_on_screen_does_not_count() {
+        let before = lines(&["  ⎿  Interrupted · What should Claude do instead?", "✻ Working"]);
+        let baseline = interrupt_marks(&before);
+        assert_eq!(baseline, 1);
+        assert!(interrupt_marks(&before) <= baseline);
+        let mut after = before.clone();
+        after.push("  ⎿  Interrupted · What should Claude do instead?".into());
+        assert!(interrupt_marks(&after) > baseline);
     }
 
     #[test]

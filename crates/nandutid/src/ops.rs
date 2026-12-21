@@ -484,6 +484,7 @@ pub fn cli(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
         "spawn" => spawn(d, ctx, p),
         "archive" => archive(d, ctx, p),
         "kill" => kill_cmd(d, ctx, p),
+        "interrupt" => interrupt(d, ctx, p),
         "revive" => revive(d, ctx, p),
         "switch" => switch(d, ctx, p),
         "delete" => delete(d, ctx, p),
@@ -1764,6 +1765,24 @@ fn kill_cmd(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     v["status"] = json!("dead");
     let text = format!("killed {}", format_session(&v));
     out(v, text)
+}
+
+fn interrupt(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let a: IdArgs = params(p)?;
+    ctx.optional(d)?;
+    let target = agent(d, ctx, &a.session_id)?;
+    if target.id == ctx.caller_id() {
+        return Err(RpcError::new("a session cannot interrupt itself"));
+    }
+    delivery::interrupt(d, &target.id)?;
+    d.changed(&target.id);
+    out(
+        json!({ "session_id": target.id, "interrupted": true }),
+        format!(
+            "interrupted session {}; its prompt may hold restored text, so read it if a queued message stays held",
+            target.id
+        ),
+    )
 }
 
 pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {

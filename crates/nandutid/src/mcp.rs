@@ -79,6 +79,12 @@ const ROUTES: &[Route] = &[
         structured: true,
     },
     Route {
+        tool: "interrupt_session",
+        op: "interrupt",
+        wrap: None,
+        structured: true,
+    },
+    Route {
         tool: "kill_self",
         op: "kill-self",
         wrap: None,

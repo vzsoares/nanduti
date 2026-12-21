@@ -125,6 +125,8 @@ relaunched.
   `send --from <name>` to a caller with no session.
 - `cancel-message` (`cancel_message`) withdraws your own message while it is
   still queued or held.
+- `interrupt_session` stops a working Claude session's turn with Escape and
+  confirms it.
 - A message may be 64 KiB (upstream: 8000 bytes). `limits --json` reports
   the running daemon's cap, so clients need not hardcode it.
 - A message whose typing was cut off, or whose Enter failed, reads

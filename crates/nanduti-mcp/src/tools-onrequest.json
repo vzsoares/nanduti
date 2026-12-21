@@ -765,6 +765,45 @@
   "annotations": {
    "destructiveHint": true,
    "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Stop a Claude session's running turn, as the user's Escape does, and confirm it stopped. The session stays alive with its conversation. Ask the user first unless they asked for it. Prefer it over kill_session to stop spend, and follow with send_session to redirect the agent. Only a session that is working is interrupted, so a permission dialog is never dismissed. Claude only.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "description": "session id returned by list_sessions or create_session",
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id"
+   ],
+   "type": "object"
+  },
+  "name": "interrupt_session",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "interrupted": {
+     "type": "boolean"
+    },
+    "session_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "session_id",
+    "interrupted"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
    "openWorldHint": true,
    "readOnlyHint": false
   },
