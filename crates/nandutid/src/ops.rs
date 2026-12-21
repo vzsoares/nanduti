@@ -666,6 +666,20 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     )
 }
 
+/// Something can take a message: a pane with a live or still-launching agent.
+fn reachable(running: bool, alive: bool, starting: bool) -> bool {
+    running && (alive || starting)
+}
+
+#[test]
+fn a_pane_whose_agent_exited_takes_no_mail() {
+    assert!(!reachable(false, false, false));
+    assert!(!reachable(false, false, true));
+    assert!(!reachable(true, false, false));
+    assert!(reachable(true, true, false));
+    assert!(reachable(true, false, true));
+}
+
 fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
     if !d.running(&s.id) {
         return Err(RpcError::new(format!(
@@ -679,6 +693,13 @@ fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
             "session {} is archived, so Agent Manager no longer polls it; restore it with {} first",
             s.id,
             ctx.t("restore")
+        )));
+    }
+    if !reachable(true, d.agent_alive(s), s.status == "starting") {
+        return Err(RpcError::new(format!(
+            "session {} is not running (its agent has exited); revive it with {} first",
+            s.id,
+            ctx.t("revive")
         )));
     }
     if launch::tool(&s.tool).is_none() {
