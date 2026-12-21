@@ -170,6 +170,10 @@ pub fn spawn_base(root: &Path, configured: &str, fetch: bool) -> (String, Option
     (base, warning)
 }
 
+fn cut_base_key(branch: &str) -> String {
+    format!("branch.{branch}.amBase")
+}
+
 pub fn add_worktree(root: &Path, name: &str, base: &str) -> Result<(PathBuf, String)> {
     let path = worktree_path(root, name);
     if path.exists() {
@@ -190,6 +194,12 @@ pub fn add_worktree(root: &Path, name: &str, base: &str) -> Result<(PathBuf, Str
         root,
         &["worktree", "add", "-b", &branch, &path.to_string_lossy(), &base],
     )?;
+    // A detached HEAD or sha has no ref name, so its commit is recorded.
+    let cut = git(root, &["rev-parse", "--symbolic-full-name", &base])
+        .ok()
+        .filter(|r| r.starts_with("refs/"))
+        .map_or_else(|| git(&path, &["rev-parse", "HEAD"]), Ok)?;
+    git(root, &["config", &cut_base_key(&branch), &cut])?;
     Ok((path, branch))
 }
 
@@ -225,13 +235,17 @@ pub fn remove_worktree_if_clean(root: &Path, path: &Path, branch: &str) -> Optio
         (ranked_remotes(root).iter().any(|r| r == remote) && ref_exists(root, &format!("refs/heads/{name}")))
             .then_some(name)
     });
+    let cut_base = git(root, &["config", "--get", &cut_base_key(branch)]).ok();
     let mut merged = true;
     for tip in ["HEAD", branch] {
         if tip.is_empty() {
             continue;
         }
+        // "HEAD" would resolve to the worktree's own tip.
         if std::iter::once(base.as_str())
+            .filter(|b| *b != "HEAD")
             .chain(local_base)
+            .chain(cut_base.as_deref())
             .any(|base| is_ancestor(path, tip, base) || squash_merged(path, base, tip))
         {
             continue;
@@ -411,6 +425,47 @@ mod tests {
         advance_remote(&d, "main");
         assert_eq!(spawn_base(&local, "stable", true), ("stable".into(), None));
         assert_eq!(spawn_base(&local, &tip, true), (tip, None));
+    }
+
+    #[test]
+    fn removes_untouched_worktree_cut_from_ahead_local_group_base() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        git(&local, &["switch", "-q", "-c", "dev"]).unwrap();
+        git(&local, &["push", "-q", "origin", "dev"]).unwrap();
+        commit(&local, "unpushed");
+        git(&local, &["switch", "-q", "main"]).unwrap();
+        let (base, _) = spawn_base(&local, "origin/dev", true);
+        let (path, branch) = add_worktree(&local, "grouped", &base).unwrap();
+        assert_eq!(remove_worktree_if_clean(&local, &path, &branch), None);
+        assert!(!path.exists());
+        assert!(!ref_exists(&local, &format!("refs/heads/{branch}")));
+    }
+
+    #[test]
+    fn removes_branch_cut_from_tracking_without_origin_head() {
+        let d = remote_repo();
+        let local = d.path().join("local");
+        advance_remote(&d, "main");
+        git(&local, &["fetch", "-q", "origin"]).unwrap();
+        git(&local, &["remote", "set-head", "origin", "--delete"]).unwrap();
+        assert_eq!(default_base(&local), "main");
+        let (base, _) = spawn_base(&local, "", false);
+        let (path, branch) = add_worktree(&local, "nohead", &base).unwrap();
+        assert_eq!(remove_worktree_if_clean(&local, &path, &branch), None);
+        assert!(!path.exists());
+        assert!(!ref_exists(&local, &format!("refs/heads/{branch}")));
+    }
+
+    #[test]
+    fn keeps_unpushed_work_in_a_repo_without_a_default_branch() {
+        let d = repo();
+        let root = d.path().join("repo");
+        git(&root, &["branch", "-m", "trunk"]).unwrap();
+        let (path, branch) = add_worktree(&root, "w3", "").unwrap();
+        commit(&path, "work");
+        assert!(remove_worktree_if_clean(&root, &path, &branch).is_some());
+        assert!(path.exists());
     }
 
     #[test]
