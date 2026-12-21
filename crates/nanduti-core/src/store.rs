@@ -905,6 +905,14 @@ impl Store {
         )? > 0)
     }
 
+    /// Withdraw the sender's own message while nothing has claimed it.
+    pub fn cancel_message(&self, id: i64, sender_id: &str) -> rusqlite::Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM session_inbox WHERE id = ?1 AND sender_id = ?2 AND claimed_at = 0 AND delivered_at = 0",
+            params![id, sender_id],
+        )? > 0)
+    }
+
     /// Returns a claimed, undelivered message to the queue.
     pub fn release_claim(&self, id: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
@@ -1242,6 +1250,28 @@ mod tests {
             s.enqueue(&msg("r", "s", "m0", much_later), DEFAULT_INBOX_LIMITS)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn cancel_withdraws_only_the_senders_unclaimed_message() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        let send = |body: &str| s.enqueue(&msg("r", "s", body, t), DEFAULT_INBOX_LIMITS).unwrap();
+        let first = send("one");
+        let second = send("two");
+        assert!(!s.cancel_message(first, "x").unwrap(), "another sender");
+        assert!(s.cancel_message(first, "s").unwrap());
+        assert!(!s.claim_message(first, t).unwrap());
+        assert_eq!(
+            s.head_message("r", t, DEFAULT_INBOX_LIMITS).unwrap().unwrap().id,
+            second
+        );
+        send("one");
+        assert!(s.claim_message(second, t).unwrap());
+        assert!(!s.cancel_message(second, "s").unwrap(), "claimed");
+        s.mark_delivered(second, t).unwrap();
+        s.release_claim(second).unwrap();
+        assert!(!s.cancel_message(second, "s").unwrap(), "delivered");
     }
 
     #[test]

@@ -361,6 +361,6 @@ mod tests {
         let listed = s
             .handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
             .expect("reply");
-        assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(29));
+        assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(30));
     }
 }

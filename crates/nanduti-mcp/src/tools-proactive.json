@@ -154,6 +154,29 @@
    "openWorldHint": false,
    "readOnlyHint": false
   },
+  "description": "Withdraw a message you sent with send_session that is still queued or held, so it is never typed in. Refused once it is being typed in. A cancelled id no longer answers message_status.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "message_id": {
+     "description": "message id returned by send_session",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "message_id"
+   ],
+   "type": "object"
+  },
+  "name": "cancel_message"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
   "description": "Delete a terminal nested under this session or created by this session once its job is finished: kills the pane and removes the row. Leave it running when you opened it for the user (for example an SSH session they may attach to). Refuses agent sessions and terminals outside this session unless this session created them.",
   "inputSchema": {
    "additionalProperties": false,

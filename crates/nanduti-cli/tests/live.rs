@@ -1326,7 +1326,7 @@ fn mcp_over_stdio_from_a_session() {
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).cloned().unwrap_or(Value::Null);
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "agent-manager");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().map(Vec::len), Some(29));
+    assert_eq!(by_id(2)["result"]["tools"].as_array().map(Vec::len), Some(30));
     let sessions = &by_id(3)["result"]["structuredContent"]["sessions"];
     let mine = sessions
         .as_array()

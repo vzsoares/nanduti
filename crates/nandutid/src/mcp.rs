@@ -31,6 +31,12 @@ const ROUTES: &[Route] = &[
         structured: true,
     },
     Route {
+        tool: "cancel_message",
+        op: "cancel-message",
+        wrap: None,
+        structured: false,
+    },
+    Route {
         tool: "close_terminal",
         op: "terminal.close",
         wrap: None,

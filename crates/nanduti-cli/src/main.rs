@@ -74,6 +74,11 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
                 "where a message you sent stands",
             ),
             cmd(
+                "cancel-message",
+                "cancel-message <message-id> [--json]",
+                "withdraw a message you sent that is still queued",
+            ),
+            cmd(
                 "read",
                 "read <session-id> [--styled] [--json]",
                 "read a session's screen",
@@ -590,7 +595,7 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
             ]);
             run(paths, &p, "send", params)
         }
-        "message-status" => {
+        "message-status" | "cancel-message" => {
             let p = parse(usage, rest, &[J], 1, 1)?;
             let raw = &p.operands[0];
             let id: i64 = raw.parse().map_err(|_| {
@@ -599,7 +604,7 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                     flags::quote(raw)
                 ))
             })?;
-            run(paths, &p, "message-status", json!({ "message_id": id }))
+            run(paths, &p, name, json!({ "message_id": id }))
         }
         "read" => {
             let p = parse(usage, rest, &[("styled", Bool), J], 1, 1)?;

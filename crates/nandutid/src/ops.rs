@@ -480,6 +480,7 @@ pub fn cli(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
         "read" => read(d, ctx, p),
         "wait" => wait(d, ctx, p),
         "message-status" => message_status(d, ctx, p),
+        "cancel-message" => cancel_message(d, ctx, p),
         "spawn" => spawn(d, ctx, p),
         "archive" => archive(d, ctx, p),
         "kill" => kill_cmd(d, ctx, p),
@@ -963,9 +964,9 @@ struct StatusArgs {
     message_id: Value,
 }
 
-fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+fn message_id(p: &Value) -> RpcResult<i64> {
     let a: StatusArgs = params(p)?;
-    let id = match &a.message_id {
+    match &a.message_id {
         Value::Number(n) => n.as_i64(),
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
@@ -980,13 +981,47 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
             "message id {} is not a number; agent-manager send prints the id it queued",
             go_quote(&shown)
         ))
-    })?;
+    })
+}
+
+fn own_message(d: &Daemon, id: i64, sender_id: &str) -> RpcResult<InboxMessage> {
+    d.store()
+        .message(id)?
+        .filter(|m| m.sender_id == sender_id)
+        .ok_or_else(|| {
+            RpcError::new(format!(
+                "message {id} was not sent by this session, or has aged out of the log"
+            ))
+        })
+}
+
+fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let id = message_id(p)?;
     let me = ctx.require(d)?;
-    let m = d.store().message(id)?.filter(|m| m.sender_id == me.id).ok_or_else(|| {
-        RpcError::new(format!(
-            "message {id} was not sent by this session, or has aged out of the log"
-        ))
-    })?;
+    let sid = own_message(d, id, &me.id)?.session_id;
+    if !d.store().cancel_message(id, &me.id)? {
+        let m = own_message(d, id, &me.id)?;
+        let state = if m.delivered_at == 0 {
+            String::new()
+        } else {
+            format!(" or {}", m.status())
+        };
+        return Err(RpcError::new(format!(
+            "message {id} is already being typed in{state}, so it cannot be cancelled"
+        )));
+    }
+    d.changed(&sid);
+    d.kick(Kick::Deliver(sid.clone()));
+    out(
+        json!({ "message_id": id, "session_id": sid }),
+        format!("cancelled message {id} to session {sid}; it will not be typed in"),
+    )
+}
+
+fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
+    let id = message_id(p)?;
+    let me = ctx.require(d)?;
+    let m = own_message(d, id, &me.id)?;
     let mut state = m.status().to_string();
     let mut reason = match state.as_str() {
         "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away, or could not press Enter or finish typing it. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
