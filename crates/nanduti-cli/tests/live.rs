@@ -1412,6 +1412,7 @@ fn launch_options_apply_per_tool_and_per_session() {
         .as_str()
         .expect("id")
         .to_string();
+    assert_eq!(e.session(&none)["yolo"], false);
     let l = started(&none, 1);
     assert!(!l[0].0.iter().any(|a| a == yolo), "{:?}", l[0].0);
     assert_eq!(l[0].1, "tool");
@@ -1514,6 +1515,35 @@ fn codex_and_agy_resume_and_report_status_from_the_pane() {
                 .as_array()
                 .is_some_and(|args| { args.iter().any(|arg| arg == conversation) })
         );
+    }
+}
+
+#[test]
+fn switch_yolo_requires_the_expected_running_conversation() {
+    let e = Env::new();
+    let id = e.spawn("toggle", "original task");
+    assert!(e.until(Duration::from_secs(10), || {
+        e.session(&id)["agent_session_id"].is_string()
+    }));
+    let session = e.session(&id);
+    let old = session["agent_session_id"].as_str().unwrap();
+    let stale = e.run(&["switch", &id, "--expect-conversation", "stale", "--yolo=true"]);
+    assert!(!stale.status.success());
+    assert_eq!(e.session(&id)["running"], true);
+    for enabled in [true, false] {
+        let flag = format!("--yolo={enabled}");
+        let switched = e.json(&["switch", &id, "--expect-conversation", old, &flag]);
+        assert_eq!(switched["id"], id);
+        assert_eq!(switched["agent_session_id"], old);
+        assert_eq!(switched["yolo"], enabled);
+        assert!(e.until(Duration::from_secs(10), || {
+            e.agent_logs().last().is_some_and(|entry| {
+                let args = entry["argv"].as_array().unwrap();
+                args.iter().any(|a| a == "--resume")
+                    && args.iter().any(|a| a == old)
+                    && args.iter().any(|a| a == "--dangerously-skip-permissions") == enabled
+            })
+        }));
     }
 }
 

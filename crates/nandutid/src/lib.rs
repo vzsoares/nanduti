@@ -2,6 +2,7 @@
 //! status from hook files through file events, and serves CLI, MCP and TUI
 //! clients over a Unix socket. Steady state starts no child processes.
 
+mod codex;
 mod delivery;
 mod mcp;
 mod ops;
@@ -790,6 +791,7 @@ fn dispatch(d: &Arc<Daemon>, req: &Request) -> RpcResult {
             "pid": std::process::id(),
             "spawned": nanduti_core::spawned(),
         })),
+        "user-terminal" => ops::user_terminal(d, req.caller.pid),
         "tool" => mcp::call(d, &ctx, p),
         "instructions" => Ok(json!({ "proactive": ops::proactive(d) })),
         "upstream_import" => upstream::import_rpc(d, p),

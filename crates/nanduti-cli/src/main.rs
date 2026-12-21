@@ -101,7 +101,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             ),
             cmd(
                 "switch",
-                "switch <session-id> [--tool <cli>] [--env <name>] [--model <model>] [--effort <level>] [--yolo[=true|false]] [--prompt <handoff>] [--json]",
+                "switch <session-id> [--expect-conversation <id>] [--tool <cli>] [--env <name>] [--model <model>] [--effort <level>] [--yolo[=true|false]] [--prompt <handoff>] [--json]",
                 "switch a session's CLI, account profile, or launch options",
             ),
             cmd(
@@ -220,6 +220,11 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
                 "options",
                 "options [--json]",
                 "list configured providers, profiles, and supported launch options",
+            ),
+            cmd(
+                "user-terminal",
+                "user-terminal [--json]",
+                "verify the caller is the user cockpit watcher",
             ),
             cmd("settings", "settings <list|get|set>", "settings"),
             cmd(
@@ -626,6 +631,7 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                     ("model", Val),
                     ("effort", Val),
                     ("yolo", Bool),
+                    ("expect-conversation", Val),
                     ("prompt", Val),
                     J,
                 ],
@@ -642,6 +648,7 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                     ("environment", opt(p.opt_str("env"))),
                     ("model", opt(p.opt_str("model"))),
                     ("effort", opt(p.opt_str("effort"))),
+                    ("expect_conversation", opt(p.opt_str("expect-conversation"))),
                     ("yolo", p.opt_bool("yolo").map(Value::Bool).unwrap_or(Value::Null)),
                     ("prompt", json!(p.str("prompt"))),
                 ]),
@@ -777,7 +784,7 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
             )
         }
         "task" | "terminal" | "prompts" | "env" | "settings" => group(paths, name, rest),
-        "options" => {
+        "options" | "user-terminal" => {
             let p = parse(usage, rest, &[J], 0, 0)?;
             run(paths, &p, name, json!({}))
         }

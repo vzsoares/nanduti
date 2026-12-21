@@ -229,7 +229,12 @@ pub fn manager_awake(_d: &Daemon) -> bool {
 
 // ---- session views ----
 
-pub fn session_json(d: &Daemon, s: &Session, is_self: bool, panes: &HashMap<String, Pane>) -> Value {
+pub fn session_json(
+    defaults: Option<&BTreeMap<String, LaunchOptions>>,
+    s: &Session,
+    is_self: bool,
+    panes: &HashMap<String, Pane>,
+) -> Value {
     let pane = panes.get(&s.id);
     let mut v = json!({
         "id": s.id,
@@ -253,12 +258,27 @@ pub fn session_json(d: &Daemon, s: &Session, is_self: bool, panes: &HashMap<Stri
         }
     }
     m.insert("self".into(), json!(is_self));
-    let _ = d;
+    if let Some(defaults) = defaults
+        && let Some(tool) = launch::tool(&s.tool)
+        && !launch::yolo_flag(&tool).is_empty()
+        && let Ok(own) = own_options(s)
+    {
+        let enabled = own
+            .yolo
+            .or_else(|| defaults.get(&s.tool).and_then(|o| o.yolo))
+            .unwrap_or(false);
+        m.insert("yolo".into(), json!(enabled));
+    }
     v
 }
 
 pub fn view(d: &Daemon, s: &Session, is_self: bool) -> Value {
-    session_json(d, s, is_self, &d.panes())
+    session_json(
+        crate::ops_more::launch_defaults(&d.reader()).ok().as_ref(),
+        s,
+        is_self,
+        &d.panes(),
+    )
 }
 
 fn s_field<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -349,6 +369,69 @@ pub fn agent(d: &Daemon, ctx: &Ctx, id: &str) -> RpcResult<Session> {
     Ok(s)
 }
 
+fn cockpit(s: &Session, command: &str) -> bool {
+    let mut args = command.split_whitespace();
+    s.is_terminal()
+        && s.spawned_by.is_empty()
+        && !s.archived
+        && s.parent_id.is_empty()
+        && s.group == "chief"
+        && s.name == "cockpit"
+        && args
+            .next()
+            .and_then(|bin| Path::new(bin).file_name())
+            .is_some_and(|name| name == "zen-inbox")
+        && args.next() == Some("watch")
+        && args.next().is_none()
+}
+
+// Only use the socket peer. Inherited session IDs and conversation hints cannot prove ancestry.
+pub fn user_terminal(d: &Daemon, peer: Option<i32>) -> RpcResult {
+    let denied = || RpcError::new("not a verified user cockpit");
+    let chain = sysstat::ancestry(peer.ok_or_else(denied)?);
+    let watcher = *chain.get(1).ok_or_else(denied)?;
+    let panes = d.panes();
+    let id = chain
+        .iter()
+        .skip(1)
+        .take(2)
+        .find_map(|pid| panes.iter().find(|(_, pane)| pane.pid == *pid).map(|(id, _)| id))
+        .ok_or_else(denied)?;
+    let row = d.store().require_session(id)?;
+    if !ops_more::startup_terminals(&d.store())?
+        .iter()
+        .any(|t| t.group == row.group && t.name == row.name && t.command == "zen-inbox watch")
+    {
+        return Err(denied());
+    }
+    let out_ps = std::process::Command::new("/bin/ps")
+        .args(["-ww", "-p", &watcher.to_string(), "-o", "command="])
+        .output()
+        .map_err(|_| denied())?;
+    if !out_ps.status.success() || !cockpit(&row, &String::from_utf8_lossy(&out_ps.stdout)) {
+        return Err(denied());
+    }
+    out(json!({"verified": true}), "verified user cockpit")
+}
+
+#[test]
+fn cockpit_requires_unowned_root_terminal_and_watcher() {
+    let mut s = Session {
+        name: "cockpit".into(),
+        group: "chief".into(),
+        kind: nanduti_core::store::KIND_TERMINAL.into(),
+        ..Default::default()
+    };
+    assert!(cockpit(&s, "/home/user/bin/zen-inbox watch"));
+    assert!(!cockpit(&s, "sh -c zen-inbox watch"));
+    assert!(!cockpit(&s, "zen-inbox ask"));
+    s.parent_id = "agent".into();
+    assert!(!cockpit(&s, "zen-inbox watch"));
+    s.parent_id.clear();
+    s.spawned_by = "agent".into();
+    assert!(!cockpit(&s, "zen-inbox watch"));
+}
+
 // ---- dispatch ----
 
 pub fn cli(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
@@ -403,10 +486,11 @@ fn sessions(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         rows
     };
     let panes = d.panes();
+    let defaults = crate::ops_more::launch_defaults(&d.reader()).ok();
     let list: Vec<Value> = rows
         .iter()
         .filter(|s| !s.is_terminal())
-        .map(|s| session_json(d, s, s.id == me, &panes))
+        .map(|s| session_json(defaults.as_ref(), s, s.id == me, &panes))
         .collect();
     let text = format_list(&list);
     out(Value::Array(list), text)
@@ -1316,14 +1400,18 @@ pub fn new_id(d: &Daemon) -> RpcResult<String> {
     Err(RpcError::new("could not mint a free session id"))
 }
 
-/// The arguments and env a session's agent launches with: its own options over its tool's defaults.
-pub fn session_launch_options(d: &Daemon, s: &Session) -> RpcResult<(Vec<String>, BTreeMap<String, String>, bool)> {
-    let own: LaunchOptions = if s.launch_options.is_empty() {
-        LaunchOptions::default()
+fn own_options(s: &Session) -> RpcResult<LaunchOptions> {
+    if s.launch_options.is_empty() {
+        Ok(LaunchOptions::default())
     } else {
         serde_json::from_str(&s.launch_options)
-            .map_err(|e| RpcError::new(format!("session {} has unreadable launch options: {e}", s.id)))?
-    };
+            .map_err(|e| RpcError::new(format!("session {} has unreadable launch options: {e}", s.id)))
+    }
+}
+
+/// The arguments and env a session's agent launches with: its own options over its tool's defaults.
+pub fn session_launch_options(d: &Daemon, s: &Session) -> RpcResult<(Vec<String>, BTreeMap<String, String>, bool)> {
+    let own = own_options(s)?;
     let defaults = crate::ops_more::launch_defaults(&d.store())?
         .remove(&s.tool)
         .unwrap_or_default();
@@ -1601,6 +1689,7 @@ fn revive(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SwitchArgs {
+    expect_conversation: Option<String>,
     session_id: String,
     tool: Option<String>,
     environment: Option<String>,
@@ -1629,19 +1718,42 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let environment = a.environment.as_deref().unwrap_or(&row.environment).trim();
     let profile = check_env(&d.store(), environment)?;
     let changed_tool = tool.name != row.tool;
-    let conversation = if changed_tool {
+    let mut conversation = if changed_tool {
         uuid_v4()
     } else {
         row.agent_session_id.clone()
     };
-    if d.running(&row.id) {
-        kill_session(d, &row)?;
+    let mut previous = None;
+    if let Some(expected) = a.expect_conversation {
+        if changed_tool || expected.trim().is_empty() || expected != row.agent_session_id || !d.running(&row.id) {
+            return Err(RpcError::new("session no longer has the expected running conversation"));
+        }
+        if a.yolo.is_some() && launch::yolo_flag(&tool).is_empty() {
+            return Err(RpcError::new("tool does not support yolo"));
+        }
+        if tool.name == "codex" {
+            let pane = d
+                .panes()
+                .get(&row.id)
+                .cloned()
+                .ok_or_else(|| RpcError::new("missing Codex pane"))?;
+            conversation = crate::codex::thread(pane.pid, &row)?;
+            if d.panes().get(&row.id).map(|p| p.pid) != Some(pane.pid)
+                || d.store()
+                    .session_by_conversation(&conversation)?
+                    .is_some_and(|id| id != row.id)
+            {
+                return Err(RpcError::new("Codex session changed or belongs to another pane"));
+            }
+            if conversation != expected {
+                previous = Some(expected);
+            }
+        }
     }
-    let mut own = if changed_tool || row.launch_options.is_empty() {
+    let mut own = if changed_tool {
         LaunchOptions::default()
     } else {
-        serde_json::from_str(&row.launch_options)
-            .map_err(|e| RpcError::new(format!("session {} has unreadable launch options: {e}", row.id)))?
+        own_options(&row)?
     };
     own.yolo = a.yolo.or(own.yolo);
     own.check(&tool).map_err(RpcError::new)?;
@@ -1650,6 +1762,10 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     } else {
         serde_json::to_string(&own).map_err(|e| RpcError::new(e.to_string()))?
     };
+    crate::ops_more::launch_defaults(&d.store())?;
+    if d.running(&row.id) {
+        kill_session(d, &row)?;
+    }
     {
         let st = d.store();
         st.set_field(&row.id, SessionColumn::Tool, tool.name)?;
@@ -1667,7 +1783,7 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
                 .unwrap_or(if changed_tool { "" } else { &row.effort }),
         )?;
         st.set_field(&row.id, SessionColumn::LaunchOptions, &launch_options)?;
-        if changed_tool {
+        if changed_tool || previous.is_some() {
             st.follow_conversation(&row.id, &conversation)?;
         }
     }
@@ -1714,7 +1830,10 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let _ = d.refresh_panes();
     d.changed(&row.id);
     let fresh = d.store().require_session(&row.id)?;
-    let value = view(d, &fresh, false);
+    let mut value = view(d, &fresh, false);
+    if let Some(old) = previous {
+        value["previous_agent_session_id"] = json!(old);
+    }
     let text = format!(
         "switched {} to {}{}",
         row.name,

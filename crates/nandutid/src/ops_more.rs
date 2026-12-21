@@ -1198,7 +1198,7 @@ pub struct StartupTerminal {
     pub command: String,
 }
 
-fn startup_terminals(st: &Store) -> RpcResult<Vec<StartupTerminal>> {
+pub(crate) fn startup_terminals(st: &Store) -> RpcResult<Vec<StartupTerminal>> {
     match st.setting(STARTUP_TERMINALS_KEY)?.filter(|v| !v.is_empty()) {
         None => Ok(Vec::new()),
         Some(raw) => {
@@ -2396,10 +2396,11 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 d.reader()
                     .conn
                     .query_row("SELECT COUNT(*) FROM sessions WHERE archived = 1", [], |r| r.get(0))?;
+            let defaults = launch_defaults(&d.reader()).ok();
             let list: Vec<Value> = rows
                 .iter()
                 .map(|s| {
-                    let mut v = ops::session_json(d, s, false, &panes);
+                    let mut v = ops::session_json(defaults.as_ref(), s, false, &panes);
                     v["parent_id"] = json!(s.parent_id);
                     v["terminal"] = json!(s.is_terminal());
                     v["acked"] = json!(s.acked);
@@ -2427,7 +2428,11 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         "archived" => {
             let rows = d.store().archived_sessions(a.limit.max(1), a.offset.max(0))?;
             let panes = d.panes();
-            let list: Vec<Value> = rows.iter().map(|s| ops::session_json(d, s, false, &panes)).collect();
+            let defaults = launch_defaults(&d.reader()).ok();
+            let list: Vec<Value> = rows
+                .iter()
+                .map(|s| ops::session_json(defaults.as_ref(), s, false, &panes))
+                .collect();
             out(Value::Array(list), "")
         }
         "stats" => {
