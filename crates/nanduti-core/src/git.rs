@@ -93,12 +93,26 @@ fn is_ancestor(root: &Path, ancestor: &str, tip: &str) -> bool {
     git(root, &["merge-base", "--is-ancestor", ancestor, tip]).is_ok()
 }
 
+fn add_warning(warning: &mut Option<String>, more: String) {
+    *warning = Some(match warning.take() {
+        Some(w) => format!("{w}; {more}"),
+        None => more,
+    });
+}
+
 /// Resolve the freshest usable branch tip, keeping unpushed local base commits.
 pub fn spawn_base(root: &Path, configured: &str, fetch: bool) -> (String, Option<String>) {
     let remotes = ranked_remotes(root);
+    let mut warning = None;
     let base = if configured.is_empty() {
         if fetch && let Some(remote) = remotes.first() {
-            let _ = git(root, &["remote", "set-head", remote, "--auto"]);
+            let set_head = || git(root, &["remote", "set-head", remote, "--auto"]);
+            // set-head fails until the new default branch has been fetched.
+            if set_head().is_err() && (git(root, &["fetch", "--quiet", remote]).is_err() || set_head().is_err()) {
+                warning = Some(format!(
+                    "could not update {remote}/HEAD; the worktree base may be an old default branch"
+                ));
+            }
         }
         default_base(root)
     } else {
@@ -115,14 +129,14 @@ pub fn spawn_base(root: &Path, configured: &str, fetch: bool) -> (String, Option
                 )
                 .is_ok()
             {
-                return (base, None);
+                return (base, warning);
             }
             let Some(remote) = remotes
                 .iter()
                 .find(|r| ref_exists(root, &format!("refs/remotes/{r}/{base}")))
                 .or_else(|| remotes.first())
             else {
-                return (base, None);
+                return (base, warning);
             };
             (remote.as_str(), base.as_str())
         }
@@ -130,9 +144,11 @@ pub fn spawn_base(root: &Path, configured: &str, fetch: bool) -> (String, Option
     let tracking = format!("{remote}/{branch}");
     let tracking_ref = format!("refs/remotes/{tracking}");
     let local_ref = format!("refs/heads/{branch}");
-    let mut warning = None;
     if fetch && git(root, &["fetch", "--quiet", remote, branch]).is_err() && ref_exists(root, &tracking_ref) {
-        warning = Some(format!("could not fetch {tracking}; the worktree base may be stale"));
+        add_warning(
+            &mut warning,
+            format!("could not fetch {tracking}; the worktree base may be stale"),
+        );
     }
     if ref_exists(root, &tracking_ref) {
         if ref_exists(root, &local_ref) {
@@ -140,11 +156,10 @@ pub fn spawn_base(root: &Path, configured: &str, fetch: bool) -> (String, Option
                 return (branch.to_string(), warning);
             }
             if !is_ancestor(root, &local_ref, &tracking_ref) {
-                let diverged = format!("local {branch} and {tracking} have diverged; using {tracking}");
-                warning = Some(match warning {
-                    Some(w) => format!("{w}; {diverged}"),
-                    None => diverged,
-                });
+                add_warning(
+                    &mut warning,
+                    format!("local {branch} and {tracking} have diverged; using {tracking}"),
+                );
             }
         }
         return (tracking, warning);
@@ -354,6 +369,8 @@ mod tests {
             Some("could not fetch origin/main; the worktree base may be stale")
         );
         assert_eq!(spawn_base(&local, "origin/main", false), ("main".into(), None));
+        let warning = spawn_base(&local, "", true).1.unwrap();
+        assert!(warning.contains("could not update origin/HEAD"));
     }
 
     #[test]
@@ -376,7 +393,6 @@ mod tests {
         git(&source, &["switch", "-c", "dev"]).unwrap();
         let tip = advance_remote(&d, "dev");
         git(&d.path().join("remote"), &["symbolic-ref", "HEAD", "refs/heads/dev"]).unwrap();
-        git(&local, &["fetch", "origin"]).unwrap();
         assert_eq!(default_base(&local), "origin/main");
         assert_eq!(spawn_base(&local, "", false), ("main".into(), None));
         let (base, warning) = spawn_base(&local, "", true);
