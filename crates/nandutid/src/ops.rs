@@ -1672,16 +1672,31 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         }
     }
     row = d.store().require_session(&row.id)?;
+    let handoff = if changed_tool {
+        if a.prompt.trim().is_empty() {
+            let mut context = vec![
+                "The previous provider reached its token limit. Continue the same task from the current checkout."
+                    .to_string(),
+            ];
+            if !row.launch_prompt.trim().is_empty() {
+                context.push(format!("Original task: {}", row.launch_prompt.trim()));
+            }
+            if !row.last_prompt.trim().is_empty() && row.last_prompt.trim() != row.launch_prompt.trim() {
+                context.push(format!("Latest request: {}", row.last_prompt.trim()));
+            }
+            context.join("\n\n")
+        } else {
+            a.prompt.trim().to_string()
+        }
+    } else {
+        String::new()
+    };
     let now = now_ns();
     let plan = Plan {
         fork_from: String::new(),
         id: row.id.clone(),
         tool,
-        prompt: if changed_tool {
-            launch::compose_prompt(true, &a.prompt)
-        } else {
-            String::new()
-        },
+        prompt: launch::compose_prompt(true, &handoff),
         conversation,
         resume: !changed_tool && !row.agent_session_id.is_empty(),
         model: row.model.clone(),

@@ -1528,7 +1528,7 @@ fn switch_keeps_the_row_and_starts_a_fresh_provider_conversation() {
             .is_empty()
     }));
     let old = e.session(&id)["agent_session_id"].as_str().unwrap().to_string();
-    let switched = e.json(&["switch", &id, "--tool", "agy", "--prompt", "Continue the original task"]);
+    let switched = e.json(&["switch", &id, "--tool", "agy"]);
     assert_eq!(switched["id"], id);
     assert!(e.until(Duration::from_secs(10), || {
         e.agent_logs().iter().any(|entry| entry["tool"] == "agy")
@@ -1536,6 +1536,36 @@ fn switch_keeps_the_row_and_starts_a_fresh_provider_conversation() {
     let session = e.session(&id);
     assert_eq!(session["tool"], "agy");
     assert_ne!(session["agent_session_id"], old);
+    let agy = e
+        .agent_logs()
+        .into_iter()
+        .find(|entry| entry["tool"] == "agy")
+        .expect("agy launch log");
+    let argv = agy["argv"].as_array().expect("agy argv");
+    assert!(
+        argv.iter()
+            .any(|arg| arg.as_str().is_some_and(|s| s.contains("token limit")))
+    );
+    assert!(
+        argv.iter()
+            .any(|arg| arg.as_str().is_some_and(|s| s.contains("original task")))
+    );
+}
+
+#[test]
+fn options_lists_tools_and_profile_names_without_profile_values() {
+    let e = Env::new();
+    e.ok(&["env", "set", "second-account", "ACCOUNT_SECRET=do-not-print"]);
+    let options = e.json(&["options"]);
+    assert!(options["tools"].as_array().is_some_and(|tools| {
+        tools.iter().any(|tool| tool["name"] == "claude") && tools.iter().any(|tool| tool["name"] == "agy")
+    }));
+    assert!(
+        options["profiles"]
+            .as_array()
+            .is_some_and(|profiles| profiles.iter().any(|profile| profile == "second-account"))
+    );
+    assert!(!options.to_string().contains("do-not-print"));
 }
 
 #[test]

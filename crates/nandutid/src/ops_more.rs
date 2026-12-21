@@ -34,6 +34,7 @@ pub fn cli(d: &Arc<Daemon>, ctx: &Ctx, method: &str, p: &Value) -> RpcResult {
         "prompts.add" => prompts_add(d, p),
         "prompts.rm" => prompts_rm(d, p),
         "env.list" => env_list(d),
+        "options" => switch_options(d),
         "env.show" => env_show(d, p),
         "env.set" => env_set(d, p),
         "env.unset" => env_unset(d, p),
@@ -672,6 +673,30 @@ fn env_list(d: &Daemon) -> RpcResult {
         .collect::<Vec<_>>()
         .join("\n");
     out(Value::Array(v), text)
+}
+
+fn switch_options(d: &Daemon) -> RpcResult {
+    let profiles: Vec<String> = d.store().env_profiles()?.into_iter().map(|(name, _)| name).collect();
+    let tools: Vec<Value> = ops::AGENT_TOOLS
+        .iter()
+        .filter_map(|name| {
+            let tool = nanduti_core::launch::tool(name)?;
+            let effort: &[&str] = match *name {
+                "claude" | "codex" => &["low", "medium", "high"],
+                "pi" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                "agy" => &["none", "low", "medium", "high", "xhigh", "max"],
+                _ => &[],
+            };
+            Some(json!({
+                "name": name,
+                "model": *name != "opencode",
+                "effort": effort,
+                "yolo": !nanduti_core::launch::yolo_flag(&tool).is_empty(),
+            }))
+        })
+        .collect();
+    let value = json!({ "tools": tools, "profiles": profiles });
+    out(value, "")
 }
 
 fn env_missing(name: &str) -> RpcError {

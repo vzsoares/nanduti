@@ -216,6 +216,11 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
         &[
             cmd("prompts", "prompts <list|add|rm>", "saved prompts"),
             cmd("env", "env <list|show|set|unset|rm>", "environment profiles"),
+            cmd(
+                "options",
+                "options [--json]",
+                "list configured providers, profiles, and supported launch options",
+            ),
             cmd("settings", "settings <list|get|set>", "settings"),
             cmd(
                 "export",
@@ -389,8 +394,9 @@ const VERBS: &[(&str, &[Verb])] = &[
 ];
 
 fn help() -> String {
-    let mut h =
-        String::from("Usage: agent-manager [command]\n\nRun the interactive manager when no command is given.\n");
+    let mut h = String::from(
+        "Usage: agent-manager [command]\n\nRun the interactive manager when no command is given.\n\nToken limit?\n  agent-manager sessions                         find the session id\n  agent-manager options --json                   list providers and profiles\n  agent-manager switch <id> --env <profile>      change account, resume conversation\n  agent-manager switch <id> --tool agy           change provider, start with handoff\n\n",
+    );
     for (title, cmds) in SECTIONS {
         h.push_str(&format!("\n{title}\n"));
         for c in *cmds {
@@ -771,6 +777,10 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
             )
         }
         "task" | "terminal" | "prompts" | "env" | "settings" => group(paths, name, rest),
+        "options" => {
+            let p = parse(usage, rest, &[J], 0, 0)?;
+            run(paths, &p, name, json!({}))
+        }
         "export" => export(paths, usage, rest),
         "import" => import(paths, usage, rest),
         "type" | "issue" | "feature" | "update" | "hooks" | "snapshot" | "follow-telemetry" => {
@@ -1204,5 +1214,7 @@ mod tests {
             }
         }
         assert!(help().contains("agent-manager task claim [<task-id>] [--json]"));
+        assert!(help().contains("Token limit?"));
+        assert!(help().contains("agent-manager options --json"));
     }
 }
