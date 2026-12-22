@@ -741,7 +741,38 @@ fn a_daemon_inherits_no_caller_descriptors() {
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     // SAFETY: both are open and owned by no one else.
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: lim is a valid rlimit out-pointer.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+    let want: libc::rlim_t = 70_100;
+    if lim.rlim_cur < want {
+        lim.rlim_cur = want.min(lim.rlim_max);
+        // SAFETY: lim is a valid rlimit; the child inherits the raised soft limit.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+    }
+    // Duplicates of the write end, inherited without CLOEXEC; below and at the old cap, sparse above.
+    let mut dups = Vec::new();
+    // SAFETY: getdtablesize has no preconditions.
+    let top = unsafe { libc::getdtablesize() } - 1;
+    for min in [3, top, 65_535, 65_536, 70_000] {
+        // SAFETY: F_DUPFD returns a new owned descriptor >= min, or -1 when the limit forbids it.
+        let fd = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_DUPFD, min) };
+        if fd >= 0 {
+            // SAFETY: fd was just created and is owned by no one else.
+            dups.push(unsafe { OwnedFd::from_raw_fd(fd) });
+        } else {
+            eprintln!("skipping fd >= {min}: soft NOFILE limit {}", lim.rlim_cur);
+        }
+    }
+    // macOS caps descriptors at kern.maxfilesperproc (61440), below the old walk limit.
+    if cfg!(target_os = "linux") && lim.rlim_cur > 65_536 {
+        assert!(dups.iter().any(|d| d.as_raw_fd() >= 65_536), "no high fd created");
+    }
     e.ok(&["sessions"]);
+    drop(dups);
     drop(write);
     let mut p = libc::pollfd {
         fd: read.as_raw_fd(),

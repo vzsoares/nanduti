@@ -234,23 +234,55 @@ fn start_daemon(paths: &Paths) -> RpcResult<std::process::Child> {
         .stdout(log)
         .stderr(log2);
     // SAFETY: getdtablesize has no preconditions.
-    let max_fd = unsafe { libc::getdtablesize() }.min(65536);
-    // SAFETY: setsid and fcntl are async-signal-safe. setsid detaches the daemon
-    // from the caller's terminal and process group.
+    let max_fd = unsafe { libc::getdtablesize() }.clamp(3, FALLBACK_FD_CAP);
+    // SAFETY: setsid, close_range and fcntl are async-signal-safe and allocate
+    // nothing. setsid detaches the daemon from the caller's terminal and process group.
     unsafe {
         cmd.pre_exec(move || {
             libc::setsid();
-            // A leaked caller pipe would stay open as long as the daemon and tmux.
-            // Marked, not closed: std's exec-error pipe is in this range.
-            // shortcut: fds from 65536 up stay inherited, walk /dev/fd if a caller holds that many.
-            for fd in 3..max_fd {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
+            mark_cloexec_from_3(max_fd);
             Ok(())
         });
     }
     cmd.spawn()
         .map_err(|e| RpcError::new(format!("start nanduti daemon: {e}")))
+}
+
+/// Upper bound of the per-fd fallback walk; reached only where close_range is missing.
+const FALLBACK_FD_CAP: libc::c_int = 1 << 20;
+
+/// Marks every descriptor above stderr close-on-exec so a leaked caller pipe
+/// cannot outlive the caller in the daemon or tmux. Marked, not closed: std's
+/// exec-error pipe is in this range. Runs between fork and exec.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn mark_cloexec_from_3(max_fd: libc::c_int) {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
+    // SAFETY: close_range(3, ~0, CLOEXEC) only sets flags on open descriptors.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            !0 as libc::c_uint,
+            CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if r == 0 {
+        return;
+    }
+    // shortcut: kernels before 5.11 or a seccomp filter fall back to a bounded walk, fds past FALLBACK_FD_CAP stay inherited.
+    for fd in 3..max_fd {
+        // SAFETY: F_SETFD on any integer is memory-safe.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
+/// macOS has no close_range; its descriptor table never exceeds getdtablesize.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+unsafe fn mark_cloexec_from_3(max_fd: libc::c_int) {
+    for fd in 3..max_fd {
+        // SAFETY: F_SETFD on any integer is memory-safe.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
 }
 
 fn wait_for_socket(paths: &Paths, mut child: std::process::Child, limit: Duration) -> RpcResult<UnixStream> {
