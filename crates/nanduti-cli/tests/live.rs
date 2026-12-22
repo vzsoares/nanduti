@@ -1,11 +1,13 @@
 //! End-to-end tests against a real daemon and tmux server, each on its own
 //! socket dir and state dir, with a fake `claude` from `tests/fixtures`.
 
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,98 @@ struct Env {
     extra: Vec<(String, String)>,
     _shared: Option<RwLockReadGuard<'static, ()>>,
     _alone: Option<RwLockWriteGuard<'static, ()>>,
+    _watchdog: mpsc::Sender<()>,
+}
+
+/// A test still running after this long is hung.
+const WATCHDOG: Duration = Duration::from_secs(300);
+
+fn watchdog(dir: PathBuf) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel();
+    let name = thread::current().name().unwrap_or("?").to_string();
+    thread::spawn(move || {
+        if rx.recv_timeout(WATCHDOG) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // Not eprintln!: the harness captures it and exit would drop it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "watchdog: {name} hung for {WATCHDOG:?}, fixture {}",
+                dir.display()
+            );
+            teardown(&dir);
+            std::process::exit(101);
+        }
+    });
+    tx
+}
+
+/// A command with only the fixture's env, so tmux cannot reach the user's server.
+fn fixture_cmd(dir: &Path, program: &str) -> Command {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
+    let mut c = Command::new(program);
+    c.env_clear()
+        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .env("PATH", path)
+        .env("TMUX_TMPDIR", dir.join("tmux"))
+        .env("NANDUTI_HOME", dir.join("home"))
+        .env("NANDUTI_TMUX_SOCKET", "ntest")
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm-256color")
+        .env("LANG", "en_US.UTF-8")
+        .env("FAKE_CLAUDE_LOG", dir.join("claude.log"))
+        .env("FAKE_AGENT_LOG", dir.join("agents.log"))
+        .current_dir(dir.join("work"));
+    c
+}
+
+/// Stops the fixture's daemon and tmux server.
+fn teardown(dir: &Path) {
+    // A live daemon restarts a killed server, and a client left in a pane
+    // restarts a killed daemon, so repeat until neither comes back.
+    let alive = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    // A spare daemon still starting has no pid in daemon.lock, but holds
+    // daemon.log open from its spawn on.
+    let daemons = || {
+        let mut pids = Command::new("lsof")
+            .arg("-t")
+            .arg(dir.join("home/daemon.log"))
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        pids.push_str(&std::fs::read_to_string(dir.join("home/daemon.lock")).unwrap_or_default());
+        pids.split_whitespace()
+            .filter(|p| p.parse::<i32>().is_ok_and(|p| p > 1) && alive(p))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..5 {
+        let live = daemons();
+        for pid in &live {
+            let _ = Command::new("kill").arg(pid).stderr(Stdio::null()).status();
+        }
+        until(Duration::from_secs(5), || !live.iter().any(|p| alive(p)));
+        let _ = fixture_cmd(dir, "tmux").args(["-L", "ntest", "kill-server"]).output();
+        if live.is_empty() {
+            break;
+        }
+    }
+}
+
+fn until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if f() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    f()
 }
 
 impl Env {
@@ -39,7 +133,9 @@ impl Env {
         for sub in ["tmux", "home", "work"] {
             std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
         }
+        let _watchdog = watchdog(dir.path().to_path_buf());
         Env {
+            _watchdog,
             dir,
             extra: Vec::new(),
             _shared: shared,
@@ -65,21 +161,7 @@ impl Env {
     }
 
     fn base(&self, program: &str) -> Command {
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
-        let mut c = Command::new(program);
-        c.env_clear()
-            .env("HOME", std::env::var("HOME").unwrap_or_default())
-            .env("PATH", path)
-            .env("TMUX_TMPDIR", self.dir.path().join("tmux"))
-            .env("NANDUTI_HOME", self.home())
-            .env("NANDUTI_TMUX_SOCKET", "ntest")
-            .env("SHELL", "/bin/sh")
-            .env("TERM", "xterm-256color")
-            .env("LANG", "en_US.UTF-8")
-            .env("FAKE_CLAUDE_LOG", self.log())
-            .env("FAKE_AGENT_LOG", self.dir.path().join("agents.log"))
-            .current_dir(self.work());
+        let mut c = fixture_cmd(self.dir.path(), program);
         for (k, v) in &self.extra {
             c.env(k, v);
         }
@@ -220,15 +302,8 @@ impl Env {
         }
     }
 
-    fn until(&self, limit: Duration, mut f: impl FnMut() -> bool) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < limit {
-            if f() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        f()
+    fn until(&self, limit: Duration, f: impl FnMut() -> bool) -> bool {
+        until(limit, f)
     }
 
     fn typed(&self) -> Vec<Value> {
@@ -313,28 +388,7 @@ impl Drop for Env {
                 );
             }
         }
-        // A live daemon restarts a killed server, and a client left in a pane
-        // restarts a killed daemon, so repeat until neither comes back.
-        let alive = |pid: &str| {
-            Command::new("kill")
-                .args(["-0", pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        for _ in 0..5 {
-            let pid = std::fs::read_to_string(self.home().join("daemon.lock")).unwrap_or_default();
-            let pid = pid.trim().to_string();
-            let live = pid.parse::<i32>().is_ok_and(|p| p > 1) && alive(&pid);
-            if live {
-                let _ = Command::new("kill").arg(&pid).status();
-                self.until(Duration::from_secs(5), || !alive(&pid));
-            }
-            let _ = self.tmux(&["kill-server"]);
-            if !live {
-                break;
-            }
-        }
+        teardown(self.dir.path());
     }
 }
 
@@ -673,6 +727,35 @@ fn concurrent_senders_each_land_once() {
             "note {i}"
         );
     }
+}
+
+#[test]
+fn a_daemon_inherits_no_caller_descriptors() {
+    let e = Env::timed();
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two descriptors into the array.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: both are open and owned by no one else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    e.ok(&["sessions"]);
+    drop(write);
+    let mut p = libc::pollfd {
+        fd: read.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd.
+    let ready = unsafe { libc::poll(&mut p, 1, 10_000) };
+    assert_eq!(ready, 1, "the daemon or tmux holds the caller's pipe");
+    let mut rest = Vec::new();
+    assert_eq!(std::fs::File::from(read).read_to_end(&mut rest).expect("read"), 0);
+    let pid = std::fs::read_to_string(e.home().join("daemon.lock")).expect("daemon.lock");
+    // SAFETY: signal 0 only checks that the process exists.
+    assert_eq!(
+        unsafe { libc::kill(pid.trim().parse().expect("pid"), 0) },
+        0,
+        "daemon gone"
+    );
 }
 
 #[test]

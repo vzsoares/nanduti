@@ -233,11 +233,19 @@ fn start_daemon(paths: &Paths) -> RpcResult<std::process::Child> {
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log2);
-    // SAFETY: setsid is async-signal-safe and detaches the daemon from the
-    // caller's terminal and process group.
+    // SAFETY: getdtablesize has no preconditions.
+    let max_fd = unsafe { libc::getdtablesize() }.min(65536);
+    // SAFETY: setsid and fcntl are async-signal-safe. setsid detaches the daemon
+    // from the caller's terminal and process group.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setsid();
+            // A leaked caller pipe would stay open as long as the daemon and tmux.
+            // Marked, not closed: std's exec-error pipe is in this range.
+            // shortcut: fds from 65536 up stay inherited, walk /dev/fd if a caller holds that many.
+            for fd in 3..max_fd {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             Ok(())
         });
     }
