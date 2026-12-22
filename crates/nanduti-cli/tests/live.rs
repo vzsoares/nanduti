@@ -78,15 +78,19 @@ fn teardown(dir: &Path) {
             .is_ok_and(|s| s.success())
     };
     // A spare daemon still starting has no pid in daemon.lock, but holds
-    // daemon.log open from its spawn on.
+    // daemon.log open from its spawn on. `-c` spares any other reader of it.
     let daemons = || {
-        let mut pids = Command::new("lsof")
-            .arg("-t")
+        let lsof = Command::new("lsof")
+            .args(["-a", "-c", "nanduti", "-t"])
             .arg(dir.join("home/daemon.log"))
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        pids.push_str(&std::fs::read_to_string(dir.join("home/daemon.lock")).unwrap_or_default());
+            .output();
+        let pids = match lsof {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "lsof: {e}, a spare daemon may be left");
+                std::fs::read_to_string(dir.join("home/daemon.lock")).unwrap_or_default()
+            }
+        };
         pids.split_whitespace()
             .filter(|p| p.parse::<i32>().is_ok_and(|p| p > 1) && alive(p))
             .map(str::to_string)
