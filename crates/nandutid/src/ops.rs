@@ -644,6 +644,13 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     };
     let (id, was, pos) = {
         let st = d.store();
+        // An archive since the check above has already returned what waited.
+        if st.session(&target.id)?.is_none_or(|s| s.archived) {
+            return Err(RpcError::new(format!(
+                "session {} was archived or deleted just now, so nothing was sent",
+                target.id
+            )));
+        }
         let (id, was) = match &replaced {
             Some(old) => {
                 let note = format!(
@@ -1823,11 +1830,20 @@ pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
         capture_snapshot(d, &s.id);
     }
     let st = d.store();
+    let tx = st.conn.unchecked_transaction()?;
     st.set_archived(&s.id, archived)?;
     st.conn.execute(
         "UPDATE sessions SET archived = ?2 WHERE parent_id = ?1",
         rusqlite::params![s.id, i64::from(archived)],
     )?;
+    if archived {
+        // Cleared once the mail is returned; a start after a crash finds it.
+        st.conn.execute(
+            "UPDATE sessions SET after_turn = 'archive' WHERE id = ?1 OR parent_id = ?1",
+            [&s.id],
+        )?;
+    }
+    tx.commit()?;
     if !archived {
         let mut g = s.group.clone();
         while !g.is_empty() {
@@ -1840,7 +1856,7 @@ pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
     if archived {
         let rows = d.store().sessions(true)?;
         for c in rows.iter().filter(|c| c.id == s.id || c.parent_id == s.id) {
-            delivery::bounce_queued(d, c, "archived");
+            delivery::bounce_ended(d, c, "archived");
         }
     }
     if !archived {
@@ -2544,7 +2560,9 @@ pub fn run_after_turn(d: &Daemon, id: &str) {
     for c in children.iter().chain(std::iter::once(&s)) {
         let _ = kill_session(d, c);
         if s.after_turn == "archive" {
-            let _ = d.store().set_archived(&c.id, true);
+            let st = d.store();
+            let _ = st.set_field(&c.id, SessionColumn::AfterTurn, "archive");
+            let _ = st.set_archived(&c.id, true);
         }
     }
     // After the sweep, so a sender it archived is passed over.
@@ -2554,7 +2572,7 @@ pub fn run_after_turn(d: &Daemon, id: &str) {
         "killed"
     };
     for c in children.iter().chain(std::iter::once(&s)) {
-        delivery::bounce_queued(d, c, gone);
+        delivery::bounce_ended(d, c, gone);
     }
     let st = d.store();
     let _ = st.set_field(id, SessionColumn::AfterTurn, "");

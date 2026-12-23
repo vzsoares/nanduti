@@ -1198,7 +1198,8 @@ impl Store {
             return Ok(None);
         }
         let notices = self.conn.query_row(
-            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND auto = 1 AND sent_at > ?3",
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND auto = 1 AND sent_at > ?3
+               AND instr(fingerprint, 'bounce ') != 1",
             params![parent_id, id, reported],
             |r| r.get(0),
         )?;
@@ -1766,6 +1767,20 @@ mod tests {
 
     fn silent(s: &Store) -> bool {
         s.unreported("c").unwrap().is_some()
+    }
+
+    #[test]
+    fn returned_mail_uses_up_no_rest_notice() {
+        let s = family();
+        for n in 0..MAX_NOTICES {
+            let back = InboxMessage {
+                fingerprint: format!("bounce c {n}"),
+                auto: true,
+                ..msg("p", "c", "came back", min(1 + n))
+            };
+            s.enqueue(&back, DEFAULT_INBOX_LIMITS).unwrap();
+        }
+        assert!(s.unreported("c").unwrap().is_some_and(|u| u.notice_due()));
     }
 
     #[test]

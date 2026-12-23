@@ -4074,3 +4074,25 @@ fn mail_to_a_session_that_ends_goes_back_to_its_sender() {
         "a returned message was typed in"
     );
 }
+
+#[test]
+fn a_restart_finishes_a_return_it_cut_off() {
+    let e = Env::new();
+    let ann = e.spawn("ann", "");
+    let (target, _pane) = spawn_with_draft(&e, "target");
+    send_as(&e, &ann, &target, "queued before the stop");
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    db.busy_timeout(Duration::from_secs(10)).expect("timeout");
+    db.execute(
+        "UPDATE sessions SET archived = 1, after_turn = 'archive' WHERE id = ?1",
+        [&target],
+    )
+    .expect("as the stop left it");
+    e.ok(&["restart"]);
+    assert!(e.until(Duration::from_secs(20), || {
+        e.typed()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|t| t.contains("Your messages came back") && t.contains("> queued before the stop"))
+    }));
+}

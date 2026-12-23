@@ -229,10 +229,11 @@ relaunched.
   confirms it.
 - When a session archives or kills itself, is archived, or is deleted, what
   still waits for it goes back to each sending session as one notice with the
-  message ids and bodies (cut to fit the size limit), and `message-status`
-  says so. Messages from outside senders, terminals and archived sessions stay
-  queued, as do all of a sender's when its queue has no room for the notice. A
-  plain `kill` returns nothing: `revive` types them in.
+  message ids, send times and bodies (cut to fit the size limit), and
+  `message-status` says so. Messages from outside senders, terminals and
+  archived sessions stay queued, as do all of a sender's when its queue has no
+  room for the notice. A plain `kill` returns nothing: `revive` types them
+  in.
 - A message may be 64 KiB (upstream: 8000 bytes). `limits --json` reports
   the running daemon's cap, so clients need not hardcode it.
 - A message whose typing was cut off, or whose Enter failed, reads

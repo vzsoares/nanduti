@@ -709,6 +709,7 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
         sleep::settle(&d, &s);
         d.reconcile(&s);
     }
+    delivery::finish_returns(&d);
     d.heartbeat();
 
     let watch_tx = tx.clone();
