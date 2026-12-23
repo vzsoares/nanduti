@@ -592,6 +592,121 @@ fn send_limits_dedupe_and_pacing() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("a session cannot message itself"));
 }
 
+/// An idle session whose composer holds a draft, so its mail waits.
+fn spawn_with_draft(e: &Env, name: &str) -> (String, String) {
+    let id = e.spawn(name, "");
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(10)), "idle");
+    let pane = format!("am_{id}:^.0");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "draft"]);
+    assert!(e.until(Duration::from_secs(5), || {
+        String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", &pane]).stdout).contains("draft")
+    }));
+    (id, pane)
+}
+
+fn clear_draft(e: &Env, pane: &str) {
+    for _ in 0.."draft".len() {
+        e.tmux(&["send-keys", "-t", pane, "BSpace"]);
+    }
+}
+
+#[test]
+fn a_cancelled_message_is_kept_and_never_typed() {
+    let e = Env::new();
+    let sender = e.spawn("sender", "");
+    let (target, pane) = spawn_with_draft(&e, "target");
+    let old = send_as(&e, &sender, &target, "use port 1")["message_id"]
+        .as_i64()
+        .expect("id");
+    let cancel = || e.run_as(&sender, &["cancel-message", &old.to_string()]);
+    assert!(cancel().status.success());
+    assert!(String::from_utf8_lossy(&cancel().stderr).contains("is already cancelled"));
+    let st = e.status_of(&sender, old);
+    assert_eq!(st["state"], "cancelled", "{st}");
+    fits_message_status_schema(&st);
+    let o = e.run_as(&sender, &["wait", &target, "--timeout", "3s", "--json"]);
+    let waited: Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(waited["outcome"], "reached", "wait counts the cancelled message");
+    let again = send_as(&e, &sender, &target, "use port 1")["message_id"]
+        .as_i64()
+        .expect("same text again");
+    clear_draft(&e, &pane);
+    assert!(e.until(Duration::from_secs(20), || e.status_of(&sender, again)["state"]
+        == "delivered"));
+    assert!(e.until(Duration::from_secs(10), || !e.envelopes().is_empty()));
+    assert_eq!(e.envelopes().len(), 1);
+    assert_eq!(e.status_of(&sender, old)["state"], "cancelled");
+}
+
+#[test]
+fn send_replaces_an_earlier_message() {
+    let e = Env::new();
+    let sender = e.spawn("sender", "");
+    let other = e.spawn("other", "");
+    let (target, pane) = spawn_with_draft(&e, "target");
+    let replace = |from: &str, to: &str, body: &str, old: i64| {
+        e.run_as(from, &["send", to, body, "--replaces", &old.to_string(), "--json"])
+    };
+    let first = send_as(&e, &sender, &target, "use port 1")["message_id"]
+        .as_i64()
+        .expect("id");
+    for (o, why) in [
+        (replace(&other, &target, "no", first), "was not sent by this session"),
+        (replace(&sender, &other, "no", first), "so nothing was sent"),
+        (replace(&sender, &target, "no", 999), "was not sent by this session"),
+    ] {
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(err.contains(why), "{err}");
+    }
+    assert_eq!(e.status_of(&sender, first)["state"], "held");
+
+    let o = replace(&sender, &target, "use port 2", first);
+    let r: Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(
+        (&r["replaces"], &r["replaced_state"]),
+        (&json!(first), &json!("cancelled"))
+    );
+    assert_eq!(r["queue_position"], 1);
+    let second = r["message_id"].as_i64().expect("id");
+    let st = e.status_of(&sender, first);
+    assert_eq!(st["state"], "cancelled");
+    assert!(
+        st["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(&format!("message {second} was sent to replace it"))),
+        "{st}"
+    );
+    clear_draft(&e, &pane);
+    assert!(
+        e.until(Duration::from_secs(20), || e.status_of(&sender, second)["state"]
+            == "delivered")
+    );
+
+    let o = e.run_as(
+        &sender,
+        &["send", &target, "use port 3", "--replaces", &second.to_string()],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        text.contains(&format!("message {second} was already typed in")),
+        "{text}"
+    );
+    assert!(e.until(Duration::from_secs(20), || e.envelopes().len() == 2));
+    let env = e.envelopes();
+    assert!(env[0].contains("\nuse port 2\n"), "{}", env[0]);
+    let note = format!("----\nThis replaces message {second}, sent ");
+    assert!(env[1].contains(&note), "{}", env[1]);
+    assert!(
+        env[1].contains(", which you already have.\n\nuse port 3\n"),
+        "{}",
+        env[1]
+    );
+    let st = e.status_of(&sender, second);
+    assert_eq!(st["state"], "delivered");
+    fits_message_status_schema(&st);
+}
+
 #[test]
 fn a_message_at_the_limit_arrives_whole() {
     let e = Env::new();

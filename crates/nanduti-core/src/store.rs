@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::{RpcError, RpcResult};
@@ -130,6 +130,8 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE sessions ADD COLUMN launch_options TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE groups ADD COLUMN tool TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE sessions ADD COLUMN created_by TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE session_inbox ADD COLUMN cancelled_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE session_inbox ADD COLUMN replaced_by INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// Unix nanoseconds, as agent-manager stores times.
@@ -275,12 +277,19 @@ pub struct InboxMessage {
     pub unsubmitted_at: i64,
     pub submitted_at: i64,
     pub read_at: i64,
+    /// A cancelled row also has `delivered_at` set, so every reader of the
+    /// queue, older ones included, passes over it.
+    pub cancelled_at: i64,
+    /// The message sent in place of this one.
+    pub replaced_by: i64,
 }
 
 impl InboxMessage {
     /// The stored state; `held` is decided by the caller from the target.
     pub fn status(&self) -> &'static str {
-        if self.unsubmitted_at > 0 {
+        if self.cancelled_at > 0 {
+            "cancelled"
+        } else if self.unsubmitted_at > 0 {
             "unsubmitted"
         } else if self.dropped_at > 0 {
             "dropped"
@@ -293,6 +302,11 @@ impl InboxMessage {
         } else {
             "queued"
         }
+    }
+
+    /// The recipient has it, or it is being typed in now.
+    pub fn typed(&self) -> bool {
+        self.claimed_at > 0 && self.status() != "dropped"
     }
 }
 
@@ -311,10 +325,12 @@ fn inbox_row(r: &Row) -> rusqlite::Result<InboxMessage> {
         unsubmitted_at: r.get(10)?,
         submitted_at: r.get(11)?,
         read_at: r.get(12)?,
+        cancelled_at: r.get(13)?,
+        replaced_by: r.get(14)?,
     })
 }
 
-const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at";
+const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at, cancelled_at, replaced_by";
 
 #[derive(Debug, Clone, Copy)]
 pub struct InboxLimits {
@@ -794,7 +810,7 @@ impl Store {
              SELECT ?1, ?2, ?3, ?4, ?5, ?6
              WHERE (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0) < ?7
                AND (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at = 0) < ?8
-               AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?5 AND sent_at >= ?9)",
+               AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?5 AND sent_at >= ?9 AND cancelled_at = 0)",
             params![
                 m.session_id,
                 m.sender_id,
@@ -828,7 +844,7 @@ impl Store {
             return Err(RpcError::new(ERR_INBOX_SENDER));
         }
         if count(
-            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?3 AND sent_at >= ?4",
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?3 AND sent_at >= ?4 AND cancelled_at = 0",
             &[&m.session_id, &m.sender_id, &m.fingerprint, &dedupe_from],
         )? > 0
         {
@@ -906,11 +922,46 @@ impl Store {
     }
 
     /// Withdraw the sender's own message while nothing has claimed it.
-    pub fn cancel_message(&self, id: i64, sender_id: &str) -> rusqlite::Result<bool> {
+    pub fn cancel_message(&self, id: i64, sender_id: &str, at: i64) -> rusqlite::Result<bool> {
         Ok(self.conn.execute(
-            "DELETE FROM session_inbox WHERE id = ?1 AND sender_id = ?2 AND claimed_at = 0 AND delivered_at = 0",
-            params![id, sender_id],
+            "UPDATE session_inbox SET cancelled_at = ?3, delivered_at = ?3 WHERE id = ?1 AND sender_id = ?2 AND claimed_at = 0 AND delivered_at = 0",
+            params![id, sender_id, at],
         )? > 0)
+    }
+
+    /// Queue `m` in place of `old`, its sender's earlier message to the same
+    /// recipient. `old` is withdrawn, or if it was typed in, `typed_note`
+    /// opens the new body. Returns the new id and what became of `old`.
+    pub fn replace_message(
+        &self,
+        old: i64,
+        m: &InboxMessage,
+        typed_note: &str,
+        limits: InboxLimits,
+    ) -> RpcResult<(i64, InboxMessage)> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.cancel_message(old, &m.sender_id, m.sent_at)?;
+        let was = self
+            .message(old)?
+            .ok_or_else(|| not_found("message", &old.to_string()))?;
+        if was.replaced_by != 0 {
+            return Err(RpcError::new(format!(
+                "message {old} was already replaced by message {}; replace that one instead",
+                was.replaced_by
+            )));
+        }
+        let id = if was.typed() {
+            let body = format!("{typed_note}\n\n{}", m.body);
+            self.enqueue(&InboxMessage { body, ..m.clone() }, limits)?
+        } else {
+            self.enqueue(m, limits)?
+        };
+        self.conn.execute(
+            "UPDATE session_inbox SET replaced_by = ?2 WHERE id = ?1",
+            params![old, id],
+        )?;
+        tx.commit()?;
+        Ok((id, was))
     }
 
     /// Returns a claimed, undelivered message to the queue.
@@ -978,7 +1029,7 @@ impl Store {
     /// The recipient answered the sender: messages from that sender count as read.
     pub fn mark_read(&self, recipient: &str, sender: &str, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE session_inbox SET read_at = ?3 WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at > 0 AND dropped_at = 0 AND read_at = 0",
+            "UPDATE session_inbox SET read_at = ?3 WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at > 0 AND dropped_at = 0 AND cancelled_at = 0 AND read_at = 0",
             params![recipient, sender, at],
         )
     }
@@ -1259,19 +1310,145 @@ mod tests {
         let send = |body: &str| s.enqueue(&msg("r", "s", body, t), DEFAULT_INBOX_LIMITS).unwrap();
         let first = send("one");
         let second = send("two");
-        assert!(!s.cancel_message(first, "x").unwrap(), "another sender");
-        assert!(s.cancel_message(first, "s").unwrap());
+        assert!(!s.cancel_message(first, "x", t).unwrap(), "another sender");
+        assert!(s.cancel_message(first, "s", t).unwrap());
+        assert!(!s.cancel_message(first, "s", t).unwrap(), "already cancelled");
         assert!(!s.claim_message(first, t).unwrap());
         assert_eq!(
             s.head_message("r", t, DEFAULT_INBOX_LIMITS).unwrap().unwrap().id,
             second
         );
+        assert_eq!(s.queued_count("r").unwrap(), 1);
+        s.mark_read("r", "s", t).unwrap();
+        let kept = s.message(first).unwrap().unwrap();
+        assert_eq!((kept.status(), kept.body.as_str()), ("cancelled", "one"));
+        assert_eq!((kept.delivered_at, kept.dropped_at, kept.read_at), (t, 0, 0));
         send("one");
         assert!(s.claim_message(second, t).unwrap());
-        assert!(!s.cancel_message(second, "s").unwrap(), "claimed");
+        assert!(!s.cancel_message(second, "s", t).unwrap(), "claimed");
         s.mark_delivered(second, t).unwrap();
         s.release_claim(second).unwrap();
-        assert!(!s.cancel_message(second, "s").unwrap(), "delivered");
+        assert!(!s.cancel_message(second, "s", t).unwrap(), "delivered");
+    }
+
+    #[test]
+    fn replace_withdraws_a_waiting_message_and_annotates_a_typed_one() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        let replace =
+            |old: i64, body: &str| s.replace_message(old, &msg("r", "s", body, t), "NOTE", DEFAULT_INBOX_LIMITS);
+        let first = s.enqueue(&msg("r", "s", "one", t), DEFAULT_INBOX_LIMITS).unwrap();
+        let (second, was) = replace(first, "two").unwrap();
+        assert_eq!((was.status(), was.typed()), ("cancelled", false));
+        assert_eq!(s.message(first).unwrap().unwrap().replaced_by, second);
+        assert_eq!(s.message(second).unwrap().unwrap().body, "two");
+        assert_eq!(s.queued_count("r").unwrap(), 1);
+
+        assert!(s.claim_message(second, t).unwrap());
+        let (third, was) = replace(second, "three").unwrap();
+        assert!(was.typed(), "claimed counts as typed");
+        assert_eq!(s.message(third).unwrap().unwrap().body, "NOTE\n\nthree");
+        s.mark_delivered(second, t).unwrap();
+        let old = s.message(second).unwrap().unwrap();
+        assert_eq!((old.status(), old.replaced_by), ("delivered", third));
+
+        let e = replace(second, "four").unwrap_err();
+        assert!(
+            e.message.contains(&format!("replaced by message {third}")),
+            "{}",
+            e.message
+        );
+        assert!(replace(999, "four").is_err(), "unknown");
+
+        s.claim_message(third, t).unwrap();
+        s.mark_dropped(third, t).unwrap();
+        let (fourth, was) = replace(third, "four").unwrap();
+        assert!(!was.typed(), "dropped never reached the pane");
+        assert_eq!(s.message(fourth).unwrap().unwrap().body, "four");
+    }
+
+    #[test]
+    fn a_refused_replacement_leaves_the_old_message_waiting() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        let send = |body: &str| s.enqueue(&msg("r", "s", body, t), DEFAULT_INBOX_LIMITS).unwrap();
+        let first = send("one");
+        send("two");
+        let replace = |body: &str| s.replace_message(first, &msg("r", "s", body, t), "NOTE", DEFAULT_INBOX_LIMITS);
+        assert_eq!(replace("two").unwrap_err().message, ERR_INBOX_DUPLICATE);
+        let old = s.message(first).unwrap().unwrap();
+        assert_eq!((old.status(), old.replaced_by), ("queued", 0));
+        for i in 2..DEFAULT_INBOX_LIMITS.sender_cap {
+            send(&format!("m{i}"));
+        }
+        replace("one").expect("the withdrawn message frees its place and its text");
+    }
+
+    #[test]
+    fn a_cancel_racing_a_claim_has_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let s = Store::open(&path).unwrap();
+        let (claimer, canceller) = (Store::open(&path).unwrap(), Store::open(&path).unwrap());
+        let t = now_ns();
+        let ids: Vec<i64> = (0..200)
+            .map(|i| {
+                s.enqueue(&msg(&format!("r{i}"), "s", "x", t), DEFAULT_INBOX_LIMITS)
+                    .unwrap()
+            })
+            .collect();
+        let gate = std::sync::Barrier::new(2);
+        let (claimed, cancelled) = std::thread::scope(|scope| {
+            let (ids, gate) = (&ids, &gate);
+            let a = scope.spawn(move || {
+                ids.iter()
+                    .map(|id| {
+                        gate.wait();
+                        claimer.claim_message(*id, t).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let b = scope.spawn(move || {
+                ids.iter()
+                    .map(|id| {
+                        gate.wait();
+                        canceller.cancel_message(*id, "s", t).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        for (i, id) in ids.iter().enumerate() {
+            assert_ne!(claimed[i], cancelled[i], "message {id}");
+            let m = s.message(*id).unwrap().unwrap();
+            assert_eq!((m.claimed_at != 0, m.cancelled_at != 0), (claimed[i], cancelled[i]));
+        }
+        println!(
+            "cancel won {} of {}",
+            cancelled.iter().filter(|c| **c).count(),
+            ids.len()
+        );
+    }
+
+    #[test]
+    fn a_store_from_before_cancelled_at_keeps_its_messages() {
+        let s = Store::open_memory().unwrap();
+        for c in ["cancelled_at", "replaced_by"] {
+            s.conn
+                .execute_batch(&format!("ALTER TABLE session_inbox DROP COLUMN {c}"))
+                .unwrap();
+        }
+        s.conn
+            .execute(
+                "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at) VALUES ('r', 's', 's', 'made up', 'f', 1)",
+                [],
+            )
+            .unwrap();
+        let id = s.conn.last_insert_rowid();
+        s.migrate().unwrap();
+        let m = s.message(id).unwrap().unwrap();
+        assert_eq!((m.status(), m.body.as_str(), m.replaced_by), ("queued", "made up", 0));
+        assert!(s.cancel_message(id, "s", now_ns()).unwrap());
     }
 
     #[test]

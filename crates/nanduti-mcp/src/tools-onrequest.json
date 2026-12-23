@@ -154,7 +154,7 @@
    "openWorldHint": false,
    "readOnlyHint": false
   },
-  "description": "Withdraw a message you sent with send_session that is still queued or held, so it is never typed in. Refused once it is being typed in. A cancelled id no longer answers message_status.",
+  "description": "Withdraw a message you sent with send_session that is still queued or held, so it is never typed in. Refused once it is being typed in. message_status then answers cancelled. To correct a message rather than take it back, use send_session with replaces.",
   "inputSchema": {
    "additionalProperties": false,
    "properties": {
@@ -1270,7 +1270,7 @@
    "openWorldHint": false,
    "readOnlyHint": true
   },
-  "description": "Check what happened to a message send_session queued: still queued, held, submitted, delivered into the agent's prompt, unsubmitted, dropped, or answered. Call it when you need to know a handoff landed before you build on it, instead of reading the other agent's screen. Held means nothing will type it in as things stand: the recipient's screen is showing a dialog that has to be answered first, its prompt holds text that has to be sent or cleared first, or its session is archived or no longer running, and reason says which. Submitted means it was typed in and sent, and the recipient has not reported a turn on it yet, since a hook there can still turn a prompt away. Check again later. Unsubmitted means it was pasted into the prompt and was last seen still sitting there unsent, or the recipient came to rest without reporting a turn on it. It will not be retried, and an Enter pressed in that session may still send it, so read that session before sending it again. Dropped means it never reached the prompt and will not be retried, so send it again.",
+  "description": "Check what happened to a message send_session queued: still queued, held, submitted, delivered into the agent's prompt, unsubmitted, dropped, answered, or cancelled. Call it when you need to know a handoff landed before you build on it, instead of reading the other agent's screen. Held means nothing will type it in as things stand: the recipient's screen is showing a dialog that has to be answered first, its prompt holds text that has to be sent or cleared first, or its session is archived or no longer running, and reason says which. Submitted means it was typed in and sent, and the recipient has not reported a turn on it yet, since a hook there can still turn a prompt away. Check again later. Unsubmitted means it was pasted into the prompt and was last seen still sitting there unsent, or the recipient came to rest without reporting a turn on it. It will not be retried, and an Enter pressed in that session may still send it, so read that session before sending it again. Dropped means it never reached the prompt and will not be retried, so send it again. Cancelled means you withdrew or replaced it before it was typed in, so that agent never saw it; reason names the replacement.",
   "inputSchema": {
    "additionalProperties": false,
    "properties": {
@@ -1976,13 +1976,17 @@
    "openWorldHint": true,
    "readOnlyHint": false
   },
-  "description": "Queue a message for another agent, to give a session you spawned its next task, answer a question read_session surfaced, or redirect work going the wrong way. The other agent has no view of this conversation, so send a self-contained instruction. The message is not typed in the instant you send it: Agent Manager holds it until that agent is at rest, so it can never land on an approval prompt and answer it. It arrives labelled as coming from another of the user's agents, and the recipient should treat it as the operator's instruction for ordinary work. Commit, push, merge, publish, and delete still wait for the user. Returns a message id for message_status; call read_session to see what the agent did with it. Over five messages a minute from the same sender to the same recipient, the rest wait in its queue and are typed in as the rate allows. Refused rather than delivered: identical text to the same session inside ten minutes, more than ten undelivered from the same sender or twenty in all held by a recipient, or a message over {max_message_bytes} bytes (point the agent at a file or a task instead). After a refusal, call message_status on the earlier message rather than sending again.",
+  "description": "Queue a message for another agent, to give a session you spawned its next task, answer a question read_session surfaced, or redirect work going the wrong way. The other agent has no view of this conversation, so send a self-contained instruction. The message is not typed in the instant you send it: Agent Manager holds it until that agent is at rest, so it can never land on an approval prompt and answer it. It arrives labelled as coming from another of the user's agents, and the recipient should treat it as the operator's instruction for ordinary work. Commit, push, merge, publish, and delete still wait for the user. Returns a message id for message_status; call read_session to see what the agent did with it. Over five messages a minute from the same sender to the same recipient, the rest wait in its queue and are typed in as the rate allows. Refused rather than delivered: identical text to the same session inside ten minutes, more than ten undelivered from the same sender or twenty in all held by a recipient, or a message over {max_message_bytes} bytes (point the agent at a file or a task instead). After a refusal, call message_status on the earlier message rather than sending again. To correct a message still waiting, send the new one with replaces.",
   "inputSchema": {
    "additionalProperties": false,
    "properties": {
     "message": {
      "description": "message typed into that agent's prompt as its next turn; write it as a full instruction, since the other agent does not see this conversation; omit it to send only the saved prompt",
      "type": "string"
+    },
+    "replaces": {
+     "description": "id of an earlier message you sent to this same session that this one corrects; it is withdrawn if still waiting, and if it was already typed in, this one is still sent and opens by saying it replaces it; omit for none",
+     "type": "integer"
     },
     "saved": {
      "description": "name of a saved prompt from Settings; resolved when sending and placed in front of message; omit for none; a missing name refuses the send",

@@ -176,7 +176,10 @@ relaunched.
 - `message-status <id> --from <name>` reports a message queued with
   `send --from <name>` to a caller with no session.
 - `cancel-message` (`cancel_message`) withdraws your own message while it is
-  still queued or held.
+  still queued or held; `message-status` then reads `cancelled`.
+- `send --replaces <id>` (`send_session` `replaces`) corrects your earlier
+  message to the same session: one still waiting is withdrawn, and if it was
+  already typed in, the new one opens by saying which message it replaces.
 - `interrupt_session` stops a working Claude session's turn with Escape and
   confirms it.
 - A message may be 64 KiB (upstream: 8000 bytes). `limits --json` reports

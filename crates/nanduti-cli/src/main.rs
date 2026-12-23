@@ -65,8 +65,8 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             ),
             cmd(
                 "send",
-                "send <session-id> [\"<message>\"] [--saved <name>] [--from <name>] [--json]",
-                "queue a message; it is typed in once the session is at rest",
+                "send <session-id> [\"<message>\"] [--saved <name>] [--from <name>] [--replaces <message-id>] [--json]",
+                "queue a message; it is typed in once the session is at rest; --replaces withdraws your earlier one to that session, or says so if it was already typed in",
             ),
             cmd(
                 "message-status",
@@ -459,6 +459,15 @@ fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, Fail> {
     Ok(rpc::call(paths, method, params)?)
 }
 
+fn message_id(raw: &str) -> Result<i64, Fail> {
+    raw.parse().map_err(|_| {
+        Fail::Msg(format!(
+            "message id {} is not a number; agent-manager send prints the id it queued",
+            flags::quote(raw)
+        ))
+    })
+}
+
 /// Run a daemon method and print its answer.
 fn run(paths: &Paths, p: &Parsed, method: &str, params: Value) -> Res {
     let r = call(paths, method, params)?;
@@ -582,16 +591,24 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
         }
         "spawn" => spawn(paths, usage, rest),
         "send" => {
-            let p = parse(usage, rest, &[("saved", Val), ("from", Val), J], 1, 2)?;
+            let p = parse(
+                usage,
+                rest,
+                &[("saved", Val), ("from", Val), ("replaces", Val), J],
+                1,
+                2,
+            )?;
             let message = p.operands.get(1).cloned().unwrap_or_default();
             if message.is_empty() && p.str("saved").is_empty() {
                 return Err(Fail::Msg(format!("usage: agent-manager {usage}")));
             }
+            let replaces = p.opt_str("replaces").map(|raw| message_id(&raw)).transpose()?;
             let params = obj(&[
                 ("session_id", json!(p.operands[0])),
                 ("message", json!(message)),
                 ("saved", json!(p.str("saved"))),
                 ("from", opt(p.opt_str("from"))),
+                ("replaces", json!(replaces)),
             ]);
             run(paths, &p, "send", params)
         }
@@ -602,13 +619,7 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                 &[J]
             };
             let p = parse(usage, rest, flags, 1, 1)?;
-            let raw = &p.operands[0];
-            let id: i64 = raw.parse().map_err(|_| {
-                Fail::Msg(format!(
-                    "message id {} is not a number; agent-manager send prints the id it queued",
-                    flags::quote(raw)
-                ))
-            })?;
+            let id = message_id(&p.operands[0])?;
             let params = obj(&[("message_id", json!(id)), ("from", opt(p.opt_str("from")))]);
             run(paths, &p, name, params)
         }

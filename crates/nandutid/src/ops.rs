@@ -554,6 +554,8 @@ struct SendArgs {
     message: String,
     saved: String,
     from: Option<String>,
+    /// An earlier message of the sender's to the same session.
+    replaces: Option<i64>,
 }
 
 pub fn fingerprint(body: &str) -> String {
@@ -612,6 +614,19 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     if target.id == sender_id {
         return Err(RpcError::new("a session cannot message itself"));
     }
+    let replaced = match a.replaces {
+        Some(old) => {
+            let m = own_message(d, old, Some(&sender_id), a.from.as_deref())?;
+            if m.session_id != target.id {
+                return Err(RpcError::new(format!(
+                    "message {old} was sent to session {}, not {}, so nothing was sent",
+                    m.session_id, target.id
+                )));
+            }
+            Some(m)
+        }
+        None => None,
+    };
     deliverable(d, ctx, &target)?;
     let now = now_ns();
     let msg = InboxMessage {
@@ -623,13 +638,24 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         sent_at: now,
         ..Default::default()
     };
-    let (id, pos) = {
+    let (id, was, pos) = {
         let st = d.store();
-        let id = st.enqueue(&msg, DEFAULT_INBOX_LIMITS)?;
+        let (id, was) = match &replaced {
+            Some(old) => {
+                let note = format!(
+                    "This replaces message {}, sent {}, which you already have.",
+                    old.id,
+                    &rfc3339(old.sent_at)[11..16]
+                );
+                let (id, was) = st.replace_message(old.id, &msg, &note, DEFAULT_INBOX_LIMITS)?;
+                (id, Some(was))
+            }
+            None => (st.enqueue(&msg, DEFAULT_INBOX_LIMITS)?, None),
+        };
         if !sender_id.is_empty() {
             st.mark_read(&sender_id, &target.id, now)?;
         }
-        (id, st.queued_count(&target.id)?)
+        (id, was, st.queued_count(&target.id)?)
     };
     d.kick(Kick::Deliver(target.id.clone()));
     d.changed(&target.id);
@@ -641,10 +667,18 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     if !awake {
         text.push_str("; Agent Manager is not running, so it waits until the user opens it");
     }
-    out(
-        json!({ "message_id": id, "queue_position": pos, "manager_awake": awake }),
-        text,
-    )
+    let mut v = json!({ "message_id": id, "queue_position": pos, "manager_awake": awake });
+    if let Some(was) = was {
+        let old = was.id;
+        text.push_str(&if was.typed() {
+            format!("; message {old} was already typed in, so the new one opens by saying it replaces it")
+        } else {
+            format!("; it replaces message {old}, which will not be typed in")
+        });
+        v["replaces"] = json!(old);
+        v["replaced_state"] = json!(was.status());
+    }
+    out(v, text)
 }
 
 /// `--from` is only for a caller with no session, under a usable name.
@@ -1018,7 +1052,7 @@ fn awaits_delivery(d: &Daemon, caller: &str, s: &Session) -> bool {
         .conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND \
-             ((delivered_at = 0) OR (delivered_at > ?3 AND dropped_at = 0)))",
+             ((delivered_at = 0) OR (delivered_at > ?3 AND dropped_at = 0 AND cancelled_at = 0)))",
             rusqlite::params![s.id, caller, s.last_status_at],
             |r| r.get::<_, bool>(0),
         )
@@ -1065,8 +1099,11 @@ fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
     let me = ctx.require(d)?;
     let sid = own_message(d, id, Some(&me.id), None)?.session_id;
-    if !d.store().cancel_message(id, &me.id)? {
+    if !d.store().cancel_message(id, &me.id, now_ns())? {
         let m = own_message(d, id, Some(&me.id), None)?;
+        if m.cancelled_at != 0 {
+            return Err(RpcError::new(format!("message {id} is already cancelled")));
+        }
         let state = if m.delivered_at == 0 {
             String::new()
         } else {
@@ -1097,6 +1134,7 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let m = own_message(d, id, me.as_deref(), from.as_deref())?;
     let mut state = m.status().to_string();
     let mut reason = match state.as_str() {
+        "cancelled" => "it was withdrawn before it was typed in, so that session never saw it".to_string(),
         "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away, or could not press Enter or finish typing it. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
         "dropped" => "Agent Manager could not type it into the pane, and never retries a message; send it again".to_string(),
         "submitted" => "Agent Manager typed it into the prompt and pressed Enter, and the session has not reported a turn on it yet. A hook there can still turn it away. It reads delivered once the session reports that turn, and unsubmitted if the session comes to rest without one".to_string(),
@@ -1116,6 +1154,12 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
             );
         }
         position = Some(d.store().queue_position(&m)?);
+    }
+    if m.replaced_by != 0 {
+        if !reason.is_empty() {
+            reason.push_str("; ");
+        }
+        reason.push_str(&format!("message {} was sent to replace it", m.replaced_by));
     }
     let mut v = json!({ "message_id": m.id, "session_id": m.session_id, "body": m.body, "state": state });
     let mut text = format!("message {} to session {} is {state}", m.id, m.session_id);
