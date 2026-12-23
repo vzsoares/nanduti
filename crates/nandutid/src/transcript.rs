@@ -151,7 +151,8 @@ fn pending(text: &str) -> Vec<String> {
             said.extend(rec["attachment"]["prompt"].as_str());
         }
         for note in said.into_iter().filter(|t| t.contains(NOTIFICATION)) {
-            for tail in note.split("<task-id>").skip(1) {
+            for (at, tag) in note.match_indices("<task-id>") {
+                let tail = &note[at + tag.len()..];
                 let id = leading_id(tail);
                 if tail[id.len()..].starts_with("</task-id>") {
                     runs.retain(|r| r != id);

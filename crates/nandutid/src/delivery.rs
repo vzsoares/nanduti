@@ -198,11 +198,12 @@ pub fn quoted_last_words(d: &Daemon, s: &Session) -> String {
 }
 
 fn tail_chars(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
+    if s.chars().count() <= max {
         return s.to_string();
     }
-    std::iter::once('…').chain(s.chars().skip(n - max + 1)).collect()
+    // One of the `max` is the ellipsis.
+    let start = s.char_indices().rev().nth(max - 2).map_or(0, |(i, _)| i);
+    format!("…{}", &s[start..])
 }
 
 fn tail_lines(screen: &str, max: usize) -> String {
