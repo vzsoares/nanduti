@@ -308,16 +308,30 @@ mod tests {
         let named = dir.path().join(&name);
         // Not coreutils: uutils (Ubuntu 26.04) is multicall and exits under an unknown name.
         std::fs::copy("/bin/bash", &named).expect("copy bash");
+        // macOS kills a copied system binary that keeps its platform signature.
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("codesign")
+                .args(["-f", "-s", "-"])
+                .arg(&named)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        );
         let mut child = std::process::Command::new(&named)
             .args(["-c", "read -r _"])
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("spawn");
         let pid = i32::try_from(child.id()).expect("pid");
-        let found = (0..50).find_map(|_| {
+        // The child shows up under its own name only once it has exec'd.
+        let start = std::time::Instant::now();
+        let mut found = None;
+        while found.is_none() && start.elapsed() < std::time::Duration::from_secs(10) {
+            assert_eq!(child.try_wait().expect("wait"), None, "the probe exited");
             std::thread::sleep(std::time::Duration::from_millis(20));
-            other_program(&name, std::path::Path::new("/nonexistent"))
-        });
+            found = other_program(&name, std::path::Path::new("/nonexistent"));
+        }
         let excepted = other_program(&name, &named);
         let _ = child.kill();
         let _ = child.wait();
