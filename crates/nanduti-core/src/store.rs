@@ -134,9 +134,10 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE session_inbox ADD COLUMN replaced_by INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE session_inbox ADD COLUMN auto INTEGER NOT NULL DEFAULT 0",
     // The UPDATE runs once: a later open stops at the duplicate column. Rows
-    // that rest, or whose reports may be pruned, start as already noticed.
+    // that rest, or whose reports may be pruned, start as already noticed. The
+    // next whole second covers a session made in this one.
     "ALTER TABLE sessions ADD COLUMN rest_notice_at INTEGER NOT NULL DEFAULT 0;
-     UPDATE sessions SET rest_notice_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000000000
+     UPDATE sessions SET rest_notice_at = (CAST(strftime('%s', 'now') AS INTEGER) + 1) * 1000000000
       WHERE status IN ('idle', 'finished') OR created_at < (CAST(strftime('%s', 'now') AS INTEGER) - 86400) * 1000000000",
 ];
 
@@ -1846,7 +1847,7 @@ mod tests {
         s.insert_session(&sess("p", "parent")).unwrap();
         let now = now_ns();
         for (id, status, created) in [
-            ("resting", "idle", now - 1_000_000_000),
+            ("resting", "idle", now),
             ("busy", "working", now - 1_000_000_000),
             ("old", "working", now - ns(Duration::from_secs(90_000))),
         ] {
