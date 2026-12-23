@@ -169,10 +169,16 @@ relaunched.
 - Two live sessions cannot share a name.
 - `--json` output has sorted keys.
 - An unknown command is an error rather than opening the TUI.
-- A sender over five messages a minute to one session is queued, not
+- Everything waiting for a session is typed in as one prompt once it rests:
+  a numbered list (`1/3`, `2/3`), oldest first, each message with its own
+  sender line and fence, up to 64 KiB of text. What does not fit waits for the
+  next rest, and a single message arrives as it always did. All messages of
+  one prompt share its outcome in `message-status`.
+- A sender typed into one session over five times a minute is queued, not
   refused: the rest are typed in as the rate allows, and `message-status`
-  gives their `queue_position`. One sender may hold ten undelivered
-  messages in a recipient's queue (twenty in all).
+  gives their `queue_position`. Several messages in one prompt count once.
+  One sender may hold ten undelivered messages in a recipient's queue (twenty
+  in all).
 - `message-status <id> --from <name>` reports a message queued with
   `send --from <name>` to a caller with no session.
 - `cancel-message` (`cancel_message`) withdraws your own message while it is

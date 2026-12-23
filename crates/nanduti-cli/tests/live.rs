@@ -332,11 +332,12 @@ impl Env {
             .collect()
     }
 
+    /// Prompts that carry messages; one can carry several.
     fn envelopes(&self) -> Vec<String> {
         self.typed()
             .into_iter()
             .filter_map(|v| v.as_str().map(str::to_string))
-            .filter(|t| t.starts_with("[agent-manager] Message from"))
+            .filter(|t| t.contains("[agent-manager] Message from"))
             .collect()
     }
 
@@ -682,7 +683,7 @@ fn notices(e: &Env, about: &str) -> Vec<String> {
     e.typed()
         .into_iter()
         .filter_map(|v| v.as_str().map(str::to_string))
-        .filter(|t| t.starts_with("[agent-manager] Notice about session") && t.contains(&format!("(session {about})")))
+        .filter(|t| t.contains("[agent-manager] Notice about session") && t.contains(&format!("(session {about})")))
         .collect()
 }
 
@@ -972,14 +973,20 @@ fn over_rate_sends_queue_and_wait() {
     let sender = e.spawn("sender", "");
     let target = e.spawn("target", "");
     assert_eq!(e.wait_status(&target, &["idle"], Duration::from_secs(10)), "idle");
-    let ids: Vec<i64> = (0..7)
-        .map(|i| {
-            send_as(&e, &sender, &target, &format!("note {i}"))["message_id"]
-                .as_i64()
-                .expect("id")
-        })
-        .collect();
-    assert!(e.until(Duration::from_secs(30), || e.envelopes().len() >= 5));
+    let send = |i: usize| {
+        send_as(&e, &sender, &target, &format!("note {i}"))["message_id"]
+            .as_i64()
+            .expect("id")
+    };
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        ids.push(send(i));
+        assert!(
+            e.until(Duration::from_secs(10), || e.envelopes().len() == i + 1),
+            "note {i}"
+        );
+    }
+    ids.extend([send(5), send(6)]);
     thread::sleep(Duration::from_secs(3));
     assert_eq!(e.envelopes().len(), 5, "typed past the rate");
     let st = e.status_of(&sender, ids[5]);
@@ -1028,25 +1035,149 @@ fn fits_message_status_schema(v: &Value) {
 }
 
 #[test]
-fn unconfirmed_claim_reads_unsubmitted_not_dropped() {
+fn a_cut_off_batch_reads_unsubmitted_and_is_never_typed_again() {
     let e = Env::new();
     let sender = e.spawn("sender", "");
     let target = e.spawn("target", "");
     assert_eq!(e.wait_status(&target, &["idle"], Duration::from_secs(10)), "idle");
-    let claimed = nanduti_core::store::now_ns() - 31_000_000_000;
-    let id = {
-        let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
-        db.execute(
-            "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at) \
-             VALUES (?1, ?2, 'sender', 'cut off', 'cut off', ?3, ?3)",
-            rusqlite::params![target, sender, claimed],
-        )
-        .expect("seed");
-        db.last_insert_rowid()
+    let old = nanduti_core::store::now_ns() - 31_000_000_000;
+    let ids: Vec<i64> = {
+        let mut db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+        db.busy_timeout(Duration::from_secs(10)).expect("timeout");
+        let tx = db.transaction().expect("begin");
+        let ids = [("still waiting", 0), ("cut off 1", old), ("cut off 2", old)]
+            .map(|(body, claimed)| {
+                tx.execute(
+                    "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at) \
+                     VALUES (?1, ?2, 'sender', ?3, ?3, ?4, ?5)",
+                    rusqlite::params![target, sender, body, old, claimed],
+                )
+                .expect("seed");
+                tx.last_insert_rowid()
+            })
+            .to_vec();
+        tx.commit().expect("commit");
+        ids
     };
-    assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, id)["state"]
-        == "unsubmitted"));
-    fits_message_status_schema(&e.status_of(&sender, id));
+    for id in &ids[1..] {
+        assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, *id)["state"]
+            == "unsubmitted"));
+        fits_message_status_schema(&e.status_of(&sender, *id));
+    }
+    assert!(
+        e.until(Duration::from_secs(30), || e.status_of(&sender, ids[0])["state"]
+            == "delivered")
+    );
+    assert!(e.until(Duration::from_secs(10), || !e.envelopes().is_empty()));
+    thread::sleep(Duration::from_secs(2));
+    let env = e.envelopes();
+    assert_eq!(env.len(), 1, "{env:?}");
+    assert!(env[0].starts_with("[agent-manager] Message from"), "{}", env[0]);
+    assert!(!env[0].contains("cut off"), "{}", env[0]);
+}
+
+#[test]
+fn messages_sent_during_a_turn_arrive_as_one_turn() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "8");
+    let senders = ["red", "green"].map(|n| e.spawn(n, ""));
+    let target = e.spawn("target", "long task");
+    assert_eq!(e.wait_status(&target, &["working"], Duration::from_secs(10)), "working");
+    let sent: Vec<(&String, i64)> = [&senders[0], &senders[1], &senders[0]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, from)| {
+            let r = send_as(&e, from, &target, &format!("item {i}"));
+            (from, r["message_id"].as_i64().expect("id"))
+        })
+        .collect();
+    let withdrawn = send_as(&e, &senders[1], &target, "never mind this")["message_id"]
+        .as_i64()
+        .expect("id");
+    let o = e.run_as(&senders[1], &["cancel-message", &withdrawn.to_string()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(e.envelopes().is_empty(), "typed while the target was working");
+    assert!(e.until(Duration::from_secs(20), || !e.envelopes().is_empty()));
+    for (from, id) in &sent {
+        assert!(e.until(Duration::from_secs(10), || e.status_of(from, *id)["state"]
+            == "delivered"));
+    }
+    assert_eq!(e.status_of(&senders[1], withdrawn)["state"], "cancelled");
+    assert_eq!(
+        e.wait_status(&target, &["finished"], Duration::from_secs(20)),
+        "finished"
+    );
+    thread::sleep(Duration::from_secs(2));
+    let env = e.envelopes();
+    assert_eq!(env.len(), 1, "one turn: {env:?}");
+    let text = &env[0];
+    assert!(
+        text.starts_with("3 messages are waiting for you, oldest first."),
+        "{text}"
+    );
+    assert!(!text.contains("never mind this"), "{text}");
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} missing: {text}"));
+    let order = [
+        at("\n1/3\n"),
+        at("\nitem 0\n"),
+        at("\n2/3\n"),
+        at("\nitem 1\n"),
+        at("\n3/3\n"),
+        at("\nitem 2\n"),
+    ];
+    assert!(order.is_sorted(), "{text}");
+}
+
+#[test]
+fn the_users_message_an_agents_and_a_notice_share_one_turn() {
+    let e = Env::new().own_home();
+    let parent = e.spawn("parent", "");
+    let kid = spawn_from(&e, &parent, "kid");
+    write_transcript(&e, &kid, &[said("I couldn't finish the made-up work")]);
+    let agent = e.spawn("agent", "");
+    let pane = format!("am_{parent}:^.0");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "draft"]);
+    assert!(e.until(Duration::from_secs(5), || pane_text(&e, &parent).contains("draft")));
+    let by_agent = send_as(&e, &agent, &parent, "the build is green")["message_id"]
+        .as_i64()
+        .expect("id");
+    let by_user =
+        e.json(&["send", &parent, "Yes to 1, no to 2.", "--from", "laptop", "--json"])["message_id"].to_string();
+    rest_for(&e, &kid, 61);
+    let queued = || {
+        rusqlite::Connection::open(e.home().join("state.db"))
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0",
+                    [&parent],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .is_ok_and(|n| n == 3)
+    };
+    assert!(e.until(Duration::from_secs(40), queued), "the notice is queued");
+    clear_draft(&e, &pane);
+    assert!(e.until(Duration::from_secs(20), || !e.envelopes().is_empty()));
+    assert!(
+        e.until(Duration::from_secs(10), || e.status_of(&agent, by_agent)["state"]
+            == "delivered")
+    );
+    let user_state = || e.json(&["message-status", &by_user, "--from", "laptop", "--json"])["state"].clone();
+    assert_eq!(user_state(), "delivered");
+    thread::sleep(HEARTBEAT);
+    let env = e.envelopes();
+    assert_eq!(env.len(), 1, "{env:?}");
+    println!("{}", env[0]);
+    for part in [
+        "\n1/3\n[agent-manager] Message from another of the user's agent sessions: \"agent\"",
+        "----\nthe build is green\n----",
+        "\n2/3\n[agent-manager] Message from a sender on another of the user's machines: \"laptop\"",
+        "----\nYes to 1, no to 2.\n----",
+        "\n3/3\n[agent-manager] Notice about session \"kid\"",
+        "\n> I couldn't finish the made-up work\n",
+    ] {
+        assert!(env[0].contains(part), "{part} missing: {}", env[0]);
+    }
+    assert_eq!(notices(&e, &kid).len(), 1, "told once");
 }
 
 #[test]
@@ -1065,16 +1196,11 @@ fn concurrent_senders_each_land_once() {
             });
         }
     });
-    assert!(e.until(Duration::from_secs(30), || e.envelopes().len() >= 6));
+    let times = |i: usize| e.envelopes().join("\n").matches(&format!("\nnote {i}\n")).count();
+    assert!(e.until(Duration::from_secs(30), || (0..6).all(|i| times(i) > 0)));
     thread::sleep(Duration::from_secs(2));
-    let env = e.envelopes();
-    assert_eq!(env.len(), 6, "{env:?}");
     for i in 0..6 {
-        assert_eq!(
-            env.iter().filter(|t| t.contains(&format!("\nnote {i}\n"))).count(),
-            1,
-            "note {i}"
-        );
+        assert_eq!(times(i), 1, "note {i}: {:?}", e.envelopes());
     }
 }
 

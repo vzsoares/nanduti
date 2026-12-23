@@ -363,16 +363,23 @@ fn inbox_row(r: &Row) -> rusqlite::Result<InboxMessage> {
 
 const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at, cancelled_at, replaced_by, auto";
 
+/// Times the sender of `m` had messages typed into ?1 since ?2. Messages
+/// typed in together share one `claimed_at`.
+const TYPINGS: &str = "(SELECT COUNT(DISTINCT claimed_at) FROM session_inbox p
+    WHERE p.session_id = ?1 AND p.sender_id = m.sender_id AND p.claimed_at >= ?2)";
+
 #[derive(Debug, Clone, Copy)]
 pub struct InboxLimits {
     pub queue_cap: i64,
     /// Undelivered messages one sender may hold in a recipient's queue.
     pub sender_cap: i64,
-    /// Messages from one sender typed into a recipient per `rate_window`;
-    /// more wait in the queue.
+    /// Times one sender's messages are typed into a recipient per
+    /// `rate_window`, however many each time; more wait in the queue.
     pub rate_cap: i64,
     pub rate_window: Duration,
     pub dedupe_window: Duration,
+    /// Text typed in at one time; a first message over it still goes alone.
+    pub batch_bytes: usize,
 }
 
 pub const DEFAULT_INBOX_LIMITS: InboxLimits = InboxLimits {
@@ -381,6 +388,7 @@ pub const DEFAULT_INBOX_LIMITS: InboxLimits = InboxLimits {
     rate_cap: 5,
     rate_window: Duration::from_secs(60),
     dedupe_window: Duration::from_secs(600),
+    batch_bytes: 64 * 1024,
 };
 
 pub const ERR_INBOX_FULL: &str = "the recipient's queue is full; wait for it to read what is already queued";
@@ -892,8 +900,8 @@ impl Store {
         self.conn.query_row(&sql, [id], inbox_row).optional()
     }
 
-    /// The oldest undelivered message for a session whose sender is under
-    /// the rate at `now`; a claimed one is always returned so it resolves.
+    /// The next message to act on: one already claimed, so it resolves before
+    /// anything else is typed, or the oldest whose sender is under the rate.
     pub fn head_message(
         &self,
         session_id: &str,
@@ -902,9 +910,8 @@ impl Store {
     ) -> rusqlite::Result<Option<InboxMessage>> {
         let sql = format!(
             "SELECT {INBOX_COLS} FROM session_inbox m WHERE session_id = ?1 AND delivered_at = 0
-               AND (claimed_at != 0 OR (SELECT COUNT(*) FROM session_inbox p
-                    WHERE p.session_id = ?1 AND p.sender_id = m.sender_id AND p.claimed_at >= ?2) < ?3)
-             ORDER BY id LIMIT 1"
+               AND (claimed_at != 0 OR {TYPINGS} < ?3)
+             ORDER BY claimed_at = 0, id LIMIT 1"
         );
         let from = now - ns(limits.rate_window);
         self.conn
@@ -912,11 +919,42 @@ impl Store {
             .optional()
     }
 
-    /// The sender of `m` has had `rate_cap` messages typed into its
-    /// recipient within the window, so `m` waits.
+    /// Claim, all at `at`, the waiting messages to type in together: oldest
+    /// first, up to the first that does not fit in `batch_bytes`.
+    pub fn claim_waiting(&self, session_id: &str, at: i64, limits: InboxLimits) -> rusqlite::Result<Vec<InboxMessage>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let sql = format!(
+            "SELECT {INBOX_COLS} FROM session_inbox m WHERE session_id = ?1 AND delivered_at = 0
+               AND claimed_at = 0 AND {TYPINGS} < ?3
+             ORDER BY id"
+        );
+        let from = at - ns(limits.rate_window);
+        let mut batch: Vec<InboxMessage> = Vec::new();
+        {
+            let mut st = tx.prepare(&sql)?;
+            let mut bytes = 0;
+            for m in st.query_map(params![session_id, from, limits.rate_cap], inbox_row)? {
+                let m = m?;
+                bytes += m.body.len();
+                if !batch.is_empty() && bytes > limits.batch_bytes {
+                    break;
+                }
+                batch.push(m);
+            }
+        }
+        for m in &mut batch {
+            self.claim_message(m.id, at)?;
+            m.claimed_at = at;
+        }
+        tx.commit()?;
+        Ok(batch)
+    }
+
+    /// The sender of `m` has had messages typed into its recipient `rate_cap`
+    /// times within the window, so `m` waits.
     pub fn paced(&self, m: &InboxMessage, now: i64, limits: InboxLimits) -> rusqlite::Result<bool> {
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND claimed_at >= ?3",
+            "SELECT COUNT(DISTINCT claimed_at) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND claimed_at >= ?3",
             params![m.session_id, m.sender_id, now - ns(limits.rate_window)],
             |r| r.get(0),
         )?;
@@ -948,7 +986,7 @@ impl Store {
     }
 
     /// Claim at most once: only an unclaimed, undelivered row.
-    pub fn claim_message(&self, id: i64, at: i64) -> rusqlite::Result<bool> {
+    fn claim_message(&self, id: i64, at: i64) -> rusqlite::Result<bool> {
         Ok(self.conn.execute(
             "UPDATE session_inbox SET claimed_at = ?2 WHERE id = ?1 AND claimed_at = 0 AND delivered_at = 0",
             params![id, at],
@@ -998,26 +1036,27 @@ impl Store {
         Ok((id, was))
     }
 
-    /// Returns a claimed, undelivered message to the queue.
-    pub fn release_claim(&self, id: i64) -> rusqlite::Result<usize> {
+    /// Returns the messages claimed together at `claim` to the queue. This
+    /// and each `mark_` below settles all of them at once.
+    pub fn release_claim(&self, session_id: &str, claim: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE session_inbox SET claimed_at = 0 WHERE id = ?1 AND delivered_at = 0",
-            params![id],
+            "UPDATE session_inbox SET claimed_at = 0 WHERE session_id = ?1 AND claimed_at = ?2 AND delivered_at = 0",
+            params![session_id, claim],
         )
     }
 
-    pub fn mark_delivered(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+    pub fn mark_delivered(&self, session_id: &str, claim: i64, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE session_inbox SET delivered_at = ?2 WHERE id = ?1 AND delivered_at = 0",
-            params![id, at],
+            "UPDATE session_inbox SET delivered_at = ?3 WHERE session_id = ?1 AND claimed_at = ?2 AND delivered_at = 0",
+            params![session_id, claim, at],
         )
     }
 
     /// Typed and Enter pressed; delivered once the recipient reports a turn.
-    pub fn mark_submitted(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+    pub fn mark_submitted(&self, session_id: &str, claim: i64, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE session_inbox SET delivered_at = ?2, submitted_at = ?2 WHERE id = ?1 AND delivered_at = 0",
-            params![id, at],
+            "UPDATE session_inbox SET delivered_at = ?3, submitted_at = ?3 WHERE session_id = ?1 AND claimed_at = ?2 AND delivered_at = 0",
+            params![session_id, claim, at],
         )
     }
 
@@ -1037,17 +1076,17 @@ impl Store {
         )
     }
 
-    pub fn mark_dropped(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+    pub fn mark_dropped(&self, session_id: &str, claim: i64, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE session_inbox SET delivered_at = ?2, dropped_at = ?2 WHERE id = ?1 AND delivered_at = 0",
-            params![id, at],
+            "UPDATE session_inbox SET delivered_at = ?3, dropped_at = ?3 WHERE session_id = ?1 AND claimed_at = ?2 AND delivered_at = 0",
+            params![session_id, claim, at],
         )
     }
 
-    pub fn mark_unsubmitted(&self, id: i64, at: i64) -> rusqlite::Result<usize> {
+    pub fn mark_unsubmitted(&self, session_id: &str, claim: i64, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE session_inbox SET delivered_at = ?2, dropped_at = ?2, unsubmitted_at = ?2 WHERE id = ?1 AND delivered_at = 0",
-            params![id, at],
+            "UPDATE session_inbox SET delivered_at = ?3, dropped_at = ?3, unsubmitted_at = ?3 WHERE session_id = ?1 AND claimed_at = ?2 AND delivered_at = 0",
+            params![session_id, claim, at],
         )
     }
 
@@ -1458,8 +1497,8 @@ mod tests {
         send("one");
         assert!(s.claim_message(second, t).unwrap());
         assert!(!s.cancel_message(second, "s", t).unwrap(), "claimed");
-        s.mark_delivered(second, t).unwrap();
-        s.release_claim(second).unwrap();
+        s.mark_delivered("r", t, t).unwrap();
+        s.release_claim("r", t).unwrap();
         assert!(!s.cancel_message(second, "s", t).unwrap(), "delivered");
     }
 
@@ -1480,7 +1519,7 @@ mod tests {
         let (third, was) = replace(second, "three").unwrap();
         assert!(was.typed(), "claimed counts as typed");
         assert_eq!(s.message(third).unwrap().unwrap().body, "NOTE\n\nthree");
-        s.mark_delivered(second, t).unwrap();
+        s.mark_delivered("r", t, t).unwrap();
         let old = s.message(second).unwrap().unwrap();
         assert_eq!((old.status(), old.replaced_by), ("delivered", third));
 
@@ -1493,7 +1532,7 @@ mod tests {
         assert!(replace(999, "four").is_err(), "unknown");
 
         s.claim_message(third, t).unwrap();
-        s.mark_dropped(third, t).unwrap();
+        s.mark_dropped("r", t, t).unwrap();
         let (fourth, was) = replace(third, "four").unwrap();
         assert!(!was.typed(), "dropped never reached the pane");
         assert_eq!(s.message(fourth).unwrap().unwrap().body, "four");
@@ -1525,8 +1564,12 @@ mod tests {
         let t = now_ns();
         let ids: Vec<i64> = (0..200)
             .map(|i| {
-                s.enqueue(&msg(&format!("r{i}"), "s", "x", t), DEFAULT_INBOX_LIMITS)
-                    .unwrap()
+                let to = format!("r{i}");
+                let send = |body: &str| s.enqueue(&msg(&to, "s", body, t), DEFAULT_INBOX_LIMITS).unwrap();
+                send("before");
+                let raced = send("raced");
+                send("after");
+                raced
             })
             .collect();
         let gate = std::sync::Barrier::new(2);
@@ -1534,9 +1577,15 @@ mod tests {
             let (ids, gate) = (&ids, &gate);
             let a = scope.spawn(move || {
                 ids.iter()
-                    .map(|id| {
+                    .enumerate()
+                    .map(|(i, id)| {
                         gate.wait();
-                        claimer.claim_message(*id, t).unwrap()
+                        let batch = claimer
+                            .claim_waiting(&format!("r{i}"), t, DEFAULT_INBOX_LIMITS)
+                            .unwrap();
+                        let raced = batch.iter().any(|m| m.id == *id);
+                        assert_eq!(batch.len(), if raced { 3 } else { 2 });
+                        raced
                     })
                     .collect::<Vec<_>>()
             });
@@ -1610,7 +1659,7 @@ mod tests {
     fn typed(s: &Store, to: &str, from: &str, body: &str, at: i64) -> i64 {
         let id = s.enqueue(&msg(to, from, body, at), DEFAULT_INBOX_LIMITS).unwrap();
         s.claim_message(id, at).unwrap();
-        s.mark_delivered(id, at).unwrap();
+        s.mark_delivered(to, at, at).unwrap();
         id
     }
 
@@ -1649,7 +1698,7 @@ mod tests {
             .unwrap();
         assert!(!silent(&s), "not typed in yet");
         s.claim_message(next, min(3)).unwrap();
-        s.mark_delivered(next, min(3)).unwrap();
+        s.mark_delivered("c", min(3), min(3)).unwrap();
         assert!(silent(&s), "typed in: a new assignment");
         typed(&s, "p", "c", "done again", min(4));
         assert!(!silent(&s));
@@ -1818,33 +1867,189 @@ mod tests {
         assert!(open("busy"), "a later open marks nothing");
     }
 
+    fn send(s: &Store, from: &str, body: &str, t: i64) -> i64 {
+        s.enqueue(&msg("r", from, body, t), DEFAULT_INBOX_LIMITS).unwrap()
+    }
+
+    fn claim(s: &Store, at: i64) -> Vec<InboxMessage> {
+        s.claim_waiting("r", at, DEFAULT_INBOX_LIMITS).unwrap()
+    }
+
+    fn bodies(batch: &[InboxMessage]) -> Vec<&str> {
+        batch.iter().map(|m| m.body.as_str()).collect()
+    }
+
     #[test]
-    fn over_rate_messages_wait_their_turn() {
+    fn the_rate_counts_typings_not_messages() {
         let s = Store::open_memory().unwrap();
         let t = now_ns();
-        for i in 0..7 {
-            s.enqueue(&msg("r", "s", &format!("m{i}"), t), DEFAULT_INBOX_LIMITS)
-                .unwrap();
+        for lap in 0..5 {
+            for i in 0..3 {
+                send(&s, "s", &format!("m{lap}.{i}"), t);
+            }
+            assert_eq!(claim(&s, t + lap).len(), 3, "typing {lap}");
+            s.mark_delivered("r", t + lap, t + lap).unwrap();
         }
-        s.enqueue(&msg("r", "x", "from x", t), DEFAULT_INBOX_LIMITS).unwrap();
-        let mut typed = Vec::new();
-        while let Some(head) = s.head_message("r", t, DEFAULT_INBOX_LIMITS).unwrap() {
-            assert!(s.claim_message(head.id, t).unwrap());
-            s.mark_delivered(head.id, t).unwrap();
-            typed.push(head.body);
-        }
-        assert_eq!(typed, ["m0", "m1", "m2", "m3", "m4", "from x"]);
-        let waiting = s.message(6).unwrap().unwrap();
-        assert_eq!(waiting.body, "m5");
-        assert!(s.paced(&waiting, t, DEFAULT_INBOX_LIMITS).unwrap());
-        assert_eq!(s.queue_position(&waiting).unwrap(), 1);
-        assert_eq!(s.queue_position(&s.message(7).unwrap().unwrap()).unwrap(), 2);
-        let later = t + ns(Duration::from_secs(61));
-        assert!(!s.paced(&waiting, later, DEFAULT_INBOX_LIMITS).unwrap());
+        let waiting = [send(&s, "s", "late 1", t), send(&s, "s", "late 2", t)];
+        send(&s, "x", "from x", t);
+        let now = t + 5;
         assert_eq!(
-            s.head_message("r", later, DEFAULT_INBOX_LIMITS).unwrap().unwrap().body,
-            "m5"
+            s.head_message("r", now, DEFAULT_INBOX_LIMITS).unwrap().unwrap().body,
+            "from x"
         );
+        assert_eq!(bodies(&claim(&s, now)), ["from x"], "a sixth typing waits");
+        s.mark_delivered("r", now, now).unwrap();
+        let [first, second] = waiting.map(|id| s.message(id).unwrap().unwrap());
+        assert!(s.paced(&first, now, DEFAULT_INBOX_LIMITS).unwrap());
+        assert_eq!(s.queue_position(&first).unwrap(), 1);
+        assert_eq!(s.queue_position(&second).unwrap(), 2);
+        assert!(claim(&s, now).is_empty());
+        let later = t + ns(Duration::from_secs(60)) + 1;
+        assert!(!s.paced(&first, later, DEFAULT_INBOX_LIMITS).unwrap());
+        assert_eq!(bodies(&claim(&s, later)), ["late 1", "late 2"]);
+    }
+
+    #[test]
+    fn a_batch_is_everything_waiting_oldest_first() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        assert!(claim(&s, t).is_empty());
+        let ids: Vec<i64> = (0..20)
+            .map(|i| send(&s, &format!("s{}", i % 3), &format!("m{i}"), t))
+            .collect();
+        let batch = claim(&s, t + 1);
+        assert_eq!(batch.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
+        for m in &batch {
+            assert_eq!(s.message(m.id).unwrap().unwrap(), *m, "as stored");
+            assert_eq!(m.claimed_at, t + 1);
+        }
+        assert!(claim(&s, t + 2).is_empty(), "claimed once");
+    }
+
+    #[test]
+    fn a_batch_stops_at_the_first_message_that_does_not_fit() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        let max = DEFAULT_INBOX_LIMITS.batch_bytes;
+        let text = |c: &str, n: usize| c.repeat(n);
+        let sizes = |at: i64| claim(&s, at).iter().map(|m| m.body.len()).collect::<Vec<_>>();
+        send(&s, "s", &text("a", max - 10), t);
+        send(&s, "s", &text("b", 10), t);
+        send(&s, "s", &text("c", max - 10), t);
+        send(&s, "s", &text("d", 11), t);
+        send(&s, "s", "e", t);
+        assert_eq!(sizes(t + 1), [max - 10, 10], "exactly at the limit");
+        assert_eq!(sizes(t + 2), [max - 10], "one byte over waits");
+        send(&s, "x", &text("f", max + 70), t);
+        send(&s, "x", "g", t);
+        assert_eq!(sizes(t + 3), [11, 1], "nothing overtakes the message that waits");
+        assert_eq!(sizes(t + 4), [max + 70], "a first one over the limit goes alone");
+        assert_eq!(sizes(t + 5), [1]);
+    }
+
+    #[test]
+    fn a_batch_has_one_outcome() {
+        type Settle = fn(&Store, i64) -> rusqlite::Result<usize>;
+        let cases: [(&str, Settle); 5] = [
+            ("queued", |s, c| s.release_claim("r", c)),
+            ("delivered", |s, c| s.mark_delivered("r", c, c + 1)),
+            ("submitted", |s, c| s.mark_submitted("r", c, c + 1)),
+            ("dropped", |s, c| s.mark_dropped("r", c, c + 1)),
+            ("unsubmitted", |s, c| s.mark_unsubmitted("r", c, c + 1)),
+        ];
+        for (want, settle) in cases {
+            let s = Store::open_memory().unwrap();
+            let t = now_ns();
+            send(&s, "s", "earlier", t);
+            claim(&s, t + 1);
+            s.mark_delivered("r", t + 1, t + 1).unwrap();
+            let ids = ["one", "two", "three"].map(|b| send(&s, b, b, t));
+            assert_eq!(claim(&s, t + 2).len(), 3);
+            let late = send(&s, "s", "late", t);
+            assert_eq!(settle(&s, t + 2).unwrap(), 3, "{want}");
+            for id in ids {
+                assert_eq!(s.message(id).unwrap().unwrap().status(), want);
+            }
+            assert_eq!(s.message(late).unwrap().unwrap().status(), "queued");
+            assert_eq!(s.message(1).unwrap().unwrap().status(), "delivered");
+            let left = bodies(&claim(&s, t + 3)).join(" ");
+            let returned = if want == "queued" { "one two three late" } else { "late" };
+            assert_eq!(left, returned, "after {want}");
+        }
+    }
+
+    #[test]
+    fn a_claimed_batch_resolves_before_an_older_waiting_message() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        for lap in 0..5 {
+            send(&s, "s", &format!("m{lap}"), t);
+            claim(&s, t + lap);
+            s.mark_delivered("r", t + lap, t + lap).unwrap();
+        }
+        send(&s, "s", "held by the rate", t);
+        send(&s, "x", "cut off", t);
+        assert_eq!(bodies(&claim(&s, t + 9)), ["cut off"]);
+        let later = t + ns(Duration::from_secs(61));
+        let head = s.head_message("r", later, DEFAULT_INBOX_LIMITS).unwrap().unwrap();
+        assert_eq!((head.body.as_str(), head.claimed_at), ("cut off", t + 9));
+    }
+
+    #[test]
+    fn a_batch_reads_the_same_as_single_typings_to_the_silent_stop_rules() {
+        let run = |together: bool| {
+            let s = family();
+            let mut seen = Vec::new();
+            let mut look = |s: &Store| {
+                let u = s.unreported("c").unwrap();
+                seen.push(u.map(|u| (u.open, u.notices, u.notice_due())));
+            };
+            let deliver = |s: &Store, to: &str, at: i64| {
+                let one = InboxLimits {
+                    batch_bytes: 0,
+                    ..DEFAULT_INBOX_LIMITS
+                };
+                let limits = if together { DEFAULT_INBOX_LIMITS } else { one };
+                let mut typings = 0;
+                while !s.claim_waiting(to, at + typings, limits).unwrap().is_empty() {
+                    s.mark_delivered(to, at + typings, at + typings).unwrap();
+                    typings += 1;
+                }
+                typings
+            };
+            let queue = |to: &str, from: &str, body: &str, at: i64| {
+                s.enqueue(&msg(to, from, body, at), DEFAULT_INBOX_LIMITS).unwrap()
+            };
+            // The parent's own queue: a notice, a stranger's message, a report.
+            assert!(notice(&s, "c", min(1)));
+            look(&s);
+            queue("p", "x", "from x", min(1));
+            queue("p", "c", "done", min(2));
+            look(&s);
+            let to_parent = deliver(&s, "p", min(3));
+            look(&s);
+            // New work among other mail, then a report made before a later batch.
+            queue("c", "p", "step 1", min(4));
+            queue("c", "x", "from x", min(4));
+            queue("c", "p", "step 2", min(4));
+            look(&s);
+            let to_child = deliver(&s, "c", min(5));
+            look(&s);
+            assert!(notice(&s, "c", min(6)));
+            look(&s);
+            queue("p", "c", "done 2", min(7));
+            look(&s);
+            queue("c", "x", "only from x", min(8));
+            queue("c", "x", "and again", min(8));
+            deliver(&s, "c", min(9));
+            look(&s);
+            (seen, to_parent, to_child)
+        };
+        let (alone, together) = (run(false), run(true));
+        assert_eq!((alone.1, alone.2, together.1, together.2), (3, 3, 1, 1));
+        assert_eq!(alone.0, together.0);
+        assert_eq!(together.0[4], Some((true, 0, true)), "new work opens an assignment");
+        assert_eq!(together.0[7], None, "mail from others gives none");
     }
 
     #[test]
@@ -1860,7 +2065,7 @@ mod tests {
         let head = s.head_message("r", t, DEFAULT_INBOX_LIMITS).unwrap().unwrap();
         assert!(s.claim_message(head.id, t).unwrap());
         assert!(!s.claim_message(head.id, t).unwrap());
-        s.mark_delivered(head.id, t).unwrap();
+        s.mark_delivered("r", t, t).unwrap();
         assert!(s.enqueue(&msg("r", "z", "x", t), DEFAULT_INBOX_LIMITS).is_ok());
         assert_eq!(s.message(head.id).unwrap().unwrap().status(), "delivered");
     }
