@@ -2533,7 +2533,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                     v["terminal"] = json!(s.is_terminal());
                     v["acked"] = json!(s.acked);
                     v["last_prompt"] = json!(s.last_prompt);
-                    v["after_turn"] = json!(s.after_turn);
+                    v["after_turn"] = json!(s.pending_end());
                     v["last_status_at"] = json!(s.last_status_at);
                     v["agent_alive"] = json!(!s.is_terminal() && panes.contains_key(&s.id) && d.agent_alive(s));
                     v["queued"] = json!(queued.get(&s.id).copied().unwrap_or(0));
@@ -2786,7 +2786,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         }
         "cancel-end" => {
             let s = d.store().require_session(&a.id)?;
-            if s.after_turn.is_empty() {
+            if s.pending_end().is_empty() {
                 return out(Value::Null, "no archive or kill was pending");
             }
             let st = d.store();

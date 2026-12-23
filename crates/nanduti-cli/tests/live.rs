@@ -4084,7 +4084,7 @@ fn a_restart_finishes_a_return_it_cut_off() {
     let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
     db.busy_timeout(Duration::from_secs(10)).expect("timeout");
     db.execute(
-        "UPDATE sessions SET archived = 1, after_turn = 'archive' WHERE id = ?1",
+        "UPDATE sessions SET archived = 1, after_turn = 'archived' WHERE id = ?1",
         [&target],
     )
     .expect("as the stop left it");

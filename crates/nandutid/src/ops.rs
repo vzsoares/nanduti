@@ -11,7 +11,7 @@ use nanduti_core::git;
 use nanduti_core::launch::{self, LaunchOptions, Plan};
 use nanduti_core::rpc::{Request, RpcError, RpcResult};
 use nanduti_core::store::{
-    DEFAULT_INBOX_LIMITS, InboxMessage, Session, SessionColumn, SessionIntColumn, Store, now_ns,
+    DEFAULT_INBOX_LIMITS, InboxMessage, RETURNING_MAIL, Session, SessionColumn, SessionIntColumn, Store, now_ns,
 };
 use nanduti_core::sysstat;
 use serde::Deserialize;
@@ -1839,8 +1839,8 @@ pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
     if archived {
         // Cleared once the mail is returned; a start after a crash finds it.
         st.conn.execute(
-            "UPDATE sessions SET after_turn = 'archive' WHERE id = ?1 OR parent_id = ?1",
-            [&s.id],
+            "UPDATE sessions SET after_turn = ?2 WHERE id = ?1 OR parent_id = ?1",
+            [&s.id, RETURNING_MAIL],
         )?;
     }
     tx.commit()?;
@@ -2505,7 +2505,7 @@ fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
     let awake = manager_awake(d);
     let st = d.store();
     if a.cancel {
-        if me.after_turn.is_empty() {
+        if me.pending_end().is_empty() {
             return out(json!({ "manager_awake": awake }), "no archive or kill was pending");
         }
         st.set_field(&me.id, SessionColumn::AfterTurn, "")?;
@@ -2526,9 +2526,10 @@ fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
     let mut v = json!({ "pending": action, "manager_awake": awake });
     let past = if action == "archive" { "archived" } else { "killed" };
     let mut text = format!("this session is {past} once the current turn ends, so finish your reply now");
-    if !me.after_turn.is_empty() && me.after_turn != action {
-        v["replaced"] = json!(me.after_turn);
-        text.push_str(&format!("; this replaces the pending {}", me.after_turn));
+    let was = me.pending_end();
+    if !was.is_empty() && was != action {
+        v["replaced"] = json!(was);
+        text.push_str(&format!("; this replaces the pending {was}"));
     }
     if !awake {
         text.push_str("; Agent Manager is not running, so it happens once the user opens it");
@@ -2540,6 +2541,11 @@ fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
 pub fn run_after_turn(d: &Daemon, id: &str) {
     let Ok(Some(s)) = d.store().session(id) else { return };
     if s.after_turn.is_empty() {
+        return;
+    }
+    // Restored before its mail was returned: nothing was asked for.
+    if s.after_turn == RETURNING_MAIL {
+        let _ = d.store().set_field(id, SessionColumn::AfterTurn, "");
         return;
     }
     // A request from a run that a revive or restart already ended.
@@ -2561,7 +2567,7 @@ pub fn run_after_turn(d: &Daemon, id: &str) {
         let _ = kill_session(d, c);
         if s.after_turn == "archive" {
             let st = d.store();
-            let _ = st.set_field(&c.id, SessionColumn::AfterTurn, "archive");
+            let _ = st.set_field(&c.id, SessionColumn::AfterTurn, RETURNING_MAIL);
             let _ = st.set_archived(&c.id, true);
         }
     }

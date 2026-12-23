@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use nanduti_core::launch;
 use nanduti_core::rpc::{RpcError, RpcResult};
-use nanduti_core::store::{DEFAULT_INBOX_LIMITS, InboxMessage, Session, SessionColumn, Store, now_ns, ns};
+use nanduti_core::store::{
+    DEFAULT_INBOX_LIMITS, InboxMessage, RETURNING_MAIL, Session, SessionColumn, Store, now_ns, ns,
+};
 use serde_json::json;
 
 use crate::ops::{self, Ctx, MAX_MESSAGE_BYTES, go_quote, rand_hex};
@@ -219,7 +221,7 @@ pub fn bounce_ended(d: &Daemon, s: &Session, gone: &str) {
 /// archived ones may hold old mail that must not go out now.
 pub fn finish_returns(d: &Daemon) {
     let rows = d.store().sessions(true).unwrap_or_default();
-    for s in rows.iter().filter(|s| s.archived && s.after_turn == "archive") {
+    for s in rows.iter().filter(|s| s.archived && s.after_turn == RETURNING_MAIL) {
         bounce_ended(d, s, "archived");
     }
 }
@@ -1963,7 +1965,7 @@ mod bounce_tests {
     /// Lets a notice in only while its session still carries the mark that a
     /// start after a crash looks for.
     const NEEDS_MARK: &str = "CREATE TRIGGER needs_mark BEFORE INSERT ON session_inbox
-        WHEN NEW.auto = 1 AND (SELECT after_turn FROM sessions WHERE id = NEW.sender_id) != 'archive'
+        WHEN NEW.auto = 1 AND (SELECT after_turn FROM sessions WHERE id = NEW.sender_id) != 'archived'
         BEGIN SELECT RAISE(ABORT, 'no mark'); END";
 
     #[test]
@@ -1988,7 +1990,7 @@ mod bounce_tests {
         let fx = Fx::new(&["cut", "old", "ann"]);
         let cut = fx.send("ann", "cut", "one");
         let old = fx.send("ann", "old", "two");
-        let marked = "UPDATE sessions SET archived = 1, after_turn = 'archive' WHERE id = 'cut'";
+        let marked = "UPDATE sessions SET archived = 1, after_turn = 'archived' WHERE id = 'cut'";
         fx.d.store().conn.execute(marked, []).expect("mark");
         fx.d.store().set_archived("old", true).expect("archive");
         finish_returns(&fx.d);
@@ -2023,5 +2025,52 @@ mod bounce_tests {
             deleted.ends_with("If any of it still matters, send it to another session."),
             "{deleted}"
         );
+    }
+
+    #[test]
+    fn an_old_archive_request_is_not_a_cut_off_return() {
+        let fx = Fx::new(&["old", "ann"]);
+        let id = fx.send("ann", "old", "from long ago");
+        let left = "UPDATE sessions SET archived = 1, after_turn = 'archive' WHERE id = 'old'";
+        fx.d.store().conn.execute(left, []).expect("as an older daemon left it");
+        finish_returns(&fx.d);
+        assert!(fx.waits(id));
+        assert!(fx.notices("ann").is_empty());
+    }
+
+    #[test]
+    fn a_restored_session_with_the_mark_is_left_alone() {
+        let fx = Fx::new(&["back"]);
+        fx.end_turn("back", RETURNING_MAIL);
+        let s = fx.session("back");
+        assert_eq!(
+            (s.status.as_str(), s.archived, s.after_turn.as_str()),
+            ("idle", false, "")
+        );
+    }
+
+    #[test]
+    fn the_mark_is_never_shown_as_pending() {
+        let fx = Fx::new(&["aaaa1111"]);
+        let marked = "UPDATE sessions SET after_turn = 'archived' WHERE id = 'aaaa1111'";
+        fx.d.store().conn.execute(marked, []).expect("mark");
+        let ctx = Ctx {
+            caller: Some("aaaa1111".into()),
+            peer: None,
+            cwd: None,
+            vocab: ops::Vocab::Cli,
+        };
+        let call = |op: &str, params| ops::cli(&fx.d, &ctx, op, &params).expect(op);
+        let shown = call("tui.snapshot", json!({}));
+        assert_eq!(shown["json"]["sessions"][0]["after_turn"], "", "{shown}");
+        for (op, params) in [
+            ("tui.cancel-end", json!({ "id": "aaaa1111" })),
+            ("archive-self", json!({ "cancel": true })),
+        ] {
+            let said = call(op, params).to_string();
+            assert!(said.contains("no archive or kill was pending"), "{op}: {said}");
+        }
+        let asked = call("archive-self", json!({})).to_string();
+        assert!(!asked.contains("replace"), "{asked}");
     }
 }

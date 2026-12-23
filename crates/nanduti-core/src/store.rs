@@ -160,6 +160,9 @@ pub fn ns(d: Duration) -> i64 {
     i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
 }
 
+/// `after_turn` of an archived session whose waiting mail is not yet returned.
+pub const RETURNING_MAIL: &str = "archived";
+
 /// Session kinds: an agent session, or a plain shell terminal.
 pub const KIND_TERMINAL: &str = "terminal";
 
@@ -208,6 +211,15 @@ impl Session {
     /// Terminals are rows of the shell tool; `kind` marks nanduti-made ones.
     pub fn is_terminal(&self) -> bool {
         self.kind == KIND_TERMINAL || self.tool == KIND_TERMINAL
+    }
+
+    /// The archive or kill the session asked for, or "".
+    pub fn pending_end(&self) -> &str {
+        if self.after_turn == RETURNING_MAIL {
+            ""
+        } else {
+            &self.after_turn
+        }
     }
 }
 
