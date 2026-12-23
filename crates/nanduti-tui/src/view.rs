@@ -12,10 +12,7 @@ use crate::model::{self, Row, Session};
 
 pub const HELP: &[(&str, &str)] = &[
     ("↑/k ↓/j", "move"),
-    (
-        "enter / A",
-        "attach, wakes zzz (ctrl+q detaches) · fold a group",
-    ),
+    ("enter / A", "attach, wakes zzz (ctrl+q detaches) · fold a group"),
     ("→/l ←/h", "step into / out of a group"),
     ("K J / shift+↑↓", "reorder"),
     ("n", "new session (prompt & options in $EDITOR)"),
