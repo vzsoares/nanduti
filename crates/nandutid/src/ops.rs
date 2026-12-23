@@ -1957,6 +1957,17 @@ fn relaunch_pane(
     setup: Option<&str>,
 ) -> RpcResult<()> {
     let _spawning = lock(&d.spawn_lock);
+    let mut profile = profile.clone();
+    if s.sleeping && plan.tool.name == "claude" {
+        lock(&d.woken).insert(s.id.clone());
+        // Past both, Claude can ask whether to resume from a summary instead.
+        for limit in [
+            "CLAUDE_CODE_RESUME_THRESHOLD_MINUTES",
+            "CLAUDE_CODE_RESUME_TOKEN_THRESHOLD",
+        ] {
+            profile.entry(limit.into()).or_insert_with(|| "999999999".into());
+        }
+    }
     {
         let st = d.store();
         st.set_int(&s.id, SessionIntColumn::AgentLaunchedAt, plan.launch)?;
@@ -1964,7 +1975,7 @@ fn relaunch_pane(
         st.set_int(&s.id, SessionIntColumn::Acked, 0)?;
         st.set_field(&s.id, SessionColumn::TmuxSocket, d.socket_name())?;
     }
-    let started = start_pane_with_setup(d, s, plan, profile, in_existing, setup);
+    let started = start_pane_with_setup(d, s, plan, &profile, in_existing, setup);
     if started.is_err() && !in_existing {
         d.set_status(&s.id, "dead");
     }

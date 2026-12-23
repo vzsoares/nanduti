@@ -74,7 +74,8 @@ comma-separated; it covers the groups under them too.
   nothing.
 - A message, opening it in the TUI, `revive` or `switch` starts the agent
   again in the same conversation with its launch options. A message is typed
-  in once the agent rests. Listing, `read`, `wait` and the preview do not wake
+  in once the agent rests with an empty prompt on its screen, so it never
+  answers a question Claude asks on resume. Listing, `read`, `wait` and the preview do not wake
   it. If the agent cannot start, the session is `dead` and its messages stay
   queued.
 - It stays awake while anything is unfinished or unclear: a message waiting, a

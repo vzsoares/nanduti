@@ -89,6 +89,8 @@ pub struct Daemon {
     typed: Mutex<HashMap<String, (u64, delivery::StatusMark)>>,
     /// Sessions relaunched out of sleep that have not come to rest yet.
     waking: Mutex<HashSet<String>>,
+    /// Claude sessions relaunched out of sleep that have taken no prompt yet.
+    woken: Mutex<HashSet<String>>,
     /// When the user last looked at or opened each session in the TUI.
     looked: Mutex<HashMap<String, Instant>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
@@ -129,6 +131,7 @@ impl Daemon {
             kick: Mutex::new(None),
             typed: Mutex::new(HashMap::new()),
             waking: Mutex::new(HashSet::new()),
+            woken: Mutex::new(HashSet::new()),
             looked: Mutex::new(HashMap::new()),
             watcher: Mutex::new(None),
             started: Instant::now(),
@@ -306,6 +309,9 @@ impl Daemon {
         let changed = self.store().set_status(id, status).unwrap_or(false);
         if status != "starting" {
             lock(&self.waking).remove(id);
+            if status != "idle" {
+                lock(&self.woken).remove(id);
+            }
         }
         if changed {
             self.emit(json!({ "event": "status", "id": id, "status": status }));

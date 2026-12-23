@@ -86,13 +86,17 @@ fd = 0
 tty.setcbreak(fd)
 out("\x1b[?2004h")
 positional = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or not args[i - 1].startswith("--"))]
-record({"argv": args, "probe": os.environ.get("LAUNCH_PROBE")})
+record({"argv": args, "probe": os.environ.get("LAUNCH_PROBE"),
+        "resume_limit": os.environ.get("CLAUDE_CODE_RESUME_TOKEN_THRESHOLD")})
 if "--resume" in args and os.path.exists(os.path.join(os.environ["HOME"], "no-resume")):
     sys.exit("No conversation found")
 time.sleep(float(os.environ.get("FAKE_CLAUDE_BOOT", "0")))
 conversation = flag("--resume") or flag("--session-id") or str(uuid.uuid4())
 session_start(conversation, "resume" if "--resume" in args else "startup")
 status("idle")
+if "--resume" in args and os.path.exists(os.path.join(os.environ["HOME"], "resume-dialog")):
+    out("\r\n❯ 1. Resume from summary\r\n  2. Resume full session as-is\r\n")
+    record({"answered": os.read(fd, 64).decode()})
 if positional:
     turn(positional[0])
 out("\r\n❯ ")

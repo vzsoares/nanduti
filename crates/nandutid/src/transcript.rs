@@ -252,7 +252,7 @@ pub fn unfinished(text: &str) -> Vec<String> {
             said.extend(rec["attachment"]["prompt"].as_str());
         }
         for words in said {
-            open.retain(|o| o.prompt.trim().is_empty() || !words.contains(o.prompt.trim()));
+            open.retain(|o| o.prompt.trim().is_empty() || words.trim() != o.prompt.trim());
             let notes = words.split_once(NOTIFICATION).map(|(_, notes)| notes);
             for note in notes.iter().flat_map(|n| n.split(NOTIFICATION)) {
                 // A monitor's event has no status: it goes on.
@@ -444,7 +444,9 @@ mod tests {
         assert_eq!(left(&[armed.clone(), armed.clone()]), ["ScheduleWakeup"]);
         assert_eq!(left(&[armed.clone(), wake("w2", json!({ "stop": true }))]), none);
         assert_eq!(left(&[armed.clone(), vec![user(json!("check the build"))]]), none);
-        assert_eq!(left(&[armed, vec![user(json!("something else"))]]), ["ScheduleWakeup"]);
+        // Only the prompt itself, not a message that has its words in it.
+        let near = vec![user(json!("check the build again later"))];
+        assert_eq!(left(&[armed, near]), ["ScheduleWakeup"]);
 
         let cron = |recurring: bool| {
             let input = json!({ "cron": "0 9 * * *", "prompt": "say hi", "recurring": recurring });

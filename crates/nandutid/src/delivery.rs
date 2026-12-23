@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::ops::{self, Ctx, go_quote, rand_hex};
 use crate::transcript::{self, Transcript};
-use crate::{Daemon, Kick, lock, permission};
+use crate::{Daemon, Kick, lock, permission, sleep};
 
 const CLAIM_GRACE: Duration = Duration::from_secs(30);
 const ECHO_WAIT: Duration = Duration::from_secs(1);
@@ -30,6 +30,8 @@ const REST_BEFORE_NOTICE: Duration = Duration::from_secs(60);
 /// How long a pending background run excuses a rest; `zen-await` uses the same.
 const RUN_LIMIT: Duration = Duration::from_secs(45 * 60);
 /// How long text typed at a sleeping session waits for its agent.
+/// How long after its first sign of rest a woken agent can take to draw its prompt.
+const PROMPT_DRAWN: Duration = Duration::from_secs(5);
 const WAKE_LIMIT: Duration = Duration::from_secs(30);
 const LAST_WORDS_CHARS: usize = 1500;
 const LAST_SCREEN_LINES: usize = 30;
@@ -274,6 +276,12 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
             "session {id} is sitting on a dialog, and nothing is typed into a session while one is on its screen; read that screen and answer it"
         );
     }
+    if s.status == "idle" && !takes_text(d, id) {
+        return format!(
+            "session {id} was just woken and shows no empty prompt, so nothing is typed into it yet; read its screen with {}",
+            ctx.t("read")
+        );
+    }
     if (s.status == "idle" || s.status == "finished") && composer_has_draft(d, &s) {
         return format!(
             "session {id} has text in its prompt, and nothing is typed onto text that is already there; it is typed in once that prompt is empty, so read that screen and send or clear what it holds"
@@ -359,6 +367,10 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     if !(s.status == "idle" || s.status == "finished") || !d.agent_alive(&s) || composer_has_draft(d, &s) {
         return false;
     }
+    let start = Instant::now();
+    while !takes_text(d, id) && start.elapsed() < PROMPT_DRAWN {
+        thread::sleep(Duration::from_millis(100));
+    }
     let pane = pane_lock(id);
     let _held = lock(&pane);
     // Re-read: status may have moved while waiting for the pane.
@@ -368,7 +380,8 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     if s.sleeping {
         return true;
     }
-    if !(s.status == "idle" || s.status == "finished") || permission::ensure_clear(d, &s).is_err() {
+    if !(s.status == "idle" || s.status == "finished") || permission::ensure_clear(d, &s).is_err() || !takes_text(d, id)
+    {
         return false;
     }
     let claim = now_ns();
@@ -470,24 +483,35 @@ pub fn open(d: &Daemon, id: &str) -> RpcResult<()> {
     if asleep { wake(d, id) } else { Ok(()) }
 }
 
+/// False for a woken session until its empty prompt is on screen: Claude can
+/// open a resumed conversation with a question, which text and Enter would answer.
+fn takes_text(d: &Daemon, id: &str) -> bool {
+    let woken = lock(&d.woken).contains(id);
+    !woken || sleep::empty_prompt(d, id).unwrap_or(false)
+}
+
 /// [`open`], and wait until a woken agent can take text.
 pub fn open_to_type(d: &Arc<Daemon>, id: &str) -> RpcResult<()> {
     let events = crate::subscribe_internal(d);
     open(d, id)?;
+    let woken = lock(&d.woken).contains(id);
+    if !woken {
+        return Ok(());
+    }
     let deadline = Instant::now() + WAKE_LIMIT;
     loop {
         let s = d.store().require_session(id)?;
         if s.status == "dead" {
             break;
         }
-        if !d.waking(&s) {
+        if !d.waking(&s) && takes_text(d, id) {
             return Ok(());
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        let _ = events.recv_timeout(left.min(Duration::from_secs(1)));
+        let _ = events.recv_timeout(left.min(Duration::from_millis(250)));
     }
     Err(RpcError::new(format!(
         "session {id} was asleep and did not come back in time, so nothing was typed into it; open it to see why"

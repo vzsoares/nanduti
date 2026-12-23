@@ -236,8 +236,7 @@ fn check(
     if let Some(why) = pane.awake() {
         return Ok(Err(why));
     }
-    let lines = d.tmux(&["capture-pane", "-p", "-e", "-t", &Daemon::target(id)])?;
-    if !empty_composer(&lines, pane.cursor) {
+    if !empty_prompt(d, id)? {
         return Ok(Err("its prompt is not empty, or cannot be read".into()));
     }
     if let Some(why) = unfinished(d, &s, window, reads) {
@@ -300,6 +299,12 @@ fn pane_state(d: &Daemon, id: &str) -> RpcResult<Pane> {
     line.first()
         .and_then(|l| Pane::parse(l))
         .ok_or_else(|| RpcError::new("tmux says nothing about its pane"))
+}
+
+/// Whether the agent's screen shows a prompt with nothing in it.
+pub(crate) fn empty_prompt(d: &Daemon, id: &str) -> RpcResult<bool> {
+    let lines = d.tmux(&["capture-pane", "-p", "-e", "-t", &Daemon::target(id)])?;
+    Ok(empty_composer(&lines, pane_state(d, id)?.cursor))
 }
 
 /// The cursor is right after `❯ ` and only dim text, a placeholder, follows.

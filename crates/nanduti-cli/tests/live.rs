@@ -2074,6 +2074,12 @@ fn an_idle_session_sleeps_and_a_message_wakes_it_once() {
     let starts = launches(&e, &conv);
     assert_eq!(starts.len(), 2, "{starts:?}");
     assert!(has_pair(&starts[1], "--resume", &conv), "{starts:?}");
+    let limits: Vec<Value> = e.typed().iter().map(|v| v["resume_limit"].clone()).collect();
+    assert_eq!(
+        limits.iter().filter(|l| l.is_string()).count(),
+        1,
+        "only the wake: {limits:?}"
+    );
 }
 
 #[test]
@@ -2352,6 +2358,78 @@ fn the_tui_marks_a_sleeping_session_and_opening_it_wakes_it() {
     e.tmux(&["send-keys", "-t", "tui", "Enter"]);
     let arrived = || e.typed().iter().filter(|v| *v == "typed in the list").count() == 1;
     assert!(e.until(Duration::from_secs(20), arrived), "{}", screen());
+
+    // One that is dead, not asleep, is refused at once and stays dead.
+    e.ok(&["kill", &typed]);
+    e.tmux(&["send-keys", "-t", "tui", "Space"]);
+    e.tmux(&["send-keys", "-t", "tui", "-l", "to nobody"]);
+    e.tmux(&["send-keys", "-t", "tui", "Enter"]);
+    let refused = || screen().contains("is not running");
+    assert!(e.until(Duration::from_secs(5), refused), "{}", screen());
+    assert_eq!(e.session(&typed)["status"], "dead");
+}
+
+#[test]
+fn nothing_is_typed_into_a_question_a_woken_agent_asks() {
+    let e = sleepy();
+    let (id, _) = resumable(&e, "worker");
+    assert_sleeps(&e, &id);
+    std::fs::write(e.dir.path().join("resume-dialog"), "").expect("write");
+    let msg = send_from_outside(&e, &id, "not-an-answer");
+    let pane = format!("am_{id}:^.0");
+    let asks = || {
+        String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", &pane]).stdout).contains("Resume from summary")
+    };
+    assert!(e.until(Duration::from_secs(20), asks));
+    thread::sleep(HEARTBEAT * 2);
+    let answers = || e.typed().iter().filter(|v| v["answered"].is_string()).count();
+    assert_eq!((answers(), times_typed(&e, "not-an-answer")), (0, 0));
+    let v = e.json(&["message-status", &msg.to_string(), "--from", "tester"]);
+    assert_eq!(v["state"], "held", "{v}");
+    assert!(
+        v["reason"].as_str().expect("reason").contains("shows no empty prompt"),
+        "{v}"
+    );
+    assert!(!sleeps(&e, &id));
+
+    e.tmux(&["send-keys", "-t", &pane, "2"]);
+    assert!(e.until(Duration::from_secs(30), || times_typed(&e, "not-an-answer") == 1));
+    assert_eq!(answers(), 1);
+}
+
+/// The daemon stopped after it marked them asleep and before it closed them.
+#[test]
+fn a_daemon_stopped_while_putting_to_sleep_settles_at_its_next_start() {
+    let e = Env::new().own_home();
+    let (alive, conv) = resumable(&e, "alive");
+    let (ended, other) = resumable(&e, "ended");
+    let daemon = std::fs::read_to_string(e.home().join("daemon.lock")).expect("pid");
+    assert!(
+        Command::new("kill")
+            .arg(daemon.trim())
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert!(e.until(Duration::from_secs(10), || !process_runs(daemon.trim())));
+    let agent = agent_pid(&e, &ended);
+    assert!(Command::new("kill").arg(&agent).status().expect("kill").success());
+    assert!(e.until(Duration::from_secs(10), || !process_runs(&agent)));
+    assert!(has_pane(&e, &ended), "its shell is left");
+    {
+        let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+        db.execute("UPDATE sessions SET sleeping = 1", []).expect("mark");
+    }
+    let s = e.session(&alive);
+    assert_eq!((&s["running"], s.get("sleeping")), (&json!(true), None), "{s}");
+    let s = e.session(&ended);
+    assert_eq!((&s["running"], &s["sleeping"]), (&json!(false), &json!(true)), "{s}");
+    assert!(!has_pane(&e, &ended));
+    send_from_outside(&e, &alive, "to-alive");
+    send_from_outside(&e, &ended, "to-ended");
+    let both = || times_typed(&e, "to-alive") == 1 && times_typed(&e, "to-ended") == 1;
+    assert!(e.until(Duration::from_secs(40), both), "{:?}", e.envelopes());
+    assert_eq!((launches(&e, &conv).len(), launches(&e, &other).len()), (1, 2));
 }
 
 #[test]
