@@ -2052,6 +2052,26 @@ fn a_tool_that_never_draws_does_not_start_for_ever() {
 }
 
 #[test]
+fn a_revive_right_after_a_kill_never_reads_dead() {
+    let e = Env::new();
+    let log = e.dir.path().join("agents.log").display().to_string();
+    let launch_env = format!("FAKE_AGENT_LOG={log}");
+    let s = e.json(&["spawn", "--tool", "codex", "--launch-env", &launch_env]);
+    let id = s["id"].as_str().expect("id").to_string();
+    let begun = Instant::now();
+    let (mut laps, mut dead) = (0, 0);
+    while begun.elapsed() < Duration::from_secs(15) {
+        e.ok(&["kill", &id]);
+        e.ok(&["revive", &id]);
+        laps += 1;
+        // Long enough for the events of the kill to be handled.
+        thread::sleep(Duration::from_millis(150));
+        dead += usize::from(e.session(&id)["status"] == "dead");
+    }
+    assert_eq!(dead, 0, "of {laps} revives");
+}
+
+#[test]
 fn codex_and_agy_resume_and_report_status_from_the_pane() {
     let e = Env::timed();
     for (name, tool, conversation, yolo_flag) in [

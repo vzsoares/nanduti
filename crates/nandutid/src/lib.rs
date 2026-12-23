@@ -422,8 +422,13 @@ impl Daemon {
         if s.archived {
             return;
         }
+        // Relaunching: the last agent's files change before the new pane is
+        // there, and on_sessions_changed settles a pane that never comes.
+        let opening = s.status == "starting" && !self.running(&s.id);
         if ext == "agent" {
-            self.reconcile(&s);
+            if !opening {
+                self.reconcile(&s);
+            }
             return;
         }
         // A hook still running in a killed agent's tree must not bring it back.
@@ -436,12 +441,13 @@ impl Daemon {
                     self.apply_hook_status(&s, st);
                 }
             }
+            Err(_) if opening => {}
             Err(_) => self.reconcile(&s),
         }
     }
 
     fn on_sessions_changed(&self) {
-        // A spawn between its row insert and its pane would read as dead here.
+        // A launch whose pane is not there yet would read as dead here.
         // try_lock: a spawn can hold the lock through a git fetch.
         let _spawning = match self.spawn_lock.try_lock() {
             Ok(g) => g,

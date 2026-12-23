@@ -1947,6 +1947,32 @@ fn original_prompt(s: &Session) -> String {
     launch::compose_prompt(named, &s.launch_prompt)
 }
 
+/// Mark the session starting and open its pane. The spawn lock keeps the main
+/// loop from reading it as dead in between.
+fn relaunch_pane(
+    d: &Daemon,
+    s: &Session,
+    plan: &Plan,
+    profile: &BTreeMap<String, String>,
+    in_existing: bool,
+    setup: Option<&str>,
+) -> RpcResult<()> {
+    let _spawning = lock(&d.spawn_lock);
+    {
+        let st = d.store();
+        st.set_int(&s.id, SessionIntColumn::AgentLaunchedAt, plan.launch)?;
+        st.set_status(&s.id, "starting")?;
+        st.set_int(&s.id, SessionIntColumn::Acked, 0)?;
+        st.set_field(&s.id, SessionColumn::TmuxSocket, d.socket_name())?;
+    }
+    let started = start_pane_with_setup(d, s, plan, profile, in_existing, setup);
+    if started.is_err() && !in_existing {
+        d.set_status(&s.id, "dead");
+    }
+    let _ = d.refresh_panes();
+    started
+}
+
 /// Revive with the session's relaunch lock already held.
 pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
     if s.archived {
@@ -2005,15 +2031,7 @@ pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
     } else {
         plan
     };
-    {
-        let st = d.store();
-        st.set_int(&s.id, SessionIntColumn::AgentLaunchedAt, now)?;
-        st.set_status(&s.id, "starting")?;
-        st.set_int(&s.id, SessionIntColumn::Acked, 0)?;
-        st.set_field(&s.id, SessionColumn::TmuxSocket, d.socket_name())?;
-    }
-    start_pane_with_setup(d, s, &plan, &profile, running, setup.as_deref())?;
-    let _ = d.refresh_panes();
+    relaunch_pane(d, s, &plan, &profile, running, setup.as_deref())?;
     d.changed(&s.id);
     Ok(())
 }
@@ -2187,16 +2205,8 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         effort: row.effort.clone(),
         launch: now,
     };
-    {
-        let st = d.store();
-        st.set_int(&row.id, SessionIntColumn::AgentLaunchedAt, now)?;
-        st.set_status(&row.id, "starting")?;
-        st.set_int(&row.id, SessionIntColumn::Acked, 0)?;
-        st.set_field(&row.id, SessionColumn::TmuxSocket, d.socket_name())?;
-    }
     let setup = unstarted.as_ref().and_then(|u| u.setup.as_deref());
-    start_pane_with_setup(d, &row, &plan, &profile, false, setup)?;
-    let _ = d.refresh_panes();
+    relaunch_pane(d, &row, &plan, &profile, false, setup)?;
     d.changed(&row.id);
     let fresh = d.store().require_session(&row.id)?;
     let mut value = view(d, &fresh, false);
