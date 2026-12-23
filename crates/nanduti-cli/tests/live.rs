@@ -1953,7 +1953,15 @@ fn mcp_over_stdio_from_a_session() {
 
 /// Sessions sleep after two seconds at rest.
 fn sleepy() -> Env {
-    let e = Env::new().own_home().with("NANDUTI_SLEEP_SECS", "2");
+    sleepy_booting("0")
+}
+
+/// As `sleepy`, with agents that take `secs` to start.
+fn sleepy_booting(secs: &str) -> Env {
+    let e = Env::new()
+        .own_home()
+        .with("NANDUTI_SLEEP_SECS", "2")
+        .with("FAKE_CLAUDE_BOOT", secs);
     e.ok(&["settings", "set", "sleep_after", "15m"]);
     e
 }
@@ -2011,7 +2019,7 @@ fn send_from_outside(e: &Env, to: &str, body: &str) -> i64 {
 
 #[test]
 fn an_idle_session_sleeps_and_a_message_wakes_it_once() {
-    let e = sleepy().with("FAKE_CLAUDE_BOOT", "1");
+    let e = sleepy_booting("4");
     let (id, conv) = resumable(&e, "worker");
     let agent = agent_pid(&e, &id);
     let screen = e.ok(&["read", &id]);
@@ -2033,8 +2041,26 @@ fn an_idle_session_sleeps_and_a_message_wakes_it_once() {
     assert!(sleeps(&e, &id));
     assert_eq!(launches(&e, &conv).len(), 1);
 
-    // One is withdrawn while the agent comes back; the rest go in together.
+    // Released MCP clients validate this list, so it says nothing new.
     let sender = e.spawn("sender", "");
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "list_sessions", "arguments": {} } });
+    let o = e.shell_as(
+        &sender,
+        &format!("echo '{list}' | '{}' mcp", env!("CARGO_BIN_EXE_nanduti")),
+    );
+    let reply: Value = serde_json::from_slice(&o.stdout).expect("reply");
+    let listed = reply["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .expect("list");
+    let find = |id: &str| listed.iter().find(|s| s["id"] == id).and_then(Value::as_object);
+    let (asleep, awake) = (find(&id).expect("asleep"), find(&sender).expect("awake"));
+    assert_eq!((&asleep["running"], &asleep["status"]), (&json!(false), &json!("idle")));
+    for key in asleep.keys() {
+        assert!(awake.contains_key(key), "{key}");
+    }
+
+    // One is withdrawn while the agent comes back; the rest go in together.
     let id_of = |v: Value| v["message_id"].as_i64().expect("id");
     id_of(send_as(&e, &sender, &id, "first-body"));
     let gone = id_of(send_as(&e, &sender, &id, "withdrawn-body"));
@@ -2131,7 +2157,8 @@ fn a_session_with_something_to_do_stays_awake() {
         e.tmux(&["send-keys", "-t", &format!("am_{draft}:^.0"), "BSpace"]);
     }
     e.tmux(&["kill-session", "-t", "viewer"]);
-    e.ok(&["terminal", "close", shell["id"].as_str().expect("id")]);
+    let o = e.run_as(terminal, &["terminal", "close", shell["id"].as_str().expect("id")]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     e.ok(&["settings", "set", "sleep_exempt", ""]);
     write_transcript(&e, unread, &[said("made-up answer")]);
     for id in [command, draft, attached, terminal, exempt, unread] {
@@ -2160,7 +2187,9 @@ fn a_session_sleeps_through_a_daemon_restart_and_a_dead_server() {
 
     send_from_outside(&e, &id, "after-restart");
     assert!(e.until(Duration::from_secs(30), || times_typed(&e, "after-restart") == 1));
-    assert!(has_pair(&launches(&e, &conv)[1], "--resume", &conv));
+    let starts = launches(&e, &conv);
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert!(has_pair(&starts[1], "--resume", &conv));
 }
 
 #[test]
@@ -2220,7 +2249,9 @@ fn a_failed_wake_leaves_the_session_dead_and_its_message_queued() {
         assert_eq!(e.wait_status(id, &["dead"], Duration::from_secs(20)), "dead");
         assert!(!sleeps(&e, id));
         let v = e.json(&["message-status", &msg.to_string(), "--from", "tester"]);
-        assert_eq!(v["state"], "queued", "{v}");
+        // "held" where no pane is left, "queued" where the agent left its shell.
+        assert!(v["state"] == "held" || v["state"] == "queued", "{v}");
+        assert_eq!(v["queue_position"], 1, "{v}");
     }
     assert_eq!(times_typed(&e, "still-here"), 0);
 
@@ -2295,6 +2326,7 @@ fn the_tui_marks_a_sleeping_session_and_opening_it_wakes_it() {
         String::from_utf8_lossy(&o.stdout).trim() == "1"
     };
     assert!(e.until(Duration::from_secs(20), attached), "{}", screen());
+    assert!(e.until(Duration::from_secs(10), || launches(&e, &conv).len() == 2));
     assert!(has_pair(&launches(&e, &conv)[1], "--resume", &conv));
     assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
     // Attached, it stays up past the time to sleep.

@@ -3,7 +3,7 @@
 commands from --settings run at claude's events, and a turn per submitted
 prompt. A prompt holding ASKPERM puts a
 permission dialog up until the next key. `$& <cmd>` leaves cmd running."""
-import codecs, json, os, subprocess, sys, time, tty, uuid
+import codecs, json, os, subprocess, sys, threading, time, tty, uuid
 
 args = sys.argv[1:]
 settings = {"env": {}, "hooks": {}}
@@ -59,7 +59,8 @@ def shell(cmd):
 def turn(text):
     global conversation
     if text.startswith("$& "):
-        subprocess.Popen(text[3:], shell=True, stdout=subprocess.DEVNULL)
+        p = subprocess.Popen(text[3:], shell=True, stdout=subprocess.DEVNULL)
+        threading.Thread(target=p.wait, daemon=True).start()
         return
     if text.startswith("$ "):
         shell(text[2:])

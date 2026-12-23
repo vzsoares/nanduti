@@ -63,6 +63,33 @@ agent-manager started their agents still reach the same daemon.
 
 Settings live in the database: `nanduti settings list`.
 
+`sleep_after` (`off`, `15m`, `30m`, `60m` or `120m`; default `off`) stops the
+process of a Claude session that has been at rest that long, with its MCP
+servers, to free their memory. `sleep_exempt` names groups that never sleep,
+comma-separated; it covers the groups under them too.
+
+- A sleeping session keeps its `idle` or `finished` status. `sessions --json`
+  gives `running: false` and `sleeping: true`, and the TUI marks it `zzz`. It
+  stays asleep across a daemon restart, and turning the setting off wakes
+  nothing.
+- A message, opening it in the TUI, `revive` or `switch` starts the agent
+  again in the same conversation with its launch options. A message is typed
+  in once the agent rests. Listing, `read`, `wait` and the preview do not wake
+  it. If the agent cannot start, the session is `dead` and its messages stay
+  queued.
+- It stays awake while anything is unfinished or unclear: a message waiting, a
+  report owed to its parent, text or an image in its prompt, a dialog, an
+  attached client, the TUI's preview on it, a terminal it opened, an
+  `after_turn` action, or a background command, subagent, timer or watch that
+  its transcript does not show as over.
+- Any process under the agent keeps it awake too, except MCP servers: those
+  started within 60 s of the agent, with `mcp` in their command line, and
+  what they started in that time. A shell anywhere keeps it awake, so an MCP
+  server run through `sh` does as well. `daemon.log` says what keeps a session
+  awake.
+- Codex sessions never sleep: Codex (seen with 0.179.0) runs its work in an
+  app server shared between sessions, so nanduti cannot tell whose is running.
+
 Switch an existing session's provider or account profile with
 `nanduti switch <session-id> --tool agy --env <profile>`. Changing only the
 environment resumes the same provider conversation; changing the CLI starts a
@@ -205,6 +232,8 @@ relaunched.
   `unsubmitted` (it may be in the prompt), never `dropped`; `dropped`
   means the text never reached the pane.
 
+- Idle Claude sessions can sleep (`sleep_after`, off by default).
+
 ## Development
 
 ```sh
@@ -215,7 +244,7 @@ just check   # fmt --check, clippy -D warnings, all tests
 with fake agents (`tests/fixtures`). Each test uses its own temp
 `NANDUTI_HOME`, `TMUX_TMPDIR` and socket and never touches a running
 agent-manager. Set `NANDUTI_IDLE_SECS` to shorten the idle-fork check
-(default 60).
+(default 60), and `NANDUTI_SLEEP_SECS` to shorten `sleep_after` once it is on.
 
 ## License
 
