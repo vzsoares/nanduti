@@ -40,6 +40,8 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
 const INBOX_RETENTION: Duration = Duration::from_secs(24 * 3600);
 const PANE_POLL: Duration = Duration::from_secs(2);
+/// A tool that never draws counts as at rest after this long.
+const BLANK_START_LIMIT: Duration = Duration::from_secs(30);
 /// Setting naming agent-manager's hooks dir, watched for adopted sessions.
 pub const ADOPTED_HOOKS_KEY: &str = "nanduti_adopted_hooks_dir";
 
@@ -61,6 +63,9 @@ struct Activity {
     hash: u64,
     quiet: u32,
     permission_pending: bool,
+    /// The launch `blank_since` belongs to.
+    launched: i64,
+    blank_since: Option<Instant>,
 }
 
 pub struct Daemon {
@@ -527,6 +532,20 @@ impl Daemon {
                 acts = lock(&self.activity);
             }
             let a = acts.entry(s.id.clone()).or_default();
+            if a.launched != s.agent_launched_at {
+                a.launched = s.agent_launched_at;
+                a.quiet = 0;
+                a.blank_since = None;
+            }
+            // Nothing drawn yet: the agent is still loading, not at rest.
+            if s.status == "starting"
+                && text.trim().is_empty()
+                && a.blank_since.get_or_insert_with(Instant::now).elapsed() < BLANK_START_LIMIT
+            {
+                a.hash = hash;
+                a.quiet = 0;
+                continue;
+            }
             if a.hash != hash {
                 a.hash = hash;
                 a.quiet = 0;

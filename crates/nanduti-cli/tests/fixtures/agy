@@ -4,6 +4,7 @@ import os
 import sys
 import time
 
+time.sleep(float(os.environ.get("FAKE_AGY_DELAY", "0")))
 with open(os.environ["FAKE_AGENT_LOG"], "a") as log:
     log.write(json.dumps({"tool": "agy", "argv": sys.argv[1:]}) + "\n")
 

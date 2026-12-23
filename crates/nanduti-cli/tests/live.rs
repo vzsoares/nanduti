@@ -1997,6 +1997,60 @@ fn launch_options_apply_per_tool_and_per_session() {
     assert_eq!(out["launch"], config["launch"]);
 }
 
+/// An agy session whose agent draws nothing for `delay` seconds, next to a
+/// codex one that has the panes read every 2 s instead of every 10.
+fn slow_agy(e: &Env, delay: &str) -> String {
+    let log = e.dir.path().join("agents.log").display().to_string();
+    let first = e.json(&[
+        "spawn",
+        "--tool",
+        "codex",
+        "--launch-env",
+        &format!("FAKE_AGENT_LOG={log}"),
+    ]);
+    let first = first["id"].as_str().expect("id");
+    assert_eq!(e.wait_status(first, &["finished"], Duration::from_secs(25)), "finished");
+    let s = e.json(&[
+        "spawn",
+        "--name",
+        "slow",
+        "--tool",
+        "agy",
+        "--launch-env",
+        &format!("FAKE_AGENT_LOG={log}"),
+        "--launch-env",
+        &format!("FAKE_AGY_DELAY={delay}"),
+    ]);
+    s["id"].as_str().expect("id").to_string()
+}
+
+#[test]
+fn a_blank_screen_is_still_starting_until_the_agent_draws() {
+    let e = Env::new();
+    let id = slow_agy(&e, "8");
+    let begun = Instant::now();
+    let mut early = Vec::new();
+    let drew = || e.agent_logs().iter().any(|l| l["tool"] == "agy");
+    while !drew() && begun.elapsed() < Duration::from_secs(20) {
+        let status = e.session(&id)["status"].as_str().unwrap_or("").to_string();
+        if status != "starting" && !drew() {
+            early.push(status);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(drew(), "the agent never started");
+    assert!(early.is_empty(), "before it drew anything: {early:?}");
+    assert_eq!(e.wait_status(&id, &["finished"], Duration::from_secs(25)), "finished");
+}
+
+#[test]
+fn a_tool_that_never_draws_does_not_start_for_ever() {
+    let e = Env::new();
+    let id = slow_agy(&e, "600");
+    assert_eq!(e.wait_status(&id, &["finished"], Duration::from_secs(60)), "finished");
+    assert!(e.agent_logs().iter().all(|l| l["tool"] != "agy"));
+}
+
 #[test]
 fn codex_and_agy_resume_and_report_status_from_the_pane() {
     let e = Env::timed();
