@@ -163,6 +163,144 @@ fn pending(text: &str) -> Vec<String> {
     runs
 }
 
+/// Something the agent started that can still wake it.
+struct Open {
+    tool: String,
+    call: String,
+    /// The task's id, and for a cron job what the tool said about it.
+    task: String,
+    /// What a timer types when it fires; empty when it fires more than once.
+    prompt: String,
+}
+
+/// The tools that started something not yet seen to end: background commands,
+/// subagents, monitors, workflows, timers and watches. A form this does not
+/// know counts as still open.
+pub fn unfinished(text: &str) -> Vec<String> {
+    const TIMER: &str = "ScheduleWakeup";
+    const CRON: &str = "CronCreate";
+    let mut calls: HashMap<String, (String, Value)> = HashMap::new();
+    let mut open: Vec<Open> = Vec::new();
+    for rec in text.lines().filter_map(record) {
+        let content = &rec["message"]["content"];
+        let blocks = || content.as_array().into_iter().flatten();
+        if rec["type"] == "assistant" {
+            for b in blocks().filter(|b| b["type"] == "tool_use") {
+                if let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) {
+                    calls.insert(id.to_string(), (name.to_string(), b["input"].clone()));
+                }
+            }
+            continue;
+        }
+        let mut said: Vec<&str> = Vec::new();
+        if rec["type"] == "user" {
+            said = texts(content);
+            for b in blocks().filter(|b| b["type"] == "tool_result" && b["is_error"] != true) {
+                let Some((name, input)) = b["tool_use_id"].as_str().and_then(|id| calls.remove(id)) else {
+                    continue;
+                };
+                let result = &rec["toolUseResult"];
+                let words = texts(&b["content"]).join("\n");
+                let field = |k: &str| result[k].as_str().unwrap_or_default().to_string();
+                let arg = |k: &str| input[k].as_str().unwrap_or_default().to_string();
+                let ids = [
+                    "backgroundTaskId",
+                    "taskId",
+                    "resumedAgentId",
+                    "revivedAgentId",
+                    "agentId",
+                ]
+                .map(field);
+                let task = ids.iter().find(|i| !i.is_empty()).cloned().unwrap_or_default();
+                let once = |p: String, once: bool| if once { p } else { String::new() };
+                let (starts, task, prompt) = match name.as_str() {
+                    "TaskStop" | "KillShell" | "KillBash" => {
+                        let ids = [arg("task_id"), arg("shell_id")];
+                        open.retain(|o| o.task.is_empty() || !ids.contains(&o.task));
+                        continue;
+                    }
+                    "CronDelete" => {
+                        let id = arg("id");
+                        open.retain(|o| {
+                            o.tool != CRON || id.is_empty() || !o.task.split(|c| !id_char(c)).any(|w| w == id)
+                        });
+                        continue;
+                    }
+                    TIMER => {
+                        open.retain(|o| o.tool != TIMER);
+                        (input["stop"] != true, task, arg("prompt"))
+                    }
+                    CRON => (true, words, once(arg("prompt"), input["recurring"] == false)),
+                    "Agent" | "Task" => (result["status"] != "completed", task, String::new()),
+                    "Monitor" | "Workflow" => (true, task, String::new()),
+                    _ => (
+                        started_work(&name, result, &words),
+                        or_leading_id(task, &words),
+                        String::new(),
+                    ),
+                };
+                if starts {
+                    open.push(Open {
+                        tool: name,
+                        call: b["tool_use_id"].as_str().unwrap_or_default().to_string(),
+                        task,
+                        prompt,
+                    });
+                }
+            }
+        } else if rec["type"] == "attachment" && rec["attachment"]["type"] == "queued_command" {
+            said.extend(rec["attachment"]["prompt"].as_str());
+        }
+        for words in said {
+            open.retain(|o| o.prompt.trim().is_empty() || !words.contains(o.prompt.trim()));
+            for note in words.split(NOTIFICATION).skip(1) {
+                // A monitor's event has no status: it goes on.
+                if !["completed", "failed", "killed", "stopped"].contains(&tag(note, "status")) {
+                    continue;
+                }
+                let (task, call) = (tag(note, "task-id"), tag(note, "tool-use-id"));
+                open.retain(|o| (task.is_empty() || o.task != task) && (call.is_empty() || o.call != call));
+            }
+        }
+    }
+    open.into_iter().map(|o| o.tool).collect()
+}
+
+/// Whether the result of a tool that usually ends by itself left something running.
+fn started_work(name: &str, result: &Value, words: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let watches = ["watch", "subscribe"]
+        .iter()
+        .any(|w| lower.contains(w) && !lower.contains(&format!("un{w}")));
+    let has = |k: &str| result[k].as_str().is_some_and(|v| !v.is_empty());
+    watches
+        || ["backgroundTaskId", "resumedAgentId", "revivedAgentId"]
+            .into_iter()
+            .any(has)
+        || matches!(result["status"].as_str(), Some("async_launched" | "remote_launched"))
+        || words.contains("do not start its task again")
+        || (matches!(name, "Bash" | "PowerShell")
+            && (words.starts_with(RUN_STARTED) || words.contains("moved to the background (ID: ")))
+}
+
+fn or_leading_id(task: String, words: &str) -> String {
+    if !task.is_empty() {
+        return task;
+    }
+    [RUN_STARTED, "moved to the background (ID: "]
+        .iter()
+        .find_map(|m| words.split_once(m))
+        .map(|(_, rest)| leading_id(rest).to_string())
+        .unwrap_or_default()
+}
+
+/// The text of `<name>` in a notification, or "".
+fn tag<'a>(note: &'a str, name: &str) -> &'a str {
+    note.split_once(&format!("<{name}>"))
+        .and_then(|(_, rest)| rest.split_once(&format!("</{name}>")))
+        .map_or("", |(value, _)| value.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +349,170 @@ mod tests {
             json!([{ "type": "tool_result", "content": [{ "type": "text", "text": format!("{RUN_STARTED}ccc.") }] }]),
         );
         assert_eq!(parsed(&[blocks]).pending, ["ccc"]);
+    }
+
+    /// A call of `tool` and its result.
+    fn call(id: &str, tool: &str, input: Value, result: Value, text: &str) -> Vec<Value> {
+        let ask = json!({ "type": "assistant", "message": { "id": id, "content": [
+            { "type": "tool_use", "id": id, "name": tool, "input": input }] } });
+        let mut answer = user(json!([{ "type": "tool_result", "tool_use_id": id, "content": text }]));
+        answer["toolUseResult"] = result;
+        vec![ask, answer]
+    }
+
+    fn left(records: &[Vec<Value>]) -> Vec<String> {
+        unfinished(&records.concat().iter().map(|r| format!("{r}\n")).collect::<String>())
+    }
+
+    fn ended(task: &str, call: &str) -> Vec<Value> {
+        vec![user(json!(format!(
+            "{NOTIFICATION}\n<task-id>{task}</task-id>\n<tool-use-id>{call}</tool-use-id>\n<status>completed</status>\n</task-notification>"
+        )))]
+    }
+
+    #[test]
+    fn background_commands_and_subagents_are_open_until_they_end() {
+        let none: [&str; 0] = [];
+        let bash = call(
+            "c1",
+            "Bash",
+            json!({}),
+            json!({ "backgroundTaskId": "b1" }),
+            &format!("{RUN_STARTED}b1. Output"),
+        );
+        assert_eq!(left(std::slice::from_ref(&bash)), ["Bash"]);
+        assert_eq!(left(&[bash.clone(), ended("b1", "")]), none);
+        assert_eq!(left(&[bash.clone(), ended("other", "c9")]), ["Bash"]);
+        let stop = call("c2", "TaskStop", json!({ "task_id": "b1" }), json!({}), "{}");
+        assert_eq!(left(&[bash, stop]), none);
+        let slow = "Command exceeded its timeout and was moved to the background (ID: b2). Output";
+        let slow = call("c3", "Bash", json!({}), json!("text"), slow);
+        assert_eq!(left(std::slice::from_ref(&slow)), ["Bash"]);
+        assert_eq!(left(&[slow, ended("b2", "")]), none);
+        assert_eq!(
+            left(&[call("c4", "Bash", json!({}), json!({ "stdout": "ok" }), "ok")]),
+            none
+        );
+
+        let agent = |status: &str| {
+            call(
+                "a1",
+                "Agent",
+                json!({}),
+                json!({ "status": status, "agentId": "g1" }),
+                "x",
+            )
+        };
+        assert_eq!(left(&[agent("completed")]), none);
+        assert_eq!(left(&[agent("async_launched")]), ["Agent"]);
+        assert_eq!(left(&[agent("a status of a later version")]), ["Agent"]);
+        assert_eq!(left(&[agent("async_launched"), ended("", "a1")]), none);
+        let more = call(
+            "s1",
+            "SendMessage",
+            json!({ "to": "g1" }),
+            json!({ "resumedAgentId": "g1" }),
+            "ok",
+        );
+        assert_eq!(
+            left(&[agent("async_launched"), ended("g1", "a1"), more.clone()]),
+            ["SendMessage"]
+        );
+        assert_eq!(left(&[more, ended("g1", "")]), none);
+    }
+
+    #[test]
+    fn monitors_timers_and_watches_are_open_until_they_fire_or_stop() {
+        let none: [&str; 0] = [];
+        let monitor = call(
+            "m1",
+            "Monitor",
+            json!({}),
+            json!({ "taskId": "t1" }),
+            "Monitor started (task t1)",
+        );
+        let event = vec![user(json!(format!(
+            "{NOTIFICATION}\n<task-id>t1</task-id>\n<summary>Monitor event: \"x\"</summary>\n<event>hit</event>\n</task-notification>"
+        )))];
+        assert_eq!(left(&[monitor.clone(), event]), ["Monitor"]);
+        assert_eq!(left(&[monitor, ended("t1", "")]), none);
+
+        let wake = |id: &str, input: Value| call(id, "ScheduleWakeup", input, json!({}), "Next wakeup scheduled");
+        let armed = wake("w1", json!({ "delaySeconds": 60, "prompt": "check the build" }));
+        assert_eq!(left(std::slice::from_ref(&armed)), ["ScheduleWakeup"]);
+        assert_eq!(left(&[armed.clone(), armed.clone()]), ["ScheduleWakeup"]);
+        assert_eq!(left(&[armed.clone(), wake("w2", json!({ "stop": true }))]), none);
+        assert_eq!(left(&[armed.clone(), vec![user(json!("check the build"))]]), none);
+        assert_eq!(left(&[armed, vec![user(json!("something else"))]]), ["ScheduleWakeup"]);
+
+        let cron = |recurring: bool| {
+            let input = json!({ "cron": "0 9 * * *", "prompt": "say hi", "recurring": recurring });
+            call(
+                "k1",
+                "CronCreate",
+                input,
+                json!({}),
+                "Scheduled job 1a2b3c. Next run: 9:00",
+            )
+        };
+        let fired = vec![user(json!("say hi"))];
+        assert_eq!(left(&[cron(true), fired.clone()]), ["CronCreate"]);
+        assert_eq!(left(&[cron(false), fired]), none);
+        let delete = |id: &str| call("k2", "CronDelete", json!({ "id": id }), json!({}), "Cancelled");
+        assert_eq!(left(&[cron(true), delete("1a2b3c")]), none);
+        assert_eq!(left(&[cron(true), delete("1a2b")]), ["CronCreate"]);
+
+        let tool = |name: &str| left(&[call("x1", name, json!({}), json!({}), "ok")]);
+        assert_eq!(tool("mcp__pages__watch"), ["mcp__pages__watch"]);
+        assert_eq!(tool("mcp__pages__unwatch"), none);
+        assert_eq!(tool("Read"), none);
+    }
+
+    #[test]
+    fn a_call_that_failed_or_a_subagents_own_call_opens_nothing() {
+        let none: [&str; 0] = [];
+        let mut failed = call("m1", "Monitor", json!({}), json!("Error"), "no");
+        failed[1]["message"]["content"][0]["is_error"] = json!(true);
+        assert_eq!(left(&[failed]), none);
+        let mut side = call("m2", "Monitor", json!({}), json!({}), "ok");
+        side.iter_mut().for_each(|r| r["isSidechain"] = json!(true));
+        assert_eq!(left(&[side]), none);
+    }
+
+    /// `unfinished` reads the same records; what notices use must not move with it.
+    #[test]
+    fn the_notice_reading_of_a_mixed_transcript_is_unchanged() {
+        let records = [
+            vec![started("aaa"), started("bbb"), user(json!(note("aaa")))],
+            call(
+                "a1",
+                "Agent",
+                json!({}),
+                json!({ "status": "async_launched", "agentId": "g1" }),
+                "Async agent launched",
+            ),
+            call(
+                "m1",
+                "Monitor",
+                json!({}),
+                json!({ "taskId": "t1" }),
+                "Monitor started (task t1)",
+            ),
+            call(
+                "w1",
+                "ScheduleWakeup",
+                json!({ "prompt": "p" }),
+                json!({}),
+                "Next wakeup scheduled",
+            ),
+            vec![said("m9", "waiting")],
+        ]
+        .concat();
+        let expected = Transcript {
+            last_text: "waiting".into(),
+            pending: vec!["bbb".into()],
+        };
+        assert_eq!(parsed(&records), expected);
     }
 
     #[test]

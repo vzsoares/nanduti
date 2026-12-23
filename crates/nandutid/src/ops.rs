@@ -540,6 +540,9 @@ fn sessions(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
             let mut v = session_json(d, s, s.id == me, &panes);
             if let Some(defaults) = &defaults {
                 add_launch_fields(&mut v, s, defaults.as_ref());
+                if s.sleeping {
+                    v["sleeping"] = json!(true);
+                }
             }
             v
         })
@@ -762,7 +765,8 @@ fn a_pane_whose_agent_exited_takes_no_mail() {
 }
 
 fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
-    if !d.running(&s.id) {
+    let (now, up) = d.up(&s.id)?;
+    if !up {
         return Err(RpcError::new(format!(
             "session {} is not running; revive it with {} first",
             s.id,
@@ -776,7 +780,7 @@ fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
             ctx.t("restore")
         )));
     }
-    if !reachable(true, d.agent_alive(s), s.status == "starting") {
+    if !now.sleeping && !reachable(true, d.agent_alive(&now), now.status == "starting") {
         return Err(RpcError::new(format!(
             "session {} is not running (its agent has exited); revive it with {} first",
             s.id,
@@ -1007,17 +1011,12 @@ fn wait(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
     let deadline = start + timeout;
     let me = ctx.caller_id().to_string();
     let (outcome, row) = loop {
-        let row = d.store().require_session(&target.id)?;
-        let running = d.running(&row.id);
-        let state = if running {
-            row.status.clone()
-        } else {
-            "dead".to_string()
-        };
-        if until.contains(&state) && !(running && awaits_delivery(d, &me, &row)) {
+        let (row, up) = d.up(&target.id)?;
+        let state = if up { row.status.clone() } else { "dead".to_string() };
+        if until.contains(&state) && !(up && awaits_delivery(d, &me, &row)) {
             break ("reached", Session { status: state, ..row });
         }
-        if !running {
+        if !up {
             break ("died", Session { status: state, ..row });
         }
         let now = Instant::now();
@@ -2040,7 +2039,11 @@ fn revive(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let a: IdArgs = params(p)?;
     ctx.optional(d)?;
     let target = agent(d, ctx, &a.session_id)?;
-    revive_session(d, &target)?;
+    if target.sleeping {
+        delivery::wake(d, &target.id)?;
+    } else {
+        revive_session(d, &target)?;
+    }
     let row = d.store().require_session(&target.id)?;
     let mut v = view(d, &row, false);
     v["running"] = json!(true);
@@ -2109,10 +2112,14 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     };
     let mut previous = None;
     if let Some(expected) = a.expect_conversation.clone() {
-        if changed_tool || expected.trim().is_empty() || expected != row.agent_session_id || !d.running(&row.id) {
+        if changed_tool
+            || expected.trim().is_empty()
+            || expected != row.agent_session_id
+            || !(row.sleeping || d.running(&row.id))
+        {
             return Err(RpcError::new("session no longer has the expected running conversation"));
         }
-        if tool.name == "codex" {
+        if tool.name == "codex" && !row.sleeping {
             let pid = d
                 .panes()
                 .get(&row.id)
@@ -2151,7 +2158,7 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         }
     }
     let unstarted = unstarted(d, &row)?;
-    if a.expect_conversation.is_some() {
+    if a.expect_conversation.is_some() && !row.sleeping {
         delivery::when_resting(d, &row.id, || kill_session(d, &row))?;
     } else if d.running(&row.id) {
         kill_session(d, &row)?;

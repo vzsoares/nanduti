@@ -139,6 +139,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE sessions ADD COLUMN rest_notice_at INTEGER NOT NULL DEFAULT 0;
      UPDATE sessions SET rest_notice_at = (CAST(strftime('%s', 'now') AS INTEGER) + 1) * 1000000000
       WHERE status IN ('idle', 'finished') OR created_at < (CAST(strftime('%s', 'now') AS INTEGER) - 86400) * 1000000000",
+    "ALTER TABLE sessions ADD COLUMN sleeping INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// Unix nanoseconds, as agent-manager stores times.
@@ -198,6 +199,9 @@ pub struct Session {
     pub opened_without_session: bool,
     /// The session's own `launch::LaunchOptions` as JSON; empty uses the tool's defaults.
     pub launch_options: String,
+    /// Its process was stopped to free memory and it resumes when needed; `status` stays `idle` or `finished`.
+    #[serde(default)]
+    pub sleeping: bool,
 }
 
 impl Session {
@@ -210,13 +214,13 @@ impl Session {
 const SESSION_COLS: &str = "id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
 agent_session_id, retired_agent_session_id, released_agent_session_id, agent_launched_at, worktree_repo, \
 worktree_branch, parent_id, launch_prompt, last_prompt, tmux_socket, model, effort, environment, after_turn, \
-spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at, launch_options, created_by";
+spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at, launch_options, created_by, sleeping";
 
 /// Same columns with the large text fields blanked, for list views.
 const SESSION_COLS_LIGHT: &str = "id, name, tool, cwd, group_name, status, archived, acked, created_at, last_status_at, \
 agent_session_id, retired_agent_session_id, released_agent_session_id, agent_launched_at, worktree_repo, \
 worktree_branch, parent_id, '', substr(last_prompt, 1, 200), tmux_socket, model, effort, environment, after_turn, \
-spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at, launch_options, created_by";
+spawned_by, sort_order, kind, agent_pid, opened_without_session, after_turn_at, launch_options, created_by, sleeping";
 
 fn session_row(r: &Row) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -252,6 +256,7 @@ fn session_row(r: &Row) -> rusqlite::Result<Session> {
         after_turn_at: decode_time(r.get(29)?),
         launch_options: r.get(30)?,
         created_by: r.get(31)?,
+        sleeping: r.get::<_, i64>(32)? != 0,
     })
 }
 
@@ -299,6 +304,7 @@ pub struct InboxMessage {
 pub struct Unreported {
     pub parent_id: String,
     pub parent_name: String,
+    pub parent_sleeping: bool,
     /// The parent has not been told about this assignment yet.
     pub open: bool,
     /// Notices since the session itself last wrote to its parent.
@@ -555,12 +561,39 @@ impl Store {
         self.session(id)?.ok_or_else(|| not_found("session", id))
     }
 
+    /// A status other than rest also ends a sleep.
     pub fn set_status(&self, id: &str, status: &str) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
-            "UPDATE sessions SET status = ?2, last_status_at = ?3, acked = CASE WHEN ?2 IN ('working','starting') THEN 0 ELSE acked END \
+            "UPDATE sessions SET status = ?2, last_status_at = ?3, acked = CASE WHEN ?2 IN ('working','starting') THEN 0 ELSE acked END, \
+             sleeping = CASE WHEN ?2 IN ('idle','finished') THEN sleeping ELSE 0 END \
              WHERE id = ?1 AND status != ?2",
             params![id, status, now_ns()],
         )?;
+        Ok(n > 0)
+    }
+
+    /// The session's pane is gone: dead, unless it sleeps.
+    pub fn set_gone(&self, id: &str) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET status = 'dead', last_status_at = ?2 WHERE id = ?1 AND status != 'dead' AND sleeping = 0",
+            params![id, now_ns()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Mark the launch `launched` of a session asleep, with its last screen.
+    /// False when it moved, was relaunched, has mail or owes its parent a notice.
+    pub fn fall_asleep(&self, id: &str, launched: i64, screen: &str) -> rusqlite::Result<bool> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if self.queued_count(id)? != 0 || self.unreported(id)?.is_some_and(|u| u.notice_due()) {
+            return Ok(false);
+        }
+        let n = tx.execute(
+            "UPDATE sessions SET sleeping = 1, snapshot = ?3 WHERE id = ?1 AND agent_launched_at = ?2 AND sleeping = 0 \
+             AND archived = 0 AND after_turn = '' AND status IN ('idle', 'finished')",
+            params![id, launched, screen],
+        )?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -1135,7 +1168,7 @@ impl Store {
         let row = self
             .conn
             .prepare_cached(
-                "SELECT p.id, p.name, s.created_at, s.launch_prompt != '', s.rest_notice_at,
+                "SELECT p.id, p.name, p.sleeping, s.created_at, s.launch_prompt != '', s.rest_notice_at,
                    COALESCE((SELECT MAX(claimed_at) FROM session_inbox WHERE session_id = s.id AND sender_id = p.id
                      AND auto = 0 AND dropped_at = 0), 0),
                    COALESCE((SELECT MAX(sent_at) FROM session_inbox WHERE session_id = p.id AND sender_id = s.id
@@ -1147,15 +1180,17 @@ impl Store {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    decode_time(r.get(2)?),
-                    r.get::<_, bool>(3)?,
-                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(2)? != 0,
+                    decode_time(r.get(3)?),
+                    r.get::<_, bool>(4)?,
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })
             .optional()?;
-        let Some((parent_id, parent_name, created, prompted, noticed, assigned, reported)) = row else {
+        let Some((parent_id, parent_name, parent_sleeping, created, prompted, noticed, assigned, reported)) = row
+        else {
             return Ok(None);
         };
         let since = created.max(assigned);
@@ -1170,6 +1205,7 @@ impl Store {
         Ok(Some(Unreported {
             parent_id,
             parent_name,
+            parent_sleeping,
             open: noticed < since,
             notices,
         }))
@@ -1374,6 +1410,7 @@ pub enum SessionIntColumn {
     AgentPid,
     SortOrder,
     AfterTurnAt,
+    Sleeping,
 }
 
 impl SessionIntColumn {
@@ -1384,6 +1421,7 @@ impl SessionIntColumn {
             SessionIntColumn::AgentPid => "agent_pid",
             SessionIntColumn::SortOrder => "sort_order",
             SessionIntColumn::AfterTurnAt => "after_turn_at",
+            SessionIntColumn::Sleeping => "sleeping",
         }
     }
 }
@@ -1421,6 +1459,57 @@ mod tests {
     fn migrations_are_idempotent() {
         let s = Store::open_memory().unwrap();
         s.migrate().unwrap();
+    }
+
+    #[test]
+    fn only_a_session_with_nothing_to_do_falls_asleep() {
+        let s = Store::open_memory().unwrap();
+        s.insert_session(&sess("p", "parent")).unwrap();
+        s.insert_session(&sess("a", "one")).unwrap();
+        s.set_int("a", SessionIntColumn::AgentLaunchedAt, 7).unwrap();
+        let sleep = |launched| s.fall_asleep("a", launched, "the screen").unwrap();
+        assert!(!sleep(7), "starting");
+        s.set_status("a", "finished").unwrap();
+        assert!(!sleep(6), "relaunched");
+        let id = s
+            .enqueue(&msg("a", "p", "go on", now_ns()), DEFAULT_INBOX_LIMITS)
+            .unwrap();
+        assert!(!sleep(7), "mail");
+        s.conn.execute("DELETE FROM session_inbox WHERE id = ?1", [id]).unwrap();
+        s.conn
+            .execute(
+                "UPDATE sessions SET spawned_by = 'p', launch_prompt = 'work' WHERE id = 'a'",
+                [],
+            )
+            .unwrap();
+        assert!(!sleep(7), "owes its parent a notice");
+        s.conn
+            .execute("UPDATE sessions SET spawned_by = '' WHERE id = 'a'", [])
+            .unwrap();
+        s.set_field("a", SessionColumn::AfterTurn, "kill").unwrap();
+        assert!(!sleep(7), "about to be killed");
+        s.set_field("a", SessionColumn::AfterTurn, "").unwrap();
+        assert!(sleep(7));
+        assert!(!sleep(7), "asleep already");
+        assert_eq!(s.snapshot("a").unwrap(), "the screen");
+        assert_eq!(s.session("a").unwrap().unwrap().status, "finished");
+    }
+
+    #[test]
+    fn a_sleeping_session_is_not_dead_until_something_else_says_so() {
+        let s = Store::open_memory().unwrap();
+        s.insert_session(&sess("a", "one")).unwrap();
+        s.set_status("a", "idle").unwrap();
+        assert!(
+            s.fall_asleep("a", s.session("a").unwrap().unwrap().agent_launched_at, "")
+                .unwrap()
+        );
+        assert!(!s.set_gone("a").unwrap());
+        assert!(s.sessions(false).unwrap()[0].sleeping);
+        s.set_status("a", "starting").unwrap();
+        assert!(!s.session("a").unwrap().unwrap().sleeping);
+        assert!(s.set_gone("a").unwrap());
+        assert_eq!(s.session("a").unwrap().unwrap().status, "dead");
     }
 
     #[test]

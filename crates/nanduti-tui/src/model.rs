@@ -16,6 +16,7 @@ pub struct Session {
     pub status: String,
     pub permission_pending: bool,
     pub running: bool,
+    pub sleeping: bool,
     pub archived: bool,
     pub branch: String,
     pub environment: String,

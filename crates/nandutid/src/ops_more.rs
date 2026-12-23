@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use nanduti_core::launch::{self, LaunchOptions, Plan};
 use nanduti_core::rpc::{RpcError, RpcResult};
@@ -961,6 +962,20 @@ pub const SPECS: &[Spec] = &[
         values: launch::PRIORITIES,
         default: "nice",
         row: "agent priority",
+        list: false,
+    },
+    Spec {
+        key: "sleep_after",
+        values: &["off", "15m", "30m", "60m", "120m"],
+        default: "off",
+        row: "sleep idle agents",
+        list: false,
+    },
+    Spec {
+        key: "sleep_exempt",
+        values: &[],
+        default: "",
+        row: "groups that never sleep",
         list: false,
     },
     Spec {
@@ -2523,6 +2538,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                     v["agent_alive"] = json!(!s.is_terminal() && panes.contains_key(&s.id) && d.agent_alive(s));
                     v["queued"] = json!(queued.get(&s.id).copied().unwrap_or(0));
                     v["model"] = json!(s.model);
+                    v["sleeping"] = json!(s.sleeping);
                     v
                 })
                 .collect();
@@ -2560,6 +2576,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             )
         }
         "preview" => {
+            lock(&d.looked).insert(a.id.clone(), Instant::now());
             let sess = d.store().session(&a.id)?;
             // A full-screen app draws from the top row; an agent's latest output is at the bottom.
             let (text, top) = if d.running(&a.id) {
@@ -2663,6 +2680,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             if a.text.trim().is_empty() {
                 return Err(RpcError::new("prompt cannot be empty"));
             }
+            delivery::open_to_type(d, &a.id)?;
             if !d.running(&a.id) {
                 return Err(RpcError::new(format!(
                     "session {} is not running; revive it with agent-manager revive first",
@@ -2718,6 +2736,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             } else {
                 PathBuf::from(&a.repo)
             };
+            delivery::open_to_type(d, &s.id)?;
             if !d.running(&s.id) {
                 return Err(RpcError::new(format!(
                     "session {} is not running; revive it first",
@@ -2812,6 +2831,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             out(Value::Array(rows), "")
         }
         "attach-target" => {
+            delivery::open(d, &a.id)?;
             let s = d.store().require_session(&a.id)?;
             let running = d.running(&s.id);
             if running {
@@ -2853,6 +2873,8 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             let s = d.store().require_session(&a.id)?;
             if s.is_terminal() {
                 reopen_terminal(d, &s)?;
+            } else if s.sleeping {
+                delivery::wake(d, &s.id)?;
             } else {
                 ops::revive_session(d, &s)?;
             }

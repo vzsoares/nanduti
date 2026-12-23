@@ -1951,6 +1951,387 @@ fn mcp_over_stdio_from_a_session() {
     }));
 }
 
+/// Sessions sleep after two seconds at rest.
+fn sleepy() -> Env {
+    let e = Env::new().own_home().with("NANDUTI_SLEEP_SECS", "2");
+    e.ok(&["settings", "set", "sleep_after", "15m"]);
+    e
+}
+
+/// Sleep looks once a heartbeat, and again at one it had to leave awake.
+const ASLEEP_WITHIN: Duration = Duration::from_secs(45);
+
+/// A session at rest whose conversation could be resumed.
+fn resumable(e: &Env, name: &str) -> (String, String) {
+    let (id, conv) = idle_session(e, name);
+    write_transcript(e, &id, &[said("made-up answer")]);
+    (id, conv)
+}
+
+fn sleeps(e: &Env, id: &str) -> bool {
+    e.session(id)["sleeping"] == true
+}
+
+fn assert_sleeps(e: &Env, id: &str) {
+    assert!(
+        e.until(ASLEEP_WITHIN, || sleeps(e, id)),
+        "{}\n{}",
+        e.session(id),
+        std::fs::read_to_string(e.home().join("daemon.log")).unwrap_or_default()
+    );
+}
+
+fn has_pane(e: &Env, id: &str) -> bool {
+    e.tmux(&["has-session", "-t", &format!("=am_{id}")]).status.success()
+}
+
+fn agent_pid(e: &Env, id: &str) -> String {
+    let record = std::fs::read_to_string(e.home().join(format!("hooks/{id}.agent"))).expect("agent record");
+    record.split_whitespace().next().expect("pid").to_string()
+}
+
+fn process_runs(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// How often a message holding `body` was typed in.
+fn times_typed(e: &Env, body: &str) -> usize {
+    e.envelopes().iter().map(|t| t.matches(body).count()).sum()
+}
+
+fn send_from_outside(e: &Env, to: &str, body: &str) -> i64 {
+    e.json(&["send", to, body, "--from", "tester"])["message_id"]
+        .as_i64()
+        .expect("id")
+}
+
+#[test]
+fn an_idle_session_sleeps_and_a_message_wakes_it_once() {
+    let e = sleepy().with("FAKE_CLAUDE_BOOT", "1");
+    let (id, conv) = resumable(&e, "worker");
+    let agent = agent_pid(&e, &id);
+    let screen = e.ok(&["read", &id]);
+    assert_sleeps(&e, &id);
+    let s = e.session(&id);
+    assert_eq!((&s["status"], &s["running"]), (&json!("idle"), &json!(false)), "{s}");
+    assert!(!has_pane(&e, &id));
+    assert!(e.until(Duration::from_secs(10), || !process_runs(&agent)));
+
+    // Looking at it does not wake it.
+    assert_eq!(e.ok(&["read", &id]).trim_end(), screen.trim_end());
+    let start = Instant::now();
+    let w = e.json(&["wait", &id, "--timeout", "20s"]);
+    assert_eq!(
+        (&w["outcome"], &w["session"]["status"]),
+        (&json!("reached"), &json!("idle"))
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(sleeps(&e, &id));
+    assert_eq!(launches(&e, &conv).len(), 1);
+
+    // One is withdrawn while the agent comes back; the rest go in together.
+    let sender = e.spawn("sender", "");
+    let id_of = |v: Value| v["message_id"].as_i64().expect("id");
+    id_of(send_as(&e, &sender, &id, "first-body"));
+    let gone = id_of(send_as(&e, &sender, &id, "withdrawn-body"));
+    let o = e.run_as(&sender, &["cancel-message", &gone.to_string()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(e.until(Duration::from_secs(30), || times_typed(&e, "first-body") > 0));
+    assert_eq!(e.wait_status(&id, &["finished"], Duration::from_secs(20)), "finished");
+    thread::sleep(HEARTBEAT);
+    assert_eq!(times_typed(&e, "first-body"), 1);
+    assert_eq!(times_typed(&e, "withdrawn-body"), 0);
+    let starts = launches(&e, &conv);
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert!(has_pair(&starts[1], "--resume", &conv), "{starts:?}");
+}
+
+#[test]
+fn a_session_with_something_to_do_stays_awake() {
+    let e = sleepy();
+    let ids: Vec<String> = [
+        "free", "command", "helper", "draft", "attached", "terminal", "unread", "exempt",
+    ]
+    .iter()
+    .map(|n| idle_session(&e, n).0)
+    .collect();
+    let [free, command, helper, draft, attached, terminal, unread, exempt] = &ids[..] else {
+        unreachable!()
+    };
+    e.ok(&["create-group", "chief"]);
+    e.ok(&["move", exempt, "chief"]);
+    e.ok(&["settings", "set", "sleep_exempt", "chief"]);
+    let type_in = |id: &str, text: &str, enter: bool| {
+        let pane = format!("am_{id}:^.0");
+        e.tmux(&["send-keys", "-t", &pane, "-l", text]);
+        if enter {
+            e.tmux(&["send-keys", "-t", &pane, "Enter"]);
+        }
+    };
+    // A shell runs a single command in its own place, so this one has no shell.
+    let marker = e.work().join("bg.pid");
+    type_in(
+        command,
+        &format!("$& echo $$ > '{}'; exec sleep 600", marker.display()),
+        true,
+    );
+    type_in(draft, "half a thought", false);
+    let o = e.run_as(terminal, &["terminal", "create", "--name", "shell", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let shell: Value = serde_json::from_slice(&o.stdout).expect("json");
+    e.tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "viewer",
+        "-x",
+        "120",
+        "-y",
+        "30",
+        "sleep 600",
+    ]);
+    let attach = format!("env -u TMUX tmux -L ntest attach -t am_{attached}");
+    e.tmux(&["new-window", "-t", "viewer", &attach]);
+    let ask = json!({ "type": "assistant", "message": { "id": "m2", "content": [
+        { "type": "tool_use", "id": "a1", "name": "Agent", "input": {} }] } });
+    let answer = json!({ "type": "user", "toolUseResult": { "status": "async_launched", "agentId": "g1" },
+        "message": { "content": [{ "type": "tool_result", "tool_use_id": "a1", "content": "ok" }] } });
+    for id in [free, command, draft, attached, terminal, exempt] {
+        write_transcript(&e, id, &[said("made-up answer")]);
+    }
+    write_transcript(&e, helper, &[said("made-up answer"), ask, answer]);
+
+    assert_sleeps(&e, free);
+    // Two more looks at the others.
+    thread::sleep(HEARTBEAT * 2);
+    for id in &ids[1..] {
+        let s = e.session(id);
+        assert_eq!((&s["running"], &s["sleeping"]), (&json!(true), &Value::Null), "{s}");
+    }
+    let log = std::fs::read_to_string(e.home().join("daemon.log")).expect("log");
+    for (id, why) in [
+        (command, "a command it started is running"),
+        (helper, "it still waits for Agent"),
+        (draft, "its prompt is not empty"),
+        (attached, "a terminal is attached to it"),
+        (terminal, "a terminal it opened is running"),
+        (unread, "its conversation cannot be read"),
+    ] {
+        assert!(log.contains(&format!("{id} stays awake: {why}")), "{why}\n{log}");
+    }
+
+    // Each sleeps once that is over.
+    let pid = std::fs::read_to_string(&marker).expect("pid");
+    assert!(Command::new("kill").arg(pid.trim()).status().expect("kill").success());
+    for _ in "half a thought".chars() {
+        e.tmux(&["send-keys", "-t", &format!("am_{draft}:^.0"), "BSpace"]);
+    }
+    e.tmux(&["kill-session", "-t", "viewer"]);
+    e.ok(&["terminal", "close", shell["id"].as_str().expect("id")]);
+    e.ok(&["settings", "set", "sleep_exempt", ""]);
+    write_transcript(&e, unread, &[said("made-up answer")]);
+    for id in [command, draft, attached, terminal, exempt, unread] {
+        assert_sleeps(&e, id);
+    }
+    assert!(!sleeps(&e, helper));
+}
+
+#[test]
+fn a_session_sleeps_through_a_daemon_restart_and_a_dead_server() {
+    let e = sleepy();
+    let (id, conv) = resumable(&e, "worker");
+    let (killed, _) = resumable(&e, "killed");
+    assert_sleeps(&e, &id);
+    assert_sleeps(&e, &killed);
+    e.ok(&["restart"]);
+    e.tmux(&["kill-server"]);
+    thread::sleep(HEARTBEAT);
+    let s = e.session(&id);
+    assert_eq!((&s["sleeping"], &s["status"]), (&json!(true), &json!("idle")), "{s}");
+    assert_eq!(launches(&e, &conv).len(), 1);
+
+    e.ok(&["kill", &killed]);
+    let s = e.session(&killed);
+    assert_eq!((&s["sleeping"], &s["status"]), (&Value::Null, &json!("dead")), "{s}");
+
+    send_from_outside(&e, &id, "after-restart");
+    assert!(e.until(Duration::from_secs(30), || times_typed(&e, "after-restart") == 1));
+    assert!(has_pair(&launches(&e, &conv)[1], "--resume", &conv));
+}
+
+#[test]
+fn a_send_racing_the_sleep_loses_and_repeats_nothing() {
+    let e = sleepy();
+    let ids: Vec<String> = (0..6).map(|i| resumable(&e, &format!("racer{i}")).0).collect();
+    // All are due at the same look, one after the other; the sends spread over it.
+    let first = |ids: &[String]| ids.iter().any(|id| !has_pane(&e, id));
+    assert!(e.until(ASLEEP_WITHIN, || first(&ids)));
+    thread::scope(|s| {
+        for (i, id) in ids.iter().enumerate() {
+            let e = &e;
+            s.spawn(move || {
+                for n in 0..5 {
+                    send_from_outside(e, id, &format!("<{i}-{n}>"));
+                    thread::sleep(Duration::from_millis(40 * (1 + u64::try_from(i).unwrap_or(0))));
+                }
+            });
+        }
+    });
+    let all = || (0..6).all(|i| (0..5).all(|n| times_typed(&e, &format!("<{i}-{n}>")) >= 1));
+    assert!(e.until(Duration::from_secs(60), all), "{:?}", e.envelopes());
+    thread::sleep(HEARTBEAT);
+    for i in 0..6 {
+        for n in 0..5 {
+            assert_eq!(times_typed(&e, &format!("<{i}-{n}>")), 1, "<{i}-{n}>");
+        }
+    }
+    for id in &ids {
+        assert_ne!(e.session(id)["status"], "dead");
+    }
+}
+
+#[test]
+fn a_failed_wake_leaves_the_session_dead_and_its_message_queued() {
+    let e = sleepy();
+    let dir = e.dir.path().join("gone");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let v = e.json(&[
+        "spawn",
+        "--name",
+        "homeless",
+        "--directory",
+        dir.to_str().expect("utf8"),
+    ]);
+    let homeless = v["id"].as_str().expect("id").to_string();
+    assert_eq!(e.wait_status(&homeless, &["idle"], Duration::from_secs(20)), "idle");
+    write_transcript(&e, &homeless, &[said("made-up answer")]);
+    let (lost, _) = resumable(&e, "lost");
+    assert_sleeps(&e, &homeless);
+    assert_sleeps(&e, &lost);
+    std::fs::remove_dir_all(&dir).expect("rmdir");
+    // The agent starts and says the conversation is not there.
+    std::fs::write(e.dir.path().join("no-resume"), "").expect("write");
+    for id in [&homeless, &lost] {
+        let msg = send_from_outside(&e, id, "still-here");
+        assert_eq!(e.wait_status(id, &["dead"], Duration::from_secs(20)), "dead");
+        assert!(!sleeps(&e, id));
+        let v = e.json(&["message-status", &msg.to_string(), "--from", "tester"]);
+        assert_eq!(v["state"], "queued", "{v}");
+    }
+    assert_eq!(times_typed(&e, "still-here"), 0);
+
+    // Fixed, a revive brings the conversation back and the message with it.
+    std::fs::remove_file(e.dir.path().join("no-resume")).expect("rm");
+    e.ok(&["revive", &lost]);
+    assert!(e.until(Duration::from_secs(30), || times_typed(&e, "still-here") == 1));
+}
+
+#[test]
+fn an_owed_notice_goes_out_before_the_session_sleeps_and_wakes_its_parent_once() {
+    let e = sleepy();
+    let (parent, _) = resumable(&e, "parent");
+    let kid = spawn_from(&e, &parent, "kid");
+    write_transcript(&e, &kid, &[said("made-up answer")]);
+    assert_sleeps(&e, &parent);
+    assert!(!sleeps(&e, &kid), "it owes a notice");
+    rest_for(&e, &kid, 61);
+    assert!(e.until(Duration::from_secs(40), || notices(&e, &kid).len() == 1));
+    assert_sleeps(&e, &kid);
+    send_from_outside(&e, &kid, "wake-up");
+    assert!(e.until(Duration::from_secs(30), || times_typed(&e, "wake-up") == 1));
+    assert_eq!(e.wait_status(&kid, &["finished"], Duration::from_secs(20)), "finished");
+    rest_for(&e, &kid, 61);
+    thread::sleep(HEARTBEAT * 2);
+    assert_eq!(notices(&e, &kid).len(), 1, "told once");
+}
+
+#[test]
+fn revive_and_switch_wake_with_the_same_conversation() {
+    let e = sleepy();
+    let (revived, conv) = resumable(&e, "revived");
+    let (switched, other) = resumable(&e, "switched");
+    assert_sleeps(&e, &revived);
+    assert_sleeps(&e, &switched);
+    e.ok(&["revive", &revived]);
+    assert!(has_pane(&e, &revived) && !sleeps(&e, &revived));
+    e.ok(&["switch", &switched, "--expect-conversation", &other, "--effort", "high"]);
+    assert_eq!(e.wait_status(&switched, &["idle"], Duration::from_secs(20)), "idle");
+    assert!(has_pane(&e, &switched) && !sleeps(&e, &switched));
+    for conv in [&conv, &other] {
+        assert!(e.until(Duration::from_secs(10), || launches(&e, conv).len() == 2));
+        assert!(has_pair(&launches(&e, conv)[1], "--resume", conv));
+    }
+    assert!(has_pair(&launches(&e, &other)[1], "--effort", "high"));
+}
+
+#[test]
+fn the_tui_marks_a_sleeping_session_and_opening_it_wakes_it() {
+    let e = sleepy();
+    let (id, conv) = resumable(&e, "worker");
+    let (typed, _) = resumable(&e, "typed");
+    assert_sleeps(&e, &id);
+    assert_sleeps(&e, &typed);
+    e.start_tui();
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    e.ok(&["select", &id]);
+    let shown = || screen().contains("worker zzz") && screen().contains("idle, sleeping");
+    assert!(e.until(Duration::from_secs(10), shown), "{}", screen());
+    thread::sleep(Duration::from_secs(3));
+    assert!(sleeps(&e, &id), "the preview woke it");
+
+    e.tmux(&["send-keys", "-t", "tui", "Enter"]);
+    let attached = || {
+        let o = e.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("am_{id}:"),
+            "#{session_attached}",
+        ]);
+        String::from_utf8_lossy(&o.stdout).trim() == "1"
+    };
+    assert!(e.until(Duration::from_secs(20), attached), "{}", screen());
+    assert!(has_pair(&launches(&e, &conv)[1], "--resume", &conv));
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+    // Attached, it stays up past the time to sleep.
+    thread::sleep(HEARTBEAT * 2);
+    assert!(attached() && !sleeps(&e, &id));
+    e.tmux(&["detach-client", "-s", &format!("am_{id}")]);
+
+    // A prompt typed at a sleeping session waits for its agent.
+    assert!(
+        e.until(Duration::from_secs(10), || screen().contains("typed zzz")),
+        "{}",
+        screen()
+    );
+    e.ok(&["select", &typed]);
+    assert!(
+        e.until(Duration::from_secs(10), || screen().contains("idle, sleeping")),
+        "{}",
+        screen()
+    );
+    e.tmux(&["send-keys", "-t", "tui", "Space"]);
+    e.tmux(&["send-keys", "-t", "tui", "-l", "typed in the list"]);
+    e.tmux(&["send-keys", "-t", "tui", "Enter"]);
+    let arrived = || e.typed().iter().filter(|v| *v == "typed in the list").count() == 1;
+    assert!(e.until(Duration::from_secs(20), arrived), "{}", screen());
+}
+
+#[test]
+fn off_no_session_sleeps() {
+    let e = Env::new().own_home().with("NANDUTI_SLEEP_SECS", "1");
+    let (id, conv) = resumable(&e, "worker");
+    rest_for(&e, &id, 3 * 3600);
+    thread::sleep(HEARTBEAT * 2);
+    let s = e.session(&id);
+    assert_eq!((&s["running"], s.get("sleeping")), (&json!(true), None), "{s}");
+    assert_eq!(launches(&e, &conv).len(), 1);
+}
+
 #[test]
 fn sessions_on_a_server_nanduti_did_not_start_find_its_daemon() {
     let e = Env::new();

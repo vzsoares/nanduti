@@ -2,7 +2,7 @@
 """Fake claude for tests: a composer with bracketed paste, the hook
 commands from --settings run at claude's events, and a turn per submitted
 prompt. A prompt holding ASKPERM puts a
-permission dialog up until the next key."""
+permission dialog up until the next key. `$& <cmd>` leaves cmd running."""
 import codecs, json, os, subprocess, sys, time, tty, uuid
 
 args = sys.argv[1:]
@@ -58,6 +58,9 @@ def shell(cmd):
 
 def turn(text):
     global conversation
+    if text.startswith("$& "):
+        subprocess.Popen(text[3:], shell=True, stdout=subprocess.DEVNULL)
+        return
     if text.startswith("$ "):
         shell(text[2:])
         return
@@ -83,6 +86,9 @@ tty.setcbreak(fd)
 out("\x1b[?2004h")
 positional = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or not args[i - 1].startswith("--"))]
 record({"argv": args, "probe": os.environ.get("LAUNCH_PROBE")})
+if "--resume" in args and os.path.exists(os.path.join(os.environ["HOME"], "no-resume")):
+    sys.exit("No conversation found")
+time.sleep(float(os.environ.get("FAKE_CLAUDE_BOOT", "0")))
 conversation = flag("--resume") or flag("--session-id") or str(uuid.uuid4())
 session_start(conversation, "resume" if "--resume" in args else "startup")
 status("idle")

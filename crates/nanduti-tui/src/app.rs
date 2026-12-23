@@ -731,7 +731,7 @@ impl App {
                 }
             }
             KeyCode::Char('X') => {
-                let n = self.in_group(&group).filter(|s| s.running).count();
+                let n = self.in_group(&group).filter(|s| s.running || s.sleeping).count();
                 self.confirm(
                     Confirm::KillAll(group.clone()),
                     format!("kill all {n} running session(s) in {}?", label(&group)),
@@ -743,7 +743,7 @@ impl App {
                 }
             }
             KeyCode::Char('V') => {
-                let n = self.in_group(&group).filter(|s| !s.running).count();
+                let n = self.in_group(&group).filter(|s| !s.running && !s.sleeping).count();
                 self.confirm(
                     Confirm::ReviveAll(group.clone()),
                     format!("revive all {n} stopped session(s) in {}?", label(&group)),
@@ -984,7 +984,7 @@ impl App {
             Confirm::KillAll(group) => {
                 let ids: Vec<String> = self
                     .in_group(&group)
-                    .filter(|s| s.running)
+                    .filter(|s| s.running || s.sleeping)
                     .map(|s| s.id.clone())
                     .collect();
                 for id in &ids {
@@ -995,7 +995,7 @@ impl App {
             Confirm::ReviveAll(group) => {
                 let ids: Vec<String> = self
                     .in_group(&group)
-                    .filter(|s| !s.running)
+                    .filter(|s| !s.running && !s.sleeping)
                     .map(|s| s.id.clone())
                     .collect();
                 for id in &ids {
@@ -1346,7 +1346,7 @@ impl App {
     }
 
     fn attach(&mut self, sess: &Session) {
-        if !sess.running && self.act("tui.revive", json!({ "id": sess.id })).is_none() {
+        if !sess.running && !sess.sleeping && self.act("tui.revive", json!({ "id": sess.id })).is_none() {
             return;
         }
         let _ = self.call("tui.ack", json!({ "id": sess.id }));

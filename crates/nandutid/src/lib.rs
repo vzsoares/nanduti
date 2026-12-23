@@ -8,6 +8,7 @@ mod mcp;
 mod ops;
 mod ops_more;
 mod permission;
+mod sleep;
 mod transcript;
 mod upstream;
 
@@ -86,6 +87,10 @@ pub struct Daemon {
     kick: Mutex<Option<Sender<Kick>>>,
     /// Prompt count and status file when a message was typed, per session.
     typed: Mutex<HashMap<String, (u64, delivery::StatusMark)>>,
+    /// Sessions relaunched out of sleep that have not come to rest yet.
+    waking: Mutex<HashSet<String>>,
+    /// When the user last looked at or opened each session in the TUI.
+    looked: Mutex<HashMap<String, Instant>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     started: Instant,
 }
@@ -123,6 +128,8 @@ impl Daemon {
             activity: Mutex::new(HashMap::new()),
             kick: Mutex::new(None),
             typed: Mutex::new(HashMap::new()),
+            waking: Mutex::new(HashSet::new()),
+            looked: Mutex::new(HashMap::new()),
             watcher: Mutex::new(None),
             started: Instant::now(),
         }))
@@ -297,20 +304,64 @@ impl Daemon {
     /// Set a status and tell subscribers; returns whether it changed.
     pub(crate) fn set_status(&self, id: &str, status: &str) -> bool {
         let changed = self.store().set_status(id, status).unwrap_or(false);
+        if status != "starting" {
+            lock(&self.waking).remove(id);
+        }
         if changed {
             self.emit(json!({ "event": "status", "id": id, "status": status }));
         }
         changed
     }
 
+    /// The session's process is gone: it reads dead, unless it sleeps.
+    fn set_gone(&self, id: &str) -> bool {
+        let changed = self.store().set_gone(id).unwrap_or(false);
+        if changed {
+            lock(&self.waking).remove(id);
+            self.emit(json!({ "event": "status", "id": id, "status": "dead" }));
+        }
+        changed
+    }
+
+    /// A relaunch that wakes `s` is under way; its pane may not be there yet.
+    pub(crate) fn waking(&self, s: &Session) -> bool {
+        s.status == "starting" && lock(&self.waking).contains(&s.id)
+    }
+
+    /// The session, and whether it can take a message: it has a pane, or it
+    /// sleeps and will get one back. The pane is read first, because a session
+    /// is marked asleep before its pane goes.
+    pub(crate) fn up(&self, id: &str) -> RpcResult<(Session, bool)> {
+        let running = self.running(id);
+        let s = self.store().require_session(id)?;
+        let up = running || s.sleeping || self.waking(&s);
+        Ok((s, up))
+    }
+
+    /// A wake whose agent has already ended failed.
+    pub(crate) fn reconcile_wake(&self, id: &str) {
+        let Ok(Some(s)) = self.store().session(id) else { return };
+        if self.waking(&s) && self.launch_ended(&s) {
+            self.set_gone(id);
+            self.changed(id);
+        }
+    }
+
+    /// The agent record is of the current launch and says it ended.
+    fn launch_ended(&self, s: &Session) -> bool {
+        let text = fs::read_to_string(self.agent_file_for(s)).unwrap_or_default();
+        let launch = text.split_whitespace().nth(1).and_then(|l| l.parse().ok());
+        launch == Some(s.agent_launched_at) && text.lines().any(|l| l.trim() == "ended")
+    }
+
     /// Re-derive a session's status from its pane, agent record and hook file.
     pub(crate) fn reconcile(&self, s: &Session) {
-        if s.archived {
+        if s.archived || s.sleeping {
             return;
         }
         if !self.running(&s.id) {
             if s.status != "dead" {
-                self.set_status(&s.id, "dead");
+                self.set_gone(&s.id);
             }
             return;
         }
@@ -332,8 +383,10 @@ impl Daemon {
             _ => {}
         }
         if !self.agent_alive(s) {
-            if s.status != "dead" && s.status != "starting" {
-                self.set_status(&s.id, "dead");
+            if s.status == "starting" {
+                self.reconcile_wake(&s.id);
+            } else if s.status != "dead" {
+                self.set_gone(&s.id);
             }
             return;
         }
@@ -419,7 +472,8 @@ impl Daemon {
             return;
         }
         let Ok(Some(s)) = self.store().session(id) else { return };
-        if s.archived {
+        // A sleeping agent's last hooks still run while its process ends.
+        if s.archived || s.sleeping {
             return;
         }
         // Relaunching: the last agent's files change before the new pane is
@@ -464,8 +518,7 @@ impl Daemon {
         let rows = self.store().sessions(false).unwrap_or_default();
         for s in rows {
             let running = self.running(&s.id);
-            if !running && s.status != "dead" {
-                self.set_status(&s.id, "dead");
+            if !running && s.status != "dead" && self.set_gone(&s.id) {
                 self.changed(&s.id);
             }
         }
@@ -647,6 +700,7 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     // reconcile locks the store again.
     let rows = d.store().sessions(false).unwrap_or_default();
     for s in rows {
+        sleep::settle(&d, &s);
         d.reconcile(&s);
     }
     d.heartbeat();
@@ -743,6 +797,7 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
             pane_tools = d.poll_pane_tools();
             delivery::retry_held(d);
             delivery::notice_silent_stops(d);
+            sleep::pass(d);
         }
         if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
             last_prune = Some(Instant::now());

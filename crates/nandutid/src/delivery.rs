@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, TryLockError};
 use std::thread;
@@ -28,6 +29,8 @@ const STUCK_POLL: Duration = Duration::from_millis(500);
 const REST_BEFORE_NOTICE: Duration = Duration::from_secs(60);
 /// How long a pending background run excuses a rest; `zen-await` uses the same.
 const RUN_LIMIT: Duration = Duration::from_secs(45 * 60);
+/// How long text typed at a sleeping session waits for its agent.
+const WAKE_LIMIT: Duration = Duration::from_secs(30);
 const LAST_WORDS_CHARS: usize = 1500;
 const LAST_SCREEN_LINES: usize = 30;
 const FENCE_PREFIX: &str = "----CROSS-SESSION-MESSAGE-";
@@ -40,7 +43,7 @@ fn pane_locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn pane_lock(id: &str) -> Arc<Mutex<()>> {
+pub(crate) fn pane_lock(id: &str) -> Arc<Mutex<()>> {
     Arc::clone(lock(pane_locks()).entry(id.to_string()).or_default())
 }
 
@@ -109,7 +112,7 @@ fn stopped_silently(d: &Daemon, id: &str) -> Option<(Session, Duration)> {
     let owed = st.unreported(id).ok()?.filter(|u| u.notice_due())?;
     let quiet = st.queued_count(id).ok()? == 0 && !st.awaits_child(id).ok()?;
     drop(st);
-    (quiet && d.running(&owed.parent_id)).then_some((s, rested))
+    (quiet && (owed.parent_sleeping || d.running(&owed.parent_id))).then_some((s, rested))
 }
 
 fn notice_stop(d: &Daemon, id: &str, seen: &mut transcript::Cache) {
@@ -165,13 +168,17 @@ fn queue_notice(d: &Daemon, s: &Session, fact: &str, said: Option<Transcript>) {
 }
 
 fn conversation(d: &Daemon, s: &Session, seen: &mut transcript::Cache) -> Option<Transcript> {
+    transcript::read(&conversation_file(d, s)?, &s.id, seen)
+}
+
+/// The file Claude keeps the session's conversation in.
+pub(crate) fn conversation_file(d: &Daemon, s: &Session) -> Option<PathBuf> {
     if s.tool != "claude" {
         return None;
     }
     let mut env = d.store().env_profile(&s.environment).ok()?.unwrap_or_default();
     env.extend(ops::session_launch_options(d, s).ok()?.1);
-    let path = transcript::find(&transcript::config_dir(&env)?, &s.agent_session_id)?;
-    transcript::read(&path, &s.id, seen)
+    transcript::find(&transcript::config_dir(&env)?, &s.agent_session_id)
 }
 
 /// What the session last said, and where that was read.
@@ -223,7 +230,7 @@ fn quote(text: &str) -> String {
 
 /// Why nothing types the queue head in right now, or "".
 pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
-    let Ok(Some(s)) = d.store().session(id) else {
+    let Ok((s, up)) = d.up(id) else {
         return String::new();
     };
     if s.archived {
@@ -232,7 +239,7 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
             ctx.t("restore")
         );
     }
-    if !d.running(id) {
+    if !up {
         return format!(
             "session {id} is not running, so nothing will type this in; revive it with {}",
             ctx.t("revive")
@@ -243,6 +250,10 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
             "Agent Manager cannot tell when {id} is ready, so nothing will type this in: {} is not a CLI it supports",
             go_quote(&s.tool)
         );
+    }
+    // The message itself wakes it.
+    if s.sleeping {
+        return String::new();
     }
     if s.status == "errored" {
         return format!(
@@ -318,7 +329,7 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     let Ok(Some(s)) = d.store().session(id) else {
         return false;
     };
-    if s.archived || s.is_terminal() || !d.running(id) {
+    if s.archived || s.is_terminal() || !(s.sleeping || d.running(id)) {
         return false;
     }
     let now = now_ns();
@@ -338,6 +349,13 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
         }
         return false;
     }
+    if s.sleeping {
+        // It is typed in when the agent comes to rest.
+        if let Err(e) = wake(d, id) {
+            eprintln!("waking {id} for its messages failed: {}", e.message);
+        }
+        return false;
+    }
     if !(s.status == "idle" || s.status == "finished") || !d.agent_alive(&s) || composer_has_draft(d, &s) {
         return false;
     }
@@ -347,6 +365,9 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     let Ok(Some(s)) = d.store().session(id) else {
         return false;
     };
+    if s.sleeping {
+        return true;
+    }
     if !(s.status == "idle" || s.status == "finished") || permission::ensure_clear(d, &s).is_err() {
         return false;
     }
@@ -412,6 +433,65 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
         unstick_paste(d, &s, before);
     }
     typed
+}
+
+/// Resume a sleeping session's conversation; one that is not asleep is left
+/// as it is. After a failure the session is dead and keeps its messages.
+pub fn wake(d: &Daemon, id: &str) -> RpcResult<()> {
+    let gate = ops::relaunch_lock(id);
+    let _gate = lock(&gate);
+    let s = d.store().require_session(id)?;
+    if !s.sleeping {
+        return Ok(());
+    }
+    if s.archived {
+        return Err(RpcError::new(format!(
+            "session {} is archived; restore it before waking it",
+            s.name
+        )));
+    }
+    lock(&d.waking).insert(id.to_string());
+    // The stopped agent's last word would read as the new one's.
+    let _ = fs::remove_file(d.files().status_file(id));
+    if let Err(e) = ops::revive_locked(d, &s) {
+        d.set_status(id, "dead");
+        d.changed(id);
+        return Err(e);
+    }
+    // It may have ended before `waking` could tell the hook reader why.
+    d.reconcile_wake(id);
+    Ok(())
+}
+
+/// The user opens the session: keep it up while they get there, and wake it.
+pub fn open(d: &Daemon, id: &str) -> RpcResult<()> {
+    lock(&d.looked).insert(id.to_string(), Instant::now());
+    let asleep = d.store().require_session(id)?.sleeping;
+    if asleep { wake(d, id) } else { Ok(()) }
+}
+
+/// [`open`], and wait until a woken agent can take text.
+pub fn open_to_type(d: &Arc<Daemon>, id: &str) -> RpcResult<()> {
+    let events = crate::subscribe_internal(d);
+    open(d, id)?;
+    let deadline = Instant::now() + WAKE_LIMIT;
+    loop {
+        let s = d.store().require_session(id)?;
+        if s.status == "dead" {
+            break;
+        }
+        if !d.waking(&s) {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = events.recv_timeout(left.min(Duration::from_secs(1)));
+    }
+    Err(RpcError::new(format!(
+        "session {id} was asleep and did not come back in time, so nothing was typed into it; open it to see why"
+    )))
 }
 
 /// Press Enter once if Claude left the typed message in its composer as a
