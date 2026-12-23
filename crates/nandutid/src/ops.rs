@@ -1150,7 +1150,7 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         } else if d.store().paced(&m, now_ns(), DEFAULT_INBOX_LIMITS)? {
             let who = if from.is_some() { "sender" } else { "session" };
             reason = format!(
-                "session {} took {} messages from this {who} in the last minute, so this one waits and is typed in once that rate allows",
+                "messages from this {who} were typed into session {} {} times in the last minute, so this one waits and is typed in once that rate allows",
                 m.session_id, DEFAULT_INBOX_LIMITS.rate_cap
             );
         }
