@@ -96,27 +96,44 @@ imported, replaces what is stored.
   unknown ones are refused. It lives only in nanduti's database, never in the
   repo, so a cloned repo cannot supply a command.
   - `copy`: git-ignored paths of the main checkout, files or directories,
-    copied into the new worktree by nanduti before the pane starts. Absolute
-    paths and `..` are refused. A source that resolves outside the checkout
-    (a symlink, also inside a copied directory) is refused. A tracked or
-    not-ignored path, a missing source and a file that already exists in the
-    worktree are skipped. Each is a warning in the `spawn` result that names
-    the relative path, never contents. Copies keep their permission bits
-    (setuid and sticky bits are dropped), so a `0600` `.env` stays `0600`.
+    copied into the new worktree by nanduti before the pane starts. For small
+    secrets and local config (`.env`), not dependency folders: `node_modules`
+    and `.venv` belong in `setup`. A spawn copies at most 2,000 files and
+    50 MB in all; an entry that would pass that is not copied at all and the
+    warning says to use `setup`. Absolute paths and `..` are refused. A
+    source that resolves outside the checkout is refused. A tracked path, a
+    path the worktree's own ignore rules would not ignore (the worktree is cut
+    from the base branch, whose `.gitignore` can differ), a missing source and
+    a file that already exists in the worktree are skipped. A symlink to a
+    file inside the checkout is copied as a plain file and a warning says so;
+    other links are skipped with a warning. Each warning is in the `spawn`
+    result and names the relative path, never contents. Copies keep their
+    permission bits (setuid and sticky bits are dropped), so a `0600` `.env`
+    stays `0600`.
   - `setup`: a shell command run in the session's pane, in the worktree,
     before the agent command. The pane shows it first, so its output stays on
     screen and no lock is held while it runs. The session stays `starting`.
     When it exits non-zero the agent does not start and the session is
-    `errored`, so messages stay held. `revive` runs setup again and starts a
-    fresh conversation with the original prompt. A setup that passed does not
-    run again on a later revive, switch or fork, nor for sessions that did
-    not get a new worktree. Kill, archive and delete stop a running setup
-    and its processes.
+    `errored`, so messages stay held. `revive` and `switch` then run setup
+    again and start the agent from the original prompt (a spawn that resumed a
+    conversation resumes it). A setup that passed does not run again on a
+    later revive, switch or fork, nor for sessions that did not get a new
+    worktree. Kill, archive and delete stop a running setup and its
+    processes, and so does a revive after tmux was lost mid-setup.
   - `teardown`: a shell command run in the worktree when a session is deleted,
     once the existing clean check has passed and only if the worktree is about
-    to go. The worktree is checked for work again after it. A failure or a
-    60 s timeout is a warning in the delete result and keeps the worktree.
-    Copied, git-ignored files do not make a worktree dirty.
+    to go. Everything is checked again after it: work or commits it leaves
+    keep the worktree, and nothing it started stays running. A failure or a
+    60 s timeout is a warning in the delete result and keeps the worktree, as
+    does a locked worktree, a missing environment profile or an unreadable
+    `worktrees` setting. Copied, git-ignored files do not make a worktree
+    dirty, but a copied file you edited is named in the delete notice before
+    it goes with the worktree. Teardown runs inside the daemon, so the TUI
+    waits for it (up to 60 s) and it is outside the agent's sandbox.
+
+  `setup` and `teardown` usually call the branch's own `justfile` or
+  `package.json`, so the branch's code decides what runs, with your rights.
+  Review what they call before enabling them for a repo.
 
   Both commands run with the daemon's environment plus the session's
   environment profile. `import --worktrees` replaces the stored section and

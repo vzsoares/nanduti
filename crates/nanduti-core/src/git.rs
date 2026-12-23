@@ -236,20 +236,37 @@ fn is_clean(path: &Path) -> bool {
     matches!(git(path, &["status", "--porcelain"]), Ok(s) if s.is_empty())
 }
 
-/// [`remove_worktree_if_clean`] with `before_remove` run once the worktree is
-/// known to hold no work; it returns why to keep the worktree. The status is
-/// checked again after it.
-pub fn remove_worktree_if_clean_with(
-    root: &Path,
-    path: &Path,
-    branch: &str,
-    before_remove: impl FnOnce(&Path) -> Option<String>,
-) -> Option<String> {
-    if !path.exists() {
-        return None;
-    }
+fn kept_work(path: &Path) -> String {
+    format!("worktree kept (has work): {}", path.display())
+}
+
+/// Whether `git worktree list` marks `path` locked.
+fn is_locked(root: &Path, path: &Path) -> bool {
+    let Ok(list) = git(root, &["worktree", "list", "--porcelain"]) else {
+        return false;
+    };
+    let want = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    list.split("\n\n").any(|block| {
+        let mut lines = block.lines();
+        let here = lines
+            .next()
+            .and_then(|l| l.strip_prefix("worktree "))
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)));
+        here.as_deref() == Some(want.as_path()) && block.lines().any(|l| l == "locked" || l.starts_with("locked "))
+    })
+}
+
+struct Assessed {
+    merged: bool,
+    base: String,
+    local_base: Option<String>,
+}
+
+/// Whether the worktree holds no work: clean status and every tip merged
+/// into base or pushed. Err is why it must be kept.
+fn assess(root: &Path, path: &Path, branch: &str) -> Result<Assessed, String> {
     if !is_clean(path) {
-        return Some(format!("worktree kept (has work): {}", path.display()));
+        return Err(kept_work(path));
     }
     let base = default_base(root);
     let remote_base = base
@@ -257,14 +274,15 @@ pub fn remove_worktree_if_clean_with(
         .filter(|(remote, _)| ranked_remotes(root).iter().any(|r| r == remote));
     let local_base = remote_base
         .map(|(_, name)| name)
-        .filter(|name| ref_exists(root, &format!("refs/heads/{name}")));
+        .filter(|name| ref_exists(root, &format!("refs/heads/{name}")))
+        .map(str::to_string);
     // Full refs: a tag with the same name would win over the branch.
     let default_ref = match remote_base {
         _ if base == "HEAD" => None,
         Some(_) => Some(format!("refs/remotes/{base}")),
         None => Some(format!("refs/heads/{base}")),
     };
-    let local_base_ref = local_base.map(|name| format!("refs/heads/{name}"));
+    let local_base_ref = local_base.as_ref().map(|name| format!("refs/heads/{name}"));
     let cut_base = git(root, &["config", "--get", &cut_base_key(branch)]).ok();
     let mut merged = true;
     for tip in ["HEAD", branch] {
@@ -281,19 +299,53 @@ pub fn remove_worktree_if_clean_with(
         merged = false;
         let unpushed = git(path, &["rev-list", "--count", tip, "--not", "--remotes"]).unwrap_or_else(|_| "1".into());
         if unpushed != "0" {
-            return Some(format!("worktree kept (has work): {}", path.display()));
+            return Err(kept_work(path));
         }
+    }
+    Ok(Assessed {
+        merged,
+        base,
+        local_base,
+    })
+}
+
+/// [`remove_worktree_if_clean`] with `before_remove` run once the worktree is
+/// known to hold no work; it returns why to keep the worktree. The whole
+/// check runs again after it, so work it leaves or commits keeps the worktree.
+pub fn remove_worktree_if_clean_with(
+    root: &Path,
+    path: &Path,
+    branch: &str,
+    before_remove: impl FnOnce(&Path) -> Option<String>,
+) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    if let Err(why) = assess(root, path, branch) {
+        return Some(why);
+    }
+    if is_locked(root, path) {
+        return Some(format!(
+            "worktree kept (locked, run git worktree unlock): {}",
+            path.display()
+        ));
     }
     if let Some(why) = before_remove(path) {
         return Some(why);
     }
-    if !is_clean(path) {
-        return Some(format!("worktree kept (has work): {}", path.display()));
-    }
+    let checked = match assess(root, path, branch) {
+        Ok(a) => a,
+        Err(why) => return Some(why),
+    };
     if git(root, &["worktree", "remove", &path.to_string_lossy()]).is_err() {
-        return Some(format!("worktree kept (has work): {}", path.display()));
+        return Some(kept_work(path));
     }
-    if merged && !branch.is_empty() && branch != base && local_base != Some(branch) {
+    let Assessed {
+        merged,
+        base,
+        local_base,
+    } = checked;
+    if merged && !branch.is_empty() && branch != base && local_base.as_deref() != Some(branch) {
         let _ = git(root, &["branch", "-D", branch]);
     }
     None
@@ -394,16 +446,28 @@ fn create_dir_in(wt: &Path, rel: &Path, source_root: &Path) -> Result<(), String
 
 enum Copied {
     Done,
+    /// A symlink inside the checkout, copied as the plain file it points to.
+    Linked,
     Exists,
 }
 
+/// Most a spawn copies in total; more belongs in `setup`.
+pub const COPY_MAX_FILES: usize = 2000;
+pub const COPY_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
 fn copy_file(root: &Path, wt: &Path, rel: &Path) -> Result<Copied, String> {
+    let link = fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_symlink());
     let src = fs::canonicalize(root.join(rel)).map_err(|e| format!("cannot resolve: {}", e.kind()))?;
     if !src.starts_with(root) || src.starts_with(root.join(".git")) {
         return Err("resolves outside the main checkout".into());
     }
     if !fs::metadata(&src).is_ok_and(|m| m.is_file()) {
-        return Err("is not a regular file".into());
+        return Err(if link {
+            "symlink to something that is not a file, skipped"
+        } else {
+            "is not a regular file"
+        }
+        .into());
     }
     if let Some(parent) = rel.parent() {
         create_dir_in(wt, parent, root)?;
@@ -438,16 +502,74 @@ fn copy_file(root: &Path, wt: &Path, rel: &Path) -> Result<Copied, String> {
         let _ = fs::remove_file(&dest);
         return Err(format!("cannot copy: {kind}"));
     }
-    Ok(Copied::Done)
+    Ok(if link { Copied::Linked } else { Copied::Done })
+}
+
+/// The ignored, untracked files of `dir` under `rel`.
+fn list_ignored(dir: &Path, rel: &Path) -> Result<Vec<PathBuf>, ()> {
+    let listed = git_z(
+        dir,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+            &rel.to_string_lossy(),
+        ],
+    )
+    .map_err(|_| ())?;
+    Ok(split_paths(&listed))
+}
+
+fn split_paths(raw: &[u8]) -> Vec<PathBuf> {
+    raw.split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| PathBuf::from(OsStr::from_bytes(n)))
+        .collect()
+}
+
+/// Which of `files` the worktree's own ignore rules ignore. The worktree is
+/// cut from base, whose .gitignore may differ from the main checkout's.
+fn ignored_in(wt: &Path, files: &[PathBuf]) -> Result<std::collections::HashSet<PathBuf>, ()> {
+    use std::io::Write;
+    let mut child = crate::command("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["check-ignore", "-z", "--stdin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    let mut stdin = child.stdin.take().ok_or(())?;
+    let mut input = Vec::new();
+    for f in files {
+        input.extend_from_slice(f.as_os_str().as_bytes());
+        input.push(0);
+    }
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().map_err(|_| ())?;
+    let _ = writer.join();
+    // Exit 1 means none of them is ignored.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(());
+    }
+    Ok(split_paths(&out.stdout).into_iter().collect())
 }
 
 /// Copy each configured git-ignored path from the main checkout into a new
 /// worktree. Returns one warning per problem, naming relative paths only.
+/// An entry that would pass [`COPY_MAX_FILES`] or [`COPY_MAX_BYTES`] (together
+/// with the entries before it) is not copied at all.
 pub fn copy_ignored(root: &Path, wt: &Path, entries: &[String]) -> Vec<String> {
     let (Ok(root), Ok(wt)) = (fs::canonicalize(root), fs::canonicalize(wt)) else {
         return vec!["copy skipped: cannot resolve the checkout or the worktree".into()];
     };
     let mut warnings = Vec::new();
+    let (mut files_used, mut bytes_used) = (0usize, 0u64);
     for entry in entries {
         let rel = match check_copy_path(entry) {
             Ok(r) => r,
@@ -460,50 +582,67 @@ pub fn copy_ignored(root: &Path, wt: &Path, entries: &[String]) -> Vec<String> {
             warnings.push(format!("copy {entry}: missing in the main checkout"));
             continue;
         }
-        let listed = git_z(
-            &root,
-            &[
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--",
-                &rel.to_string_lossy(),
-            ],
-        );
-        let listed = match listed {
-            Ok(l) => l,
-            Err(_) => {
-                warnings.push(format!("copy {entry}: git could not list it"));
-                continue;
-            }
+        let Ok(listed) = list_ignored(&root, &rel) else {
+            warnings.push(format!("copy {entry}: git could not list it"));
+            continue;
         };
-        let files: Vec<PathBuf> = listed
-            .split(|b| *b == 0)
-            .filter(|n| !n.is_empty())
-            .map(|n| PathBuf::from(OsStr::from_bytes(n)))
-            .collect();
-        if files.is_empty() {
+        if listed.is_empty() {
             warnings.push(format!(
                 "copy {entry}: nothing copied (tracked, not git-ignored, or empty)"
             ));
             continue;
         }
-        let (mut done, mut exists, mut refused) = (0usize, 0usize, Vec::new());
-        for f in files {
+        let Ok(ignored_here) = ignored_in(&wt, &listed) else {
+            warnings.push(format!("copy {entry}: git could not check the worktree's ignore rules"));
+            continue;
+        };
+        let (mut files, mut refused) = (Vec::new(), Vec::new());
+        for f in listed {
             if check_copy_path(&f.to_string_lossy()).is_err() {
                 refused.push(format!("{}: not a path in the working tree", f.display()));
-                continue;
+            } else if !ignored_here.contains(&f) {
+                refused.push(format!(
+                    "{}: not ignored in the worktree, so it could be committed",
+                    f.display()
+                ));
+            } else {
+                files.push(f);
             }
+        }
+        let mut bytes = 0u64;
+        for f in &files {
+            bytes += fs::metadata(root.join(f)).map_or(0, |m| m.len());
+            if files_used + files.len() > COPY_MAX_FILES || bytes_used + bytes > COPY_MAX_BYTES {
+                break;
+            }
+        }
+        if files_used + files.len() > COPY_MAX_FILES || bytes_used + bytes > COPY_MAX_BYTES {
+            warnings.push(format!(
+                "copy {entry}: {} files, {} MB would pass the limit of {COPY_MAX_FILES} files and {} MB per spawn; nothing copied, do it in setup",
+                files.len(),
+                bytes / (1024 * 1024),
+                COPY_MAX_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
+        let (mut done, mut linked, mut exists) = (0usize, 0usize, 0usize);
+        for f in files {
             match copy_file(&root, &wt, &f) {
-                Ok(Copied::Done) => done += 1,
-                Ok(Copied::Exists) => exists += 1,
+                Ok(c) => match c {
+                    Copied::Done => done += 1,
+                    Copied::Linked => linked += 1,
+                    Copied::Exists => exists += 1,
+                },
                 Err(why) => refused.push(format!("{}: {why}", f.display())),
             }
         }
+        files_used += done + linked;
+        bytes_used += bytes;
         if exists > 0 {
             warnings.push(format!("copy {entry}: {exists} already in the worktree, kept"));
+        }
+        if linked > 0 {
+            warnings.push(format!("copy {entry}: {linked} symlink(s) copied as plain files"));
         }
         for r in refused.iter().take(5) {
             warnings.push(format!("copy {r}"));
@@ -511,11 +650,29 @@ pub fn copy_ignored(root: &Path, wt: &Path, entries: &[String]) -> Vec<String> {
         if refused.len() > 5 {
             warnings.push(format!("copy {entry}: {} more not copied", refused.len() - 5));
         }
-        if done == 0 && exists == 0 && refused.is_empty() {
+        if done == 0 && linked == 0 && exists == 0 && refused.is_empty() {
             warnings.push(format!("copy {entry}: nothing copied"));
         }
     }
     warnings
+}
+
+/// Copied files the worktree has since changed: ignored files under `entries`
+/// whose bytes differ from the main checkout's. Names only, never contents.
+pub fn changed_copies(root: &Path, wt: &Path, entries: &[String]) -> Vec<String> {
+    let mut changed = Vec::new();
+    for entry in entries {
+        let Ok(rel) = check_copy_path(entry) else { continue };
+        for f in list_ignored(wt, &rel).unwrap_or_default() {
+            let (Ok(mine), Ok(theirs)) = (fs::read(wt.join(&f)), fs::read(root.join(&f))) else {
+                continue;
+            };
+            if mine != theirs {
+                changed.push(f.display().to_string());
+            }
+        }
+    }
+    changed
 }
 
 /// Run a worktree's teardown command in it. Output is not kept: it may hold
@@ -540,31 +697,33 @@ pub fn run_teardown(
         .map_err(|e| format!("could not start: {}", e.kind()))?;
     let pgid = i32::try_from(child.id()).unwrap_or(0);
     let start = Instant::now();
-    loop {
+    let result = loop {
         match child.try_wait() {
-            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) if s.success() => break Ok(()),
             Ok(Some(s)) => {
-                return Err(s
+                break Err(s
                     .code()
                     .map_or_else(|| "killed by a signal".into(), |c| format!("exit {c}")));
             }
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(25)),
-            Ok(None) => {
-                if pgid > 1 {
-                    // SAFETY: killpg only signals the group this function started.
-                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
-                }
-                let _ = child.wait();
-                return Err(format!("timed out after {} s", limit.as_secs()));
-            }
-            Err(e) => return Err(format!("cannot wait: {}", e.kind())),
+            Ok(None) => break Err(format!("timed out after {} s", limit.as_secs())),
+            Err(e) => break Err(format!("cannot wait: {}", e.kind())),
         }
+    };
+    // Whatever the teardown left running in its group goes with it.
+    if pgid > 1 {
+        // SAFETY: killpg only signals the group this function started.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
+    let _ = child.wait();
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::process::Command;
 
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -904,7 +1063,8 @@ mod tests {
     fn copy_follows_a_symlink_that_stays_inside() {
         let (_d, root, wt) = copy_repo();
         std::os::unix::fs::symlink(root.join(".env"), root.join("link")).unwrap();
-        assert_eq!(copy_ignored(&root, &wt, &["link".into()]), Vec::<String>::new());
+        let w = copy_ignored(&root, &wt, &["link".into()]);
+        assert_eq!(w, vec!["copy link: 1 symlink(s) copied as plain files".to_string()]);
         assert_eq!(std::fs::read_to_string(wt.join("link")).unwrap(), "TOKEN=hunter2");
         assert!(
             !std::fs::symlink_metadata(wt.join("link"))
@@ -985,6 +1145,113 @@ mod tests {
         let start = Instant::now();
         let err = run_teardown(d.path(), "sleep 30 & wait", &env, Duration::from_millis(300)).unwrap_err();
         assert!(err.starts_with("timed out") && start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn copy_skips_a_file_the_worktree_would_not_ignore() {
+        let (_d, root, wt) = copy_repo();
+        // Ignored in main by an uncommitted line only: the worktree never has it.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".gitignore"))
+            .unwrap()
+            .write_all(b"local.cfg\n")
+            .unwrap();
+        std::fs::write(root.join("local.cfg"), "secret").unwrap();
+        let w = copy_ignored(&root, &wt, &["local.cfg".into(), ".env".into()]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("copy local.cfg:") && w[0].contains("not ignored in the worktree"),
+            "{w:?}"
+        );
+        assert!(!wt.join("local.cfg").exists());
+        assert!(wt.join(".env").exists());
+    }
+
+    #[test]
+    fn copy_over_the_limit_copies_nothing_from_that_entry() {
+        let (_d, root, wt) = copy_repo();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        for i in 0..=COPY_MAX_FILES {
+            std::fs::write(root.join(format!("secret/f{i}")), "x").unwrap();
+        }
+        let w = copy_ignored(&root, &wt, &["secret".into(), ".env".into()]);
+        assert_eq!(w.len(), 1, "{}", w.len());
+        assert!(
+            w[0].starts_with("copy secret:") && w[0].contains("do it in setup"),
+            "{w:?}"
+        );
+        assert!(!wt.join("secret").exists());
+        assert!(wt.join(".env").exists(), "other entries still copy");
+        std::fs::remove_dir_all(root.join("secret")).unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::write(
+            root.join("secret/big"),
+            vec![0u8; usize::try_from(COPY_MAX_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        let w = copy_ignored(&root, &wt, &["secret".into()]);
+        assert!(w.len() == 1 && w[0].contains("do it in setup"), "{w:?}");
+    }
+
+    #[test]
+    fn changed_copies_names_edited_files_only() {
+        let (_d, root, wt) = copy_repo();
+        let entries = vec![".env".to_string(), "cache".to_string()];
+        assert_eq!(copy_ignored(&root, &wt, &entries), Vec::<String>::new());
+        assert_eq!(changed_copies(&root, &wt, &entries), Vec::<String>::new());
+        std::fs::write(wt.join(".env"), "TOKEN=edited").unwrap();
+        std::fs::write(wt.join("cache/extra"), "made by setup").unwrap();
+        let names = changed_copies(&root, &wt, &entries);
+        assert_eq!(names, vec![".env".to_string()]);
+    }
+
+    #[test]
+    fn work_a_teardown_commits_keeps_the_worktree() {
+        let d = repo();
+        let root = d.path().join("repo");
+        let (path, branch) = add_worktree(&root, "tc", "").unwrap();
+        let kept = remove_worktree_if_clean_with(&root, &path, &branch, |p| {
+            commit(p, "made by teardown");
+            None
+        });
+        assert!(kept.unwrap().contains("has work") && path.exists());
+    }
+
+    #[test]
+    fn a_locked_worktree_is_kept_before_teardown_runs() {
+        let d = repo();
+        let root = d.path().join("repo");
+        let (path, branch) = add_worktree(&root, "lk", "").unwrap();
+        git(&root, &["worktree", "lock", &path.to_string_lossy()]).unwrap();
+        let mut ran = false;
+        let kept = remove_worktree_if_clean_with(&root, &path, &branch, |_| {
+            ran = true;
+            None
+        });
+        assert!(kept.unwrap().contains("locked") && !ran && path.exists());
+    }
+
+    #[test]
+    fn teardown_leaves_no_process_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let env = std::collections::BTreeMap::new();
+        let pid = d.path().join("pid");
+        let cmd = format!("sleep 30 & echo $! > {}", pid.display());
+        assert_eq!(run_teardown(d.path(), &cmd, &env, Duration::from_secs(5)), Ok(()));
+        let pid = std::fs::read_to_string(&pid).unwrap().trim().to_string();
+        let alive = |pid: &str| {
+            Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let start = Instant::now();
+        while alive(&pid) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!alive(&pid));
     }
 
     #[test]

@@ -446,8 +446,9 @@ fn codex_permission_is_visible_and_blocks_delivery_at_rest() {
         &format!("FAKE_CODEX_PERMISSION={}", trigger.display()),
     ]);
     let target = target["id"].as_str().unwrap();
+    // Pane-polled tools reach `finished` at the 10 s heartbeat, so 15 s was too tight under load.
     assert_eq!(
-        e.wait_status(target, &["finished"], Duration::from_secs(15)),
+        e.wait_status(target, &["finished"], Duration::from_secs(25)),
         "finished"
     );
     let paths = nanduti_core::paths::Paths {
@@ -2788,4 +2789,165 @@ fn a_quiet_setup_does_not_read_as_a_finished_pane_tool() {
     }
     let logged = || e.agent_logs().iter().any(|v| v["tool"] == "codex");
     assert!(e.until(Duration::from_secs(20), logged), "{}", pane_text(&e, &id));
+}
+
+fn argv_all(e: &Env) -> Vec<Vec<String>> {
+    e.typed()
+        .iter()
+        .filter_map(|v| v["argv"].as_array())
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .collect()
+}
+
+#[test]
+fn switch_after_a_failed_setup_runs_setup_and_sends_the_original_prompt() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let gate = e.dir.path().join("gate");
+    set_worktrees(&e, &root, json!({ "setup": format!("test -f {}", gate.display()) }));
+    let id = spawn_wt(&e, &root, "sw", "original task")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    assert_eq!(e.wait_status(&id, &["errored"], Duration::from_secs(10)), "errored");
+    std::fs::write(&gate, "").expect("gate");
+    e.ok(&["switch", &id, "--tool", "claude", "--model", "sonnet"]);
+    assert!(
+        e.until(Duration::from_secs(20), || agent_started(&e, "original task")),
+        "{}",
+        pane_text(&e, &id)
+    );
+    assert!(pane_text(&e, &id).contains("nanduti: setup finished"));
+    assert!(!argv_all(&e).iter().flatten().any(|w| w == "--resume"));
+}
+
+#[test]
+fn revive_after_a_failed_setup_resumes_a_resumed_spawn() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let gate = e.dir.path().join("gate");
+    set_worktrees(&e, &root, json!({ "setup": format!("test -f {}", gate.display()) }));
+    let v = e.json(&[
+        "spawn",
+        "--name",
+        "rs",
+        "--directory",
+        root.to_str().expect("utf8"),
+        "--worktree",
+        "--resume",
+        "old-conv",
+    ]);
+    let id = v["id"].as_str().expect("id").to_string();
+    assert_eq!(e.wait_status(&id, &["errored"], Duration::from_secs(10)), "errored");
+    std::fs::write(&gate, "").expect("gate");
+    e.ok(&["revive", &id]);
+    assert!(
+        e.until(Duration::from_secs(20), || {
+            argv_all(&e)
+                .iter()
+                .any(|a| a.windows(2).any(|w| w == ["--resume", "old-conv"]))
+        }),
+        "{}",
+        pane_text(&e, &id)
+    );
+}
+
+#[test]
+fn a_setup_left_by_a_lost_tmux_server_is_stopped_on_revive() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let pids = e.dir.path().join("pids");
+    set_worktrees(
+        &e,
+        &root,
+        json!({ "setup": format!("nohup sleep 60 >/dev/null 2>&1 & echo $! >> {}; wait", pids.display()) }),
+    );
+    let id = spawn_wt(&e, &root, "lost", "x")["id"].as_str().expect("id").to_string();
+    let read_pid = |n: usize| {
+        let mut got = None;
+        e.until(Duration::from_secs(10), || {
+            got = std::fs::read_to_string(&pids)
+                .unwrap_or_default()
+                .lines()
+                .nth(n)
+                .map(str::to_string);
+            got.is_some()
+        });
+        got.expect("setup child pid")
+    };
+    let first = read_pid(0);
+    // The pane dies without the daemon stopping the setup; nohup keeps the child alive.
+    e.tmux(&["kill-session", "-t", &format!("am_{id}")]);
+    assert!(e.until(Duration::from_secs(10), || e.session(&id)["status"] == "dead"));
+    assert!(process_alive(&first), "the first child outlives its pane");
+    e.ok(&["revive", &id]);
+    assert!(
+        e.until(Duration::from_secs(10), || !process_alive(&first)),
+        "revive left the first child"
+    );
+    let second = read_pid(1);
+    e.ok(&["kill", &id]);
+    assert!(e.until(Duration::from_secs(10), || !process_alive(&second)));
+}
+
+#[test]
+fn delete_keeps_the_worktree_when_teardown_cannot_run_as_configured() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let log = e.dir.path().join("teardown.log");
+    set_worktrees(
+        &e,
+        &root,
+        json!({ "teardown": format!("echo ran >> {}", log.display()) }),
+    );
+    e.ok(&["env", "set", "prof", "A=1"]);
+    let spawn = |name: &str| {
+        e.json(&[
+            "spawn",
+            "--name",
+            name,
+            "--directory",
+            root.to_str().expect("utf8"),
+            "--worktree",
+            "--env",
+            "prof",
+        ])
+    };
+    let a = spawn("gone-profile");
+    let wt = PathBuf::from(a["directory"].as_str().expect("dir"));
+    e.ok(&["env", "rm", "prof"]);
+    let out = e.ok(&["delete", a["id"].as_str().expect("id")]);
+    assert!(
+        out.contains("worktree kept") && out.contains("environment profile"),
+        "{out}"
+    );
+    assert!(wt.exists() && !log.exists());
+    // An unreadable worktrees setting is said, not hidden.
+    e.ok(&["env", "set", "prof", "A=1"]);
+    let b = spawn("bad-setting");
+    let wt = PathBuf::from(b["directory"].as_str().expect("dir"));
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    db.execute(
+        "UPDATE settings SET value = 'not json' WHERE key = 'worktree_config'",
+        [],
+    )
+    .expect("update");
+    drop(db);
+    let out = e.ok(&["delete", b["id"].as_str().expect("id")]);
+    assert!(out.contains("cannot read the worktrees setting"), "{out}");
+    assert!(wt.exists() && !log.exists());
+}
+
+#[test]
+fn delete_names_a_copied_file_that_was_edited() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    set_worktrees(&e, &root, json!({ "copy": [".env"] }));
+    let v = spawn_wt(&e, &root, "edit", "");
+    let wt = PathBuf::from(v["directory"].as_str().expect("dir"));
+    std::fs::write(wt.join(".env"), "TOKEN=edited-secret").expect("write");
+    let out = e.ok(&["delete", v["id"].as_str().expect("id")]);
+    assert!(out.contains("edited in the worktree") && out.contains(".env"), "{out}");
+    assert!(!out.contains("edited-secret") && !out.contains("hunter2"));
+    assert!(!wt.exists());
 }

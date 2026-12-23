@@ -2685,8 +2685,8 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                     s.id
                 )));
             }
+            ops::stop_setup(d, &s.id);
             if d.running(&s.id) {
-                ops::stop_setup(d, &s.id);
                 let _ = d.tmux(&["kill-session", "-t", &tmux::session_name(&s.id)]);
                 lock(&d.panes).remove(&s.id);
             }

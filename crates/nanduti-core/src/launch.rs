@@ -177,6 +177,11 @@ impl Files<'_> {
         self.hooks_dir.join(format!("{id}.setup"))
     }
 
+    /// Present when the session's setup precedes a resumed conversation.
+    pub fn resume_file(&self, id: &str) -> PathBuf {
+        self.hooks_dir.join(format!("{id}.resume"))
+    }
+
     pub fn mcp_file(&self) -> PathBuf {
         self.hooks_dir.join("mcp-claude.json")
     }
@@ -386,6 +391,8 @@ pub const RELAUNCH_HINT: &str = "agent-manager: agent exited - revive it in Agen
 /// A setup command the launch script runs, in the pane, before the agent.
 pub struct SetupRun<'a> {
     pub command: &'a str,
+    /// The session id; the job's command line carries `setup_token(id)`.
+    pub id: &'a str,
     /// Holds `running <pgid>`, `done` or `failed <code>`.
     pub marker: &'a Path,
     /// Gets `errored` when the setup fails.
@@ -408,6 +415,30 @@ pub fn setup_state(marker: &Path) -> Option<SetupState> {
         "done" => Some(SetupState::Done),
         "failed" => Some(SetupState::Failed),
         _ => None,
+    }
+}
+
+/// The word the setup job carries as its `$0`, so a recorded group can be
+/// told from an unrelated process that reused its pid.
+pub fn setup_token(id: &str) -> String {
+    format!("nanduti-setup-{id}")
+}
+
+/// Stop the setup recorded in `marker`, if it still runs and the group's
+/// leader is that job or gone. Safe to call when the pane is gone.
+pub fn stop_recorded_setup(marker: &Path, id: &str, grace: std::time::Duration) {
+    let Some(SetupState::Running(Some(pgid))) = setup_state(marker) else {
+        return;
+    };
+    let line = crate::command("ps")
+        .args(["-o", "command=", "-p", &pgid.to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    // A group id is not reused while any member lives, so a missing leader
+    // with a live group is our setup's orphaned children.
+    if line.trim().is_empty() || line.contains(&setup_token(id)) {
+        stop_setup_group(pgid, grace);
     }
 }
 
@@ -462,8 +493,9 @@ pub fn script_with_setup(env: &BTreeMap<String, String>, setup: Option<&SetupRun
         ));
         // The job is its own process group (set -m); the daemon stops it by that id.
         s.push_str(&format!(
-            "sh -c 'printf \"running %s\\n\" \"$$\" > \"$1\"; exec sh -c \"$2\"' sh {marker} {}\n",
-            sh_quote(run.command)
+            "sh -c 'printf \"running %s\\n\" \"$$\" > \"$1\"; exec sh -c \"$2\" \"$3\"' sh {marker} {} {}\n",
+            sh_quote(run.command),
+            sh_quote(&setup_token(run.id))
         ));
         s.push_str("rc=$?\nif [ \"$rc\" -eq 0 ]; then\n");
         s.push_str(&format!("printf 'done\\n' > {marker}\n"));
@@ -596,6 +628,7 @@ mod tests {
         let env = BTreeMap::new();
         let run = SetupRun {
             command: "bun install; echo 'quoted'",
+            id: "ab",
             marker: Path::new("/h/ab.setup"),
             status_file: Path::new("/h/ab.status"),
         };
