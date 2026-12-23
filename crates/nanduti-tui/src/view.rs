@@ -14,7 +14,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("↑/k ↓/j", "move"),
     (
         "enter / A",
-        "attach, waking one asleep (zzz); ctrl+q detaches · fold a group",
+        "attach, wakes zzz (ctrl+q detaches) · fold a group",
     ),
     ("→/l ←/h", "step into / out of a group"),
     ("K J / shift+↑↓", "reorder"),
