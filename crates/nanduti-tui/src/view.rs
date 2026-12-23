@@ -203,15 +203,16 @@ fn header(app: &App) -> Line<'static> {
 
 fn details(app: &App, s: &Session) -> Vec<Line<'static>> {
     let dim = Style::default().fg(Color::DarkGray);
-    let asleep = if s.sleeping {
-        ", sleeping: wakes when opened or sent a message"
-    } else {
-        ""
-    };
     let mut l = vec![Line::from(vec![
         Span::styled(s.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {} · {} · {}{asleep}", s.id, s.tool, s.status), dim),
+        Span::styled(format!("  {} · {} · {}", s.id, s.tool, s.status), dim),
     ])];
+    if s.sleeping {
+        l.push(Line::from(Span::styled(
+            "sleeping: enter or a message wakes it",
+            Style::default().fg(Color::Blue),
+        )));
+    }
     let mut info = vec![s.directory.clone()];
     if !s.branch.is_empty() {
         info.push(format!("⎇ {}", s.branch));

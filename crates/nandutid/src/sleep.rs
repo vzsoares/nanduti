@@ -342,7 +342,12 @@ fn cells(line: &str) -> Vec<(char, Look)> {
             out.push((c, look));
             continue;
         }
-        let codes: String = rest.by_ref().skip(1).take_while(|c| *c != 'm').collect();
+        // Only colours are understood: any other sequence counts as text.
+        if rest.next() != Some('[') {
+            out.push((c, Look::default()));
+            continue;
+        }
+        let codes: String = rest.by_ref().take_while(|c| *c != 'm').collect();
         let mut codes = codes.split([';', ':']);
         while let Some(code) = codes.next() {
             match code {
@@ -647,6 +652,7 @@ mod tests {
         assert!(!empty("❯ [Pasted text #1 +11 lines]", 2));
         assert!(!empty(placeholder, 5));
         assert!(!empty("$ ", 2));
+        assert!(!empty("❯ \u{1b}[2m\u{1b}]8;;http://made.up/m\u{1b}\\", 2));
         let below = ["❯".to_string(), "  second line".into(), rule.into(), "  status".into()];
         assert!(!empty_composer(&below, (2, 0)));
         let clear = ["❯".to_string(), String::new(), rule.into(), "  status".into()];

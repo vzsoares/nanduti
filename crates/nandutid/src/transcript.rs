@@ -253,7 +253,8 @@ pub fn unfinished(text: &str) -> Vec<String> {
         }
         for words in said {
             open.retain(|o| o.prompt.trim().is_empty() || !words.contains(o.prompt.trim()));
-            for note in words.split(NOTIFICATION).skip(1) {
+            let notes = words.split_once(NOTIFICATION).map(|(_, notes)| notes);
+            for note in notes.iter().flat_map(|n| n.split(NOTIFICATION)) {
                 // A monitor's event has no status: it goes on.
                 if !["completed", "failed", "killed", "stopped"].contains(&tag(note, "status")) {
                     continue;
