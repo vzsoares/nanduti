@@ -180,6 +180,17 @@ relaunched.
 - `send --replaces <id>` (`send_session` `replaces`) corrects your earlier
   message to the same session: one still waiting is withdrawn, and if it was
   already typed in, the new one opens by saying which message it replaces.
+- A session that comes to rest without a message to the session that started
+  it (`spawned_by`) is reported to that parent, once, after 60 s. The notice
+  quotes the last text the agent wrote (Claude) or its last screen lines. It
+  counts from the last message the parent sent it, or from its start. Nothing
+  is sent while the session has a message waiting, a background run pending
+  (Claude, up to 45 minutes) or a session of its own still at work, nor after
+  two notices in a row with no message from the session itself. A session
+  nobody started from a session, or whose parent is archived, is left alone.
+- `archive` (`archive_session`) refuses such a session and shows its last
+  text; `--force` (`force: true`) archives it. `archive-self` tells the parent
+  first and is never refused. The TUI's `a` key asks nothing.
 - `interrupt_session` stops a working Claude session's turn with Escape and
   confirms it.
 - A message may be 64 KiB (upstream: 8000 bytes). `limits --json` reports

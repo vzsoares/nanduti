@@ -8,6 +8,7 @@ mod mcp;
 mod ops;
 mod ops_more;
 mod permission;
+mod transcript;
 mod upstream;
 
 use std::collections::{HashMap, HashSet};
@@ -716,6 +717,7 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
             d.heartbeat();
             pane_tools = d.poll_pane_tools();
             delivery::retry_held(d);
+            delivery::notice_silent_stops(d);
         }
         if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
             last_prune = Some(Instant::now());

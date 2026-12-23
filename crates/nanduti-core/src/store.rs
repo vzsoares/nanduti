@@ -132,6 +132,12 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE sessions ADD COLUMN created_by TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE session_inbox ADD COLUMN cancelled_at INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE session_inbox ADD COLUMN replaced_by INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE session_inbox ADD COLUMN auto INTEGER NOT NULL DEFAULT 0",
+    // The UPDATE runs once: a later open stops at the duplicate column. Rows
+    // that rest, or whose reports may be pruned, start as already noticed.
+    "ALTER TABLE sessions ADD COLUMN rest_notice_at INTEGER NOT NULL DEFAULT 0;
+     UPDATE sessions SET rest_notice_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000000000
+      WHERE status IN ('idle', 'finished') OR created_at < (CAST(strftime('%s', 'now') AS INTEGER) - 86400) * 1000000000",
 ];
 
 /// Unix nanoseconds, as agent-manager stores times.
@@ -282,6 +288,30 @@ pub struct InboxMessage {
     pub cancelled_at: i64,
     /// The message sent in place of this one.
     pub replaced_by: i64,
+    /// Written by the daemon about its sender, which did not send it: the
+    /// first line is the daemon's, the rest is that session's output.
+    pub auto: bool,
+}
+
+/// A session that has sent its parent nothing since it was last given work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unreported {
+    pub parent_id: String,
+    pub parent_name: String,
+    /// The parent has not been told about this assignment yet.
+    pub open: bool,
+    /// Notices since the session itself last wrote to its parent.
+    pub notices: i64,
+}
+
+/// Notices in a row with no message from the session itself; the cap keeps a
+/// parent that answers each one from looping with it.
+pub const MAX_NOTICES: i64 = 2;
+
+impl Unreported {
+    pub fn notice_due(&self) -> bool {
+        self.open && self.notices < MAX_NOTICES
+    }
 }
 
 impl InboxMessage {
@@ -327,10 +357,11 @@ fn inbox_row(r: &Row) -> rusqlite::Result<InboxMessage> {
         read_at: r.get(12)?,
         cancelled_at: r.get(13)?,
         replaced_by: r.get(14)?,
+        auto: r.get::<_, i64>(15)? != 0,
     })
 }
 
-const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at, cancelled_at, replaced_by";
+const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at, cancelled_at, replaced_by, auto";
 
 #[derive(Debug, Clone, Copy)]
 pub struct InboxLimits {
@@ -534,9 +565,11 @@ impl Store {
         self.conn.execute(&sql, params![id, value])
     }
 
+    /// Whoever archives a session has seen it, so a restore raises no notice.
     pub fn set_archived(&self, id: &str, archived: bool) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE sessions SET archived = ?2, last_status_at = ?3 WHERE id = ?1",
+            "UPDATE sessions SET archived = ?2, last_status_at = ?3, \
+             rest_notice_at = CASE WHEN ?2 THEN ?3 ELSE rest_notice_at END WHERE id = ?1",
             params![id, i64::from(archived), now_ns()],
         )
     }
@@ -806,8 +839,8 @@ impl Store {
     pub fn enqueue(&self, m: &InboxMessage, limits: InboxLimits) -> RpcResult<i64> {
         let dedupe_from = m.sent_at - ns(limits.dedupe_window);
         let n = self.conn.execute(
-            "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+            "INSERT INTO session_inbox (session_id, sender_id, sender_name, body, fingerprint, sent_at, auto)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?10
              WHERE (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND delivered_at = 0) < ?7
                AND (SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND delivered_at = 0) < ?8
                AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND fingerprint = ?5 AND sent_at >= ?9 AND cancelled_at = 0)",
@@ -820,7 +853,8 @@ impl Store {
                 m.sent_at,
                 limits.queue_cap,
                 limits.sender_cap,
-                dedupe_from
+                dedupe_from,
+                i64::from(m.auto)
             ],
         )?;
         if n == 1 {
@@ -1034,12 +1068,110 @@ impl Store {
         )
     }
 
-    /// Delivered rows older than `before` age out; undelivered ones stay.
+    /// Delivered rows older than `before` age out; undelivered ones stay, and
+    /// so does what [`Store::unreported`] reads: the last message each way
+    /// between a live session and its parent.
     pub fn prune_inbox(&self, before: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "DELETE FROM session_inbox WHERE delivered_at != 0 AND delivered_at < ?1",
+            "DELETE FROM session_inbox WHERE delivered_at != 0 AND delivered_at < ?1 AND id NOT IN (
+               SELECT id FROM (
+                 SELECT (SELECT MAX(id) FROM session_inbox WHERE session_id = s.spawned_by AND sender_id = s.id
+                           AND auto = 0 AND cancelled_at = 0) AS id
+                   FROM sessions s WHERE s.archived = 0 AND s.spawned_by != ''
+                 UNION ALL
+                 SELECT (SELECT MAX(id) FROM session_inbox WHERE session_id = s.id AND sender_id = s.spawned_by
+                           AND auto = 0 AND dropped_at = 0 AND cancelled_at = 0)
+                   FROM sessions s WHERE s.archived = 0 AND s.spawned_by != ''
+               ) WHERE id IS NOT NULL)",
             [before],
         )
+    }
+
+    // ---- silent stops ----
+
+    /// None when the session has no unarchived parent, was given no work, or
+    /// has written to its parent since it got the work.
+    pub fn unreported(&self, id: &str) -> rusqlite::Result<Option<Unreported>> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT p.id, p.name, s.created_at, s.launch_prompt != '', s.rest_notice_at,
+                   COALESCE((SELECT MAX(claimed_at) FROM session_inbox WHERE session_id = s.id AND sender_id = p.id
+                     AND auto = 0 AND dropped_at = 0), 0),
+                   COALESCE((SELECT MAX(sent_at) FROM session_inbox WHERE session_id = p.id AND sender_id = s.id
+                     AND auto = 0 AND cancelled_at = 0), 0)
+                 FROM sessions s JOIN sessions p ON p.id = s.spawned_by AND p.archived = 0 AND p.id != s.id
+                 WHERE s.id = ?1",
+            )?
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    decode_time(r.get(2)?),
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .optional()?;
+        let Some((parent_id, parent_name, created, prompted, noticed, assigned, reported)) = row else {
+            return Ok(None);
+        };
+        let since = created.max(assigned);
+        if (assigned == 0 && !prompted) || reported >= since {
+            return Ok(None);
+        }
+        let notices = self.conn.query_row(
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id = ?1 AND sender_id = ?2 AND auto = 1 AND sent_at > ?3",
+            params![parent_id, id, reported],
+            |r| r.get(0),
+        )?;
+        Ok(Some(Unreported {
+            parent_id,
+            parent_name,
+            open: noticed < since,
+            notices,
+        }))
+    }
+
+    /// A session it spawned will still wake it: one mid-turn or on a dialog,
+    /// or one at rest whose own notice has yet to go out.
+    pub fn awaits_child(&self, id: &str) -> rusqlite::Result<bool> {
+        let children: Vec<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, status FROM sessions WHERE spawned_by = ?1 AND archived = 0 AND kind = '' AND tool != 'terminal'",
+            )?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (child, status) in children {
+            let wakes = match status.as_str() {
+                "starting" | "working" | "waiting" => true,
+                "idle" | "finished" => self.unreported(&child)?.is_some_and(|u| u.notice_due()),
+                _ => false,
+            };
+            if wakes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Queue the daemon's message `m` about its sender and record that the
+    /// parent was told. False when the session reported in the meantime.
+    pub fn enqueue_notice(&self, m: &InboxMessage, limits: InboxLimits) -> RpcResult<bool> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if !self.unreported(&m.sender_id)?.is_some_and(|u| u.open) {
+            return Ok(false);
+        }
+        self.enqueue(m, limits)?;
+        self.conn.execute(
+            "UPDATE sessions SET rest_notice_at = ?2 WHERE id = ?1",
+            params![m.sender_id, m.sent_at],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     // ---- reservations ----
@@ -1449,6 +1581,241 @@ mod tests {
         let m = s.message(id).unwrap().unwrap();
         assert_eq!((m.status(), m.body.as_str(), m.replaced_by), ("queued", "made up", 0));
         assert!(s.cancel_message(id, "s", now_ns()).unwrap());
+    }
+
+    /// Parent `p` and its child `c`, started with a prompt at time 100.
+    fn family() -> Store {
+        let s = Store::open_memory().unwrap();
+        s.insert_session(&sess("p", "parent")).unwrap();
+        child(&s, "c", "p", "do it");
+        s
+    }
+
+    fn child(s: &Store, id: &str, parent: &str, prompt: &str) {
+        s.insert_session(&Session {
+            spawned_by: parent.into(),
+            launch_prompt: prompt.into(),
+            created_at: 100_000_000_000_000,
+            status: "finished".into(),
+            ..sess(id, id)
+        })
+        .unwrap();
+    }
+
+    /// `n` minutes after the child was made.
+    fn min(n: i64) -> i64 {
+        100_000_000_000_000 + n * 60_000_000_000
+    }
+
+    fn typed(s: &Store, to: &str, from: &str, body: &str, at: i64) -> i64 {
+        let id = s.enqueue(&msg(to, from, body, at), DEFAULT_INBOX_LIMITS).unwrap();
+        s.claim_message(id, at).unwrap();
+        s.mark_delivered(id, at).unwrap();
+        id
+    }
+
+    fn notice(s: &Store, about: &str, at: i64) -> bool {
+        let m = InboxMessage {
+            auto: true,
+            fingerprint: at.to_string(),
+            ..msg("p", about, "silent", at)
+        };
+        s.enqueue_notice(&m, DEFAULT_INBOX_LIMITS).unwrap()
+    }
+
+    fn silent(s: &Store) -> bool {
+        s.unreported("c").unwrap().is_some()
+    }
+
+    #[test]
+    fn unreported_until_the_session_writes_to_its_parent() {
+        let s = family();
+        let u = s.unreported("c").unwrap().expect("nothing sent");
+        assert_eq!((u.parent_id.as_str(), u.parent_name.as_str()), ("p", "parent"));
+        assert!(u.notice_due());
+        typed(&s, "x", "c", "to another session", min(1));
+        assert!(silent(&s));
+        let report = s
+            .enqueue(&msg("p", "c", "progress", min(1)), DEFAULT_INBOX_LIMITS)
+            .unwrap();
+        assert!(!silent(&s), "a queued report counts");
+        s.cancel_message(report, "c", min(1)).unwrap();
+        assert!(silent(&s), "a cancelled one does not");
+        typed(&s, "p", "c", "done", min(2));
+        assert!(!silent(&s));
+
+        let next = s
+            .enqueue(&msg("c", "p", "next step", min(3)), DEFAULT_INBOX_LIMITS)
+            .unwrap();
+        assert!(!silent(&s), "not typed in yet");
+        s.claim_message(next, min(3)).unwrap();
+        s.mark_delivered(next, min(3)).unwrap();
+        assert!(silent(&s), "typed in: a new assignment");
+        typed(&s, "p", "c", "done again", min(4));
+        assert!(!silent(&s));
+        let lost = typed(&s, "c", "p", "never arrived", min(5));
+        s.conn
+            .execute("UPDATE session_inbox SET dropped_at = 1 WHERE id = ?1", [lost])
+            .unwrap();
+        assert!(!silent(&s), "a dropped message gave no work");
+    }
+
+    #[test]
+    fn no_live_parent_or_no_work_is_never_unreported() {
+        let s = family();
+        assert_eq!(s.unreported("p").unwrap(), None, "started by the user");
+        child(&s, "orphan", "deleted", "do it");
+        assert_eq!(s.unreported("orphan").unwrap(), None);
+        child(&s, "idle", "p", "");
+        assert_eq!(s.unreported("idle").unwrap(), None, "given no work");
+        typed(&s, "idle", "p", "now do it", min(1));
+        assert!(s.unreported("idle").unwrap().is_some());
+        s.set_archived("p", true).unwrap();
+        assert!(!silent(&s), "archived parent");
+    }
+
+    #[test]
+    fn one_notice_per_assignment_and_two_in_a_row() {
+        let s = family();
+        assert!(notice(&s, "c", min(1)));
+        assert!(!notice(&s, "c", min(2)), "same assignment");
+        assert!(silent(&s), "a notice is no report");
+        typed(&s, "c", "p", "go on", min(3));
+        assert!(notice(&s, "c", min(4)), "a new assignment allows another");
+        typed(&s, "c", "p", "ok, thanks", min(5));
+        let u = s.unreported("c").unwrap().unwrap();
+        assert!(u.open && !u.notice_due(), "a third in a row is held: {u:?}");
+        typed(&s, "p", "c", "here it is", min(6));
+        typed(&s, "c", "p", "one more thing", min(7));
+        assert!(s.unreported("c").unwrap().unwrap().notice_due(), "a report resets it");
+        assert_eq!(s.message(1).unwrap().map(|m| m.auto), Some(true));
+    }
+
+    #[test]
+    fn a_parent_that_answers_every_notice_gets_two() {
+        let s = family();
+        let mut sent = 0;
+        for lap in 0..20 {
+            if s.unreported("c").unwrap().is_some_and(|u| u.notice_due()) && notice(&s, "c", min(2 * lap + 1)) {
+                sent += 1;
+            }
+            typed(&s, "c", "p", &format!("ok, thanks {lap}"), min(2 * lap + 2));
+        }
+        assert_eq!(sent, MAX_NOTICES);
+        assert!(silent(&s), "archiving it is still refused");
+    }
+
+    #[test]
+    fn a_report_that_lands_first_withdraws_the_notice() {
+        let s = family();
+        typed(&s, "p", "c", "done", min(1));
+        assert!(!notice(&s, "c", min(2)));
+        assert_eq!(s.queued_count("p").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_full_queue_leaves_the_notice_owed() {
+        let s = family();
+        for i in 0..DEFAULT_INBOX_LIMITS.queue_cap {
+            s.enqueue(&msg("p", &format!("s{i}"), "x", min(1)), DEFAULT_INBOX_LIMITS)
+                .unwrap();
+        }
+        let m = InboxMessage {
+            auto: true,
+            ..msg("p", "c", "silent", min(1))
+        };
+        assert!(s.enqueue_notice(&m, DEFAULT_INBOX_LIMITS).is_err());
+        assert!(s.unreported("c").unwrap().unwrap().notice_due());
+    }
+
+    #[test]
+    fn a_child_that_will_wake_its_parent_holds_it_back() {
+        let s = family();
+        child(&s, "kid", "c", "review it");
+        let waits = || s.awaits_child("c").unwrap();
+        for (status, holds) in [
+            ("working", true),
+            ("starting", true),
+            ("waiting", true),
+            ("finished", true),
+            ("errored", false),
+            ("dead", false),
+        ] {
+            s.set_status("kid", status).unwrap();
+            assert_eq!(waits(), holds, "{status}");
+        }
+        s.set_status("kid", "idle").unwrap();
+        assert!(waits(), "its own notice is still to come");
+        let m = InboxMessage {
+            auto: true,
+            ..msg("c", "kid", "silent", min(1))
+        };
+        assert!(s.enqueue_notice(&m, DEFAULT_INBOX_LIMITS).unwrap());
+        assert!(!waits(), "noticed");
+        s.set_status("kid", "working").unwrap();
+        s.set_archived("kid", true).unwrap();
+        assert!(!waits(), "archived");
+    }
+
+    #[test]
+    fn pruning_keeps_what_decides_whether_a_session_reported() {
+        let s = family();
+        typed(&s, "c", "p", "old work", min(1));
+        typed(&s, "p", "c", "old report", min(2));
+        let work = typed(&s, "c", "p", "work", min(3));
+        let report = typed(&s, "p", "c", "report", min(4));
+        typed(&s, "p", "x", "unrelated", min(5));
+        for i in 0..50 {
+            typed(&s, "c", "x", &format!("not the parent {i}"), min(5));
+            typed(&s, "x", "c", &format!("not to the parent {i}"), min(5));
+        }
+        notice(&s, "c", min(5));
+        let dropped = typed(&s, "c", "p", "never arrived", min(5));
+        s.conn
+            .execute("UPDATE session_inbox SET dropped_at = 1 WHERE id = ?1", [dropped])
+            .unwrap();
+        let left = |s: &Store| -> Vec<i64> {
+            let mut q = s.conn.prepare("SELECT id FROM session_inbox ORDER BY id").unwrap();
+            q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        s.prune_inbox(min(60)).unwrap();
+        assert_eq!(left(&s), [work, report]);
+        assert!(!silent(&s));
+        s.set_archived("c", true).unwrap();
+        s.prune_inbox(min(60)).unwrap();
+        assert!(left(&s).is_empty());
+    }
+
+    #[test]
+    fn sessions_from_before_notices_start_as_noticed_unless_recent_and_busy() {
+        let s = Store::open_memory().unwrap();
+        s.conn
+            .execute_batch(
+                "ALTER TABLE sessions DROP COLUMN rest_notice_at; ALTER TABLE session_inbox DROP COLUMN auto;",
+            )
+            .unwrap();
+        s.insert_session(&sess("p", "parent")).unwrap();
+        let now = now_ns();
+        for (id, status, created) in [
+            ("resting", "idle", now - 1_000_000_000),
+            ("busy", "working", now - 1_000_000_000),
+            ("old", "working", now - ns(Duration::from_secs(90_000))),
+        ] {
+            s.insert_session(&Session {
+                spawned_by: "p".into(),
+                launch_prompt: "x".into(),
+                status: status.into(),
+                created_at: created,
+                ..sess(id, id)
+            })
+            .unwrap();
+        }
+        s.migrate().unwrap();
+        let open = |id: &str| s.unreported(id).unwrap().unwrap().open;
+        assert_eq!((open("resting"), open("busy"), open("old")), (false, true, false));
+        s.set_status("busy", "idle").unwrap();
+        s.migrate().unwrap();
+        assert!(open("busy"), "a later open marks nothing");
     }
 
     #[test]

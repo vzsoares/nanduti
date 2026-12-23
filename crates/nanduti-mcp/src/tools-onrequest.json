@@ -6,7 +6,7 @@
    "openWorldHint": false,
    "readOnlyHint": false
   },
-  "description": "Archive this session once the turn making this call ends: Agent Manager stops its agent, keeps the last screen, and files the row out of the active list, the way the user's archive key does. Call it when the user asks you to archive yourself once the work is done, then finish your reply. Whatever the turn ends on, finished, a question to the user or an error, the archive follows it. Pass cancel true to withdraw a pending archive or kill. archive_session is for other sessions.",
+  "description": "Archive this session once the turn making this call ends: Agent Manager stops its agent, keeps the last screen, and files the row out of the active list, the way the user's archive key does. Call it when the user asks you to archive yourself once the work is done, then finish your reply. Whatever the turn ends on, finished, a question to the user or an error, the archive follows it. If you sent the session that started you nothing since it last gave you work, it is told and shown your last text. Pass cancel true to withdraw a pending archive or kill. archive_session is for other sessions.",
   "inputSchema": {
    "additionalProperties": false,
    "properties": {
@@ -51,7 +51,7 @@
    "openWorldHint": false,
    "readOnlyHint": false
   },
-  "description": "File a finished session out of the active list, or restore an archived one with archived false. Use it to keep the user's list readable once a session's work is done; the row and its last screen are kept, and a running pane keeps running. To archive yourself, call archive_self.",
+  "description": "File a finished session out of the active list, or restore an archived one with archived false. Use it to keep the user's list readable once a session's work is done; the row and its last screen are kept, and a running pane keeps running. Refused when the session has sent nothing to the session that started it since it was last given work: read it first, then pass force true. To archive yourself, call archive_self.",
   "inputSchema": {
    "additionalProperties": false,
    "properties": {
@@ -61,6 +61,10 @@
       "null",
       "boolean"
      ]
+    },
+    "force": {
+     "description": "true archives a session that never reported to the session that started it; read it first",
+     "type": "boolean"
     },
     "session_id": {
      "description": "session id returned by list_sessions",

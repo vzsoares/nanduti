@@ -116,8 +116,8 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             ),
             cmd(
                 "archive",
-                "archive <session-id> [--restore] [--json]",
-                "archive a session, or restore it",
+                "archive <session-id> [--restore] [--force] [--json]",
+                "archive a session, or restore it; --force when it never reported to the session that started it",
             ),
             cmd(
                 "move",
@@ -677,12 +677,12 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
             )
         }
         "archive" => {
-            let p = parse(usage, rest, &[("restore", Bool), J], 1, 1)?;
+            let p = parse(usage, rest, &[("restore", Bool), ("force", Bool), J], 1, 1)?;
             run(
                 paths,
                 &p,
                 "archive",
-                json!({ "session_id": p.operands[0], "restore": p.bool("restore") }),
+                json!({ "session_id": p.operands[0], "restore": p.bool("restore"), "force": p.bool("force") }),
             )
         }
         "move" => {

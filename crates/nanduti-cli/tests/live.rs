@@ -152,6 +152,12 @@ impl Env {
         self
     }
 
+    /// `HOME` inside the fixture, so no lookup reaches the user's files.
+    fn own_home(self) -> Env {
+        let home = self.dir.path().display().to_string();
+        self.with("HOME", &home)
+    }
+
     fn home(&self) -> PathBuf {
         self.dir.path().join("home")
     }
@@ -636,6 +642,229 @@ fn a_cancelled_message_is_kept_and_never_typed() {
     assert!(e.until(Duration::from_secs(10), || !e.envelopes().is_empty()));
     assert_eq!(e.envelopes().len(), 1);
     assert_eq!(e.status_of(&sender, old)["state"], "cancelled");
+}
+
+/// A session started from inside `parent`'s pane, once its first turn ended.
+fn spawn_from(e: &Env, parent: &str, name: &str) -> String {
+    let o = e.run_as(parent, &["spawn", "--name", name, "--prompt", "made-up work", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).expect("json");
+    let id = v["id"].as_str().expect("id").to_string();
+    assert_eq!(v["spawned_by"], parent);
+    assert_eq!(e.wait_status(&id, &["finished"], Duration::from_secs(20)), "finished");
+    id
+}
+
+/// Makes the session's rest look `secs` old.
+fn rest_for(e: &Env, id: &str, secs: i64) {
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    db.busy_timeout(Duration::from_secs(10)).expect("timeout");
+    db.execute(
+        "UPDATE sessions SET last_status_at = ?2 WHERE id = ?1",
+        rusqlite::params![id, nanduti_core::store::now_ns() - secs * 1_000_000_000],
+    )
+    .expect("backdate");
+}
+
+fn write_transcript(e: &Env, id: &str, records: &[Value]) {
+    let dir = e.dir.path().join(".claude/projects/-made-up");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let conversation = e.session(id)["agent_session_id"].as_str().expect("id").to_string();
+    let text: String = records.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(dir.join(format!("{conversation}.jsonl")), text).expect("write");
+}
+
+fn said(text: &str) -> Value {
+    json!({ "type": "assistant", "message": { "id": "m1", "content": [{ "type": "text", "text": text }] } })
+}
+
+fn notices(e: &Env, about: &str) -> Vec<String> {
+    e.typed()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .filter(|t| t.starts_with("[agent-manager] Notice about session") && t.contains(&format!("(session {about})")))
+        .collect()
+}
+
+/// Longer than one heartbeat, so every resting session has been looked at.
+const HEARTBEAT: Duration = Duration::from_secs(12);
+
+#[test]
+fn a_silent_stop_reaches_the_parent_once_and_archiving_it_needs_force() {
+    let e = Env::new().own_home();
+    let parent = e.spawn("parent", "");
+    let silent = spawn_from(&e, &parent, "silent");
+    let reported = spawn_from(&e, &parent, "reported");
+    let alone = e.spawn("alone", "made-up work");
+    assert_eq!(
+        e.wait_status(&alone, &["finished"], Duration::from_secs(20)),
+        "finished"
+    );
+    write_transcript(&e, &silent, &[said("I couldn't finish")]);
+    send_as(&e, &reported, &parent, "all done");
+    for id in [&reported, &alone, &silent] {
+        rest_for(&e, id, 61);
+    }
+    assert!(e.until(Duration::from_secs(40), || !notices(&e, &silent).is_empty()));
+    let n = notices(&e, &silent);
+    eprintln!("notice as typed:\n{}\n", n[0]);
+    assert!(n[0].contains("It has been at rest for 1m"), "{}", n[0]);
+    assert!(
+        n[0].contains("\n> I couldn't finish\n----CROSS-SESSION-MESSAGE-"),
+        "{}",
+        n[0]
+    );
+    thread::sleep(HEARTBEAT);
+    assert_eq!(notices(&e, &silent).len(), 1);
+    assert!(notices(&e, &reported).is_empty() && notices(&e, &alone).is_empty());
+
+    let o = e.run_as(&parent, &["archive", &silent]);
+    let refusal = String::from_utf8_lossy(&o.stderr).into_owned();
+    eprintln!("refusal:\n{refusal}");
+    assert!(!o.status.success());
+    for part in ["\"parent\"", "--force", "> I couldn't finish"] {
+        assert!(refusal.contains(part), "{part}: {refusal}");
+    }
+    assert!(!e.run(&["archive", &silent]).status.success(), "the user's shell too");
+    assert_eq!(e.session(&silent)["archived"], false);
+    e.ok(&["archive", &silent, "--force"]);
+    assert_eq!(e.session(&silent)["archived"], true);
+    e.ok(&["archive", &silent, "--restore"]);
+    e.ok(&["archive", &reported]);
+    e.ok(&["archive", &alone]);
+}
+
+#[test]
+fn a_session_waiting_on_a_run_or_a_child_has_not_stopped() {
+    let e = Env::new().own_home();
+    let parent = e.spawn("parent", "");
+    let runner = spawn_from(&e, &parent, "runner");
+    let waiter = spawn_from(&e, &parent, "waiter");
+    let control = spawn_from(&e, &parent, "control");
+    write_transcript(
+        &e,
+        &runner,
+        &[
+            json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "content": "Command running in background with ID: run-7. Output is" }] } }),
+            said("The suite is running"),
+        ],
+    );
+    let o = e.run_as(
+        &waiter,
+        &["spawn", "--name", "reviewer", "--prompt", "ASKPERM", "--json"],
+    );
+    let v: Value = serde_json::from_slice(&o.stdout).expect("json");
+    let reviewer = v["id"].as_str().expect("id").to_string();
+    assert_eq!(
+        e.wait_status(&reviewer, &["waiting"], Duration::from_secs(20)),
+        "waiting"
+    );
+    for id in [&runner, &waiter, &control] {
+        rest_for(&e, id, 61);
+    }
+    assert!(e.until(Duration::from_secs(40), || !notices(&e, &control).is_empty()));
+    assert!(notices(&e, &control)[0].contains("the last lines of its screen"));
+    thread::sleep(HEARTBEAT);
+    assert!(notices(&e, &runner).is_empty() && notices(&e, &waiter).is_empty());
+
+    rest_for(&e, &runner, 45 * 60 + 1);
+    e.ok(&["kill", &reviewer]);
+    assert!(e.until(Duration::from_secs(40), || !notices(&e, &runner).is_empty()
+        && !notices(&e, &waiter).is_empty()));
+    let n = &notices(&e, &runner)[0];
+    assert!(n.contains("with background run run-7 still pending"), "{n}");
+}
+
+#[test]
+fn a_parent_that_acknowledges_each_notice_does_not_loop() {
+    let e = Env::new().own_home();
+    let parent = e.spawn("parent", "");
+    let kid = spawn_from(&e, &parent, "kid");
+    for lap in 1..=2 {
+        rest_for(&e, &kid, 61);
+        assert!(
+            e.until(Duration::from_secs(40), || notices(&e, &kid).len() == lap),
+            "lap {lap}"
+        );
+        let thanks = format!("ok, thanks {lap}");
+        send_as(&e, &parent, &kid, &thanks);
+        assert!(e.until(Duration::from_secs(20), || {
+            e.envelopes().iter().any(|t| t.contains(&thanks)) && e.session(&kid)["status"] == "finished"
+        }));
+    }
+    rest_for(&e, &kid, 61);
+    thread::sleep(HEARTBEAT);
+    assert_eq!(notices(&e, &kid).len(), 2);
+    assert!(!e.run(&["archive", &kid]).status.success(), "still refused");
+}
+
+#[test]
+fn the_first_start_after_the_upgrade_sends_no_notice() {
+    let e = Env::new().own_home();
+    let parent = e.spawn("parent", "");
+    let kids: Vec<String> = (0..3).map(|i| spawn_from(&e, &parent, &format!("kid{i}"))).collect();
+    let pid = std::fs::read_to_string(e.home().join("daemon.lock")).expect("pid");
+    assert!(Command::new("kill").arg(&pid).status().expect("kill").success());
+    let gone = || {
+        !Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(e.until(Duration::from_secs(10), gone));
+    {
+        let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+        db.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN rest_notice_at; ALTER TABLE session_inbox DROP COLUMN auto;",
+        )
+        .expect("the store as the last release left it");
+    }
+    for id in &kids {
+        rest_for(&e, id, 3600);
+    }
+    assert_eq!(e.session(&kids[0])["status"], "finished", "restarted");
+    thread::sleep(HEARTBEAT);
+    for id in &kids {
+        assert!(notices(&e, id).is_empty(), "{id}");
+    }
+    send_as(&e, &parent, &kids[0], "new work");
+    assert!(e.until(Duration::from_secs(20), || {
+        !e.envelopes().is_empty() && e.session(&kids[0])["status"] == "finished"
+    }));
+    rest_for(&e, &kids[0], 61);
+    assert!(e.until(Duration::from_secs(40), || !notices(&e, &kids[0]).is_empty()));
+    assert!(notices(&e, &kids[1]).is_empty() && notices(&e, &kids[2]).is_empty());
+}
+
+#[test]
+fn archive_self_without_a_report_tells_the_parent_first() {
+    let e = Env::new().own_home();
+    let parent = e.spawn("parent", "");
+    let silent = spawn_from(&e, &parent, "silent");
+    let reported = spawn_from(&e, &parent, "reported");
+    write_transcript(&e, &silent, &[said("Nothing more to do here")]);
+    send_as(&e, &reported, &parent, "all done");
+    for id in [&reported, &silent] {
+        assert!(e.run_as(id, &["archive-self"]).status.success());
+        let pane = format!("am_{id}:^.0");
+        e.tmux(&["send-keys", "-t", &pane, "-l", "last turn"]);
+        e.tmux(&["send-keys", "-t", &pane, "Enter"]);
+        assert!(
+            e.until(Duration::from_secs(20), || e.session(id)["archived"] == true),
+            "{id} never archived"
+        );
+    }
+    assert!(e.until(Duration::from_secs(20), || !notices(&e, &silent).is_empty()));
+    let n = &notices(&e, &silent)[0];
+    assert!(
+        n.contains("It archived itself.") && n.contains("> Nothing more to do here"),
+        "{n}"
+    );
+    assert!(n.contains("archived false"), "{n}");
+    thread::sleep(HEARTBEAT);
+    assert!(notices(&e, &reported).is_empty());
+    assert_eq!(notices(&e, &silent).len(), 1);
 }
 
 #[test]

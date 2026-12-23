@@ -48,6 +48,7 @@ impl Vocab {
             "restore" => pick(cli, "agent-manager archive --restore", "archive_session archived false"),
             "send" => pick(cli, "agent-manager send", "send_session"),
             "read" => pick(cli, "agent-manager read", "read_session"),
+            "archive_force" => pick(cli, "agent-manager archive --force", "archive_session force true"),
             "archive_self" => pick(cli, "agent-manager archive-self", "archive_self"),
             "kill_self" => pick(cli, "agent-manager kill-self", "kill_self"),
             _ => "",
@@ -1772,6 +1773,7 @@ struct ArchiveArgs {
     session_id: String,
     archived: Option<bool>,
     restore: bool,
+    force: bool,
 }
 
 pub fn capture_snapshot(d: &Daemon, id: &str) {
@@ -1790,6 +1792,20 @@ fn archive(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
             "a session archives itself with {}, which waits for this turn to end",
             ctx.t("archive_self")
         )));
+    }
+    if archived && !target.archived && !a.force {
+        let owed = d.store().unreported(&target.id)?;
+        if let Some(u) = owed {
+            return Err(RpcError::new(format!(
+                "session {} was not archived: it has sent nothing to {} (session {}), which started it, since it was last given work. Read it with {}, then archive it with {} if nothing in it is still needed. {}",
+                target.id,
+                go_quote(&u.parent_name),
+                u.parent_id,
+                ctx.t("read"),
+                ctx.t("archive_force"),
+                delivery::quoted_last_words(d, &target)
+            )));
+        }
     }
     set_archived(d, &target, archived)?;
     let row = d.store().require_session(&target.id)?;
@@ -2475,6 +2491,9 @@ pub fn run_after_turn(d: &Daemon, id: &str) {
     if s.after_turn_at < s.agent_launched_at {
         let _ = d.store().set_field(id, SessionColumn::AfterTurn, "");
         return;
+    }
+    if s.after_turn == "archive" {
+        delivery::notice_self_archive(d, &s);
     }
     let children: Vec<Session> = d
         .store()
