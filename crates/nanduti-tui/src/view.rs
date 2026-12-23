@@ -12,7 +12,10 @@ use crate::model::{self, Row, Session};
 
 pub const HELP: &[(&str, &str)] = &[
     ("↑/k ↓/j", "move"),
-    ("enter / A", "attach (ctrl+q detaches) · fold a group"),
+    (
+        "enter / A",
+        "attach, waking one asleep (zzz); ctrl+q detaches · fold a group",
+    ),
     ("→/l ←/h", "step into / out of a group"),
     ("K J / shift+↑↓", "reorder"),
     ("n", "new session (prompt & options in $EDITOR)"),
@@ -99,6 +102,10 @@ fn row_item<'a>(app: &'a App, row: &'a Row, now: i64) -> ListItem<'a> {
                 Span::styled(format!("{g} "), Style::default().fg(color)),
                 Span::raw(s.name.clone()),
             ];
+            if s.sleeping {
+                // Before the name, which can fill the row.
+                spans.insert(2, Span::styled("zzz ", Style::default().fg(Color::Blue)));
+            }
             if s.permission_pending {
                 spans = vec![
                     Span::styled(
@@ -114,9 +121,6 @@ fn row_item<'a>(app: &'a App, row: &'a Row, now: i64) -> ListItem<'a> {
                     format!(" {}", s.tool),
                     Style::default().fg(Color::DarkGray),
                 ));
-            }
-            if s.sleeping {
-                spans.push(Span::styled(" zzz", Style::default().fg(Color::Blue)));
             }
             if s.queued > 0 {
                 spans.push(Span::styled(
@@ -209,7 +213,7 @@ fn details(app: &App, s: &Session) -> Vec<Line<'static>> {
     ])];
     if s.sleeping {
         l.push(Line::from(Span::styled(
-            "sleeping: enter or a message wakes it",
+            "asleep, wakes on enter or message",
             Style::default().fg(Color::Blue),
         )));
     }

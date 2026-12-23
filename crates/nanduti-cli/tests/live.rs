@@ -2315,7 +2315,7 @@ fn the_tui_marks_a_sleeping_session_and_opening_it_wakes_it() {
     e.start_tui();
     let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
     e.ok(&["select", &id]);
-    let shown = || screen().contains("worker zzz") && screen().contains("sleeping: enter or a message wakes it");
+    let shown = || screen().contains("zzz worker") && screen().contains("asleep, wakes on enter or message");
     assert!(e.until(Duration::from_secs(10), shown), "{}", screen());
     thread::sleep(Duration::from_secs(3));
     assert!(sleeps(&e, &id), "the preview woke it");
@@ -2342,14 +2342,14 @@ fn the_tui_marks_a_sleeping_session_and_opening_it_wakes_it() {
 
     // A prompt typed at a sleeping session waits for its agent.
     assert!(
-        e.until(Duration::from_secs(10), || screen().contains("typed zzz")),
+        e.until(Duration::from_secs(10), || screen().contains("zzz typed")),
         "{}",
         screen()
     );
     e.ok(&["select", &typed]);
     assert!(
         e.until(Duration::from_secs(10), || screen()
-            .contains("sleeping: enter or a message wakes it")),
+            .contains("asleep, wakes on enter or message")),
         "{}",
         screen()
     );
