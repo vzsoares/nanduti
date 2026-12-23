@@ -1674,7 +1674,6 @@ pub fn start_pane_with_setup(
     let status_file = files.status_file(&s.id);
     let run = setup.map(|command| launch::SetupRun {
         command,
-        id: &s.id,
         marker: &marker,
         status_file: &status_file,
     });
@@ -1788,7 +1787,7 @@ pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
 /// Stop a setup still running for the session, with its child processes,
 /// whether or not its pane is still there.
 pub fn stop_setup(d: &Daemon, id: &str) {
-    launch::stop_recorded_setup(&d.files().setup_file(id), id, Duration::from_secs(3));
+    launch::stop_recorded_setup(&d.files().setup_file(id), d.running(id), Duration::from_secs(3));
 }
 
 pub fn kill_session(d: &Daemon, s: &Session) -> RpcResult<()> {

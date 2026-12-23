@@ -391,8 +391,6 @@ pub const RELAUNCH_HINT: &str = "agent-manager: agent exited - revive it in Agen
 /// A setup command the launch script runs, in the pane, before the agent.
 pub struct SetupRun<'a> {
     pub command: &'a str,
-    /// The session id; the job's command line carries `setup_token(id)`.
-    pub id: &'a str,
     /// Holds `running <pgid>`, `done` or `failed <code>`.
     pub marker: &'a Path,
     /// Gets `errored` when the setup fails.
@@ -418,26 +416,39 @@ pub fn setup_state(marker: &Path) -> Option<SetupState> {
     }
 }
 
-/// The word the setup job carries as its `$0`, so a recorded group can be
-/// told from an unrelated process that reused its pid.
-pub fn setup_token(id: &str) -> String {
-    format!("nanduti-setup-{id}")
-}
-
-/// Stop the setup recorded in `marker`, if it still runs and the group's
-/// leader is that job or gone. Safe to call when the pane is gone.
-pub fn stop_recorded_setup(marker: &Path, id: &str, grace: std::time::Duration) {
-    let Some(SetupState::Running(Some(pgid))) = setup_state(marker) else {
-        return;
-    };
-    let line = crate::command("ps")
-        .args(["-o", "command=", "-p", &pgid.to_string()])
+fn process_start(pid: i32) -> String {
+    let out = crate::command("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    // A group id is not reused while any member lives, so a missing leader
-    // with a live group is our setup's orphaned children.
-    if line.trim().is_empty() || line.contains(&setup_token(id)) {
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The start time the setup job recorded in `running <pgid> <start time>`.
+fn recorded_start(marker: &Path) -> Option<String> {
+    let text = fs::read_to_string(marker).ok()?;
+    let rest: Vec<&str> = text.lines().next()?.split_whitespace().skip(2).collect();
+    (!rest.is_empty()).then(|| rest.join(" "))
+}
+
+/// Stop the setup recorded in `marker`, if it still runs. The group leader is
+/// ours when its start time is the recorded one (the command line is no help:
+/// a one-command setup execs away the shell). A gone leader with a live group
+/// means orphaned children, which a pid cannot be reused under. A marker
+/// without a start time counts as ours only while the pane lives.
+pub fn stop_recorded_setup(marker: &Path, pane_alive: bool, grace: std::time::Duration) {
+    let Some(SetupState::Running(Some(pgid))) = setup_state(marker) else {
+        return;
+    };
+    let live = process_start(pgid);
+    let ours = match (live.is_empty(), recorded_start(marker)) {
+        (true, _) => true,
+        (false, Some(recorded)) => recorded == live,
+        (false, None) => pane_alive,
+    };
+    if ours {
         stop_setup_group(pgid, grace);
     }
 }
@@ -493,9 +504,8 @@ pub fn script_with_setup(env: &BTreeMap<String, String>, setup: Option<&SetupRun
         ));
         // The job is its own process group (set -m); the daemon stops it by that id.
         s.push_str(&format!(
-            "sh -c 'printf \"running %s\\n\" \"$$\" > \"$1\"; exec sh -c \"$2\" \"$3\"' sh {marker} {} {}\n",
-            sh_quote(run.command),
-            sh_quote(&setup_token(run.id))
+            "sh -c 'printf \"running %s %s\\n\" \"$$\" \"$(LC_ALL=C ps -o lstart= -p $$)\" > \"$1\"; exec sh -c \"$2\"' sh {marker} {}\n",
+            sh_quote(run.command)
         ));
         s.push_str("rc=$?\nif [ \"$rc\" -eq 0 ]; then\n");
         s.push_str(&format!("printf 'done\\n' > {marker}\n"));
@@ -628,7 +638,6 @@ mod tests {
         let env = BTreeMap::new();
         let run = SetupRun {
             command: "bun install; echo 'quoted'",
-            id: "ab",
             marker: Path::new("/h/ab.setup"),
             status_file: Path::new("/h/ab.status"),
         };
@@ -648,6 +657,32 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_with_another_start_time_leaves_the_process_alone() {
+        use std::os::unix::process::CommandExt;
+        let d = tempfile::tempdir().unwrap();
+        let m = d.path().join("x.setup");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let grace = std::time::Duration::from_secs(2);
+        fs::write(&m, format!("running {pid} Mon Jan  1 00:00:00 2001\n")).unwrap();
+        stop_recorded_setup(&m, true, grace);
+        assert!(child.try_wait().unwrap().is_none(), "a reused pid is not ours");
+        fs::write(&m, format!("running {pid}\n")).unwrap();
+        stop_recorded_setup(&m, false, grace);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "no start time and no pane: not ours"
+        );
+        fs::write(&m, format!("running {pid} {}\n", process_start(pid))).unwrap();
+        stop_recorded_setup(&m, false, grace);
+        assert!(child.wait().is_ok_and(|s| !s.success()));
+    }
+
+    #[test]
     fn setup_state_reads_the_marker() {
         let d = tempfile::tempdir().unwrap();
         let m = d.path().join("x.setup");
@@ -655,6 +690,10 @@ mod tests {
         for (text, want) in [
             ("running\n", Some(SetupState::Running(None))),
             ("running 123\n", Some(SetupState::Running(Some(123)))),
+            (
+                "running 123 Mon Dec 22 23:05:01 2026\n",
+                Some(SetupState::Running(Some(123))),
+            ),
             ("done\n", Some(SetupState::Done)),
             ("failed 2\n", Some(SetupState::Failed)),
             ("junk\n", None),

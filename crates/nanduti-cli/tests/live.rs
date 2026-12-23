@@ -2951,3 +2951,35 @@ fn delete_names_a_copied_file_that_was_edited() {
     assert!(!out.contains("edited-secret") && !out.contains("hunter2"));
     assert!(!wt.exists());
 }
+
+#[test]
+fn a_one_command_setup_that_ignores_sighup_is_stopped_on_kill() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let pids = e.dir.path().join("pids");
+    let script = e.dir.path().join("hupproof");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap '' HUP\necho $$ >> {}\nsleep 60 & wait\n",
+            pids.display()
+        ),
+    )
+    .expect("write");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    // The shell execs the script, so no shell is left to carry a marker word.
+    set_worktrees(&e, &root, json!({ "setup": script.display().to_string() }));
+    let id = spawn_wt(&e, &root, "one", "x")["id"].as_str().expect("id").to_string();
+    let mut leader = String::new();
+    e.until(Duration::from_secs(10), || {
+        leader = std::fs::read_to_string(&pids).unwrap_or_default().trim().to_string();
+        !leader.is_empty()
+    });
+    assert!(process_alive(&leader));
+    e.ok(&["kill", &id]);
+    assert!(
+        e.until(Duration::from_secs(10), || !process_alive(&leader)),
+        "kill left the setup"
+    );
+}
