@@ -1399,9 +1399,11 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
     let mut warning = String::new();
     let mut cwd = dir.clone();
     let (mut wt_repo, mut wt_branch) = (String::new(), String::new());
+    let mut setup = String::new();
     if want_worktree {
         match git::repo_root(&dir) {
             Ok(root) => {
+                let wt_config = ops_more::worktree_config(&d.store(), &root)?;
                 let fetch = d.store().setting("worktree_fetch")?.as_deref() != Some("off");
                 let (base, base_warning) = git::spawn_base(&root, &base, fetch);
                 warning = base_warning.unwrap_or_default();
@@ -1416,6 +1418,15 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
                         dir.display()
                     ))
                 })?;
+                if let Some(c) = &wt_config {
+                    for w in git::copy_ignored(&root, &path, &c.copy) {
+                        if !warning.is_empty() {
+                            warning.push_str("; ");
+                        }
+                        warning.push_str(&w);
+                    }
+                    setup = c.setup.clone();
+                }
                 cwd = path;
                 wt_repo = root.to_string_lossy().into_owned();
                 wt_branch = branch;
@@ -1488,8 +1499,10 @@ fn spawn(d: &Arc<Daemon>, ctx: &Ctx, p: &Value) -> RpcResult {
         effort: a.effort,
         launch: now,
     };
-    if let Err(e) = start_pane(d, &row, &plan, &env_vars, false) {
+    let run = (!setup.is_empty()).then_some(setup.as_str());
+    if let Err(e) = start_pane_with_setup(d, &row, &plan, &env_vars, false, run) {
         let _ = d.store().delete_session(&id);
+        let _ = fs::remove_file(d.files().setup_file(&id));
         if !wt_repo.is_empty() {
             let _ = git::remove_worktree_if_clean(Path::new(&wt_repo), &cwd, &row.worktree_branch);
         }
@@ -1604,7 +1617,30 @@ pub fn start_pane(
     profile: &BTreeMap<String, String>,
     in_existing: bool,
 ) -> RpcResult<()> {
+    start_pane_with_setup(d, s, plan, profile, in_existing, None)
+}
+
+/// [`start_pane`] that runs `setup` in the pane first. Without one, an
+/// unfinished setup's marker is dropped: the agent starts regardless.
+pub fn start_pane_with_setup(
+    d: &Daemon,
+    s: &Session,
+    plan: &Plan,
+    profile: &BTreeMap<String, String>,
+    in_existing: bool,
+    setup: Option<&str>,
+) -> RpcResult<()> {
     let files = d.files();
+    let marker = files.setup_file(&s.id);
+    if setup.is_some() {
+        fs::write(&marker, "running\n").map_err(|e| RpcError::new(format!("cannot write setup marker: {e}")))?;
+        let _ = fs::remove_file(files.status_file(&s.id));
+    } else if matches!(
+        launch::setup_state(&marker),
+        Some(launch::SetupState::Running(_) | launch::SetupState::Failed)
+    ) {
+        let _ = fs::remove_file(&marker);
+    }
     let mut command = launch::agent_command(&files, plan)?;
     let (args, tool_env, yolo) = if command.is_empty() {
         Default::default()
@@ -1632,7 +1668,13 @@ pub fn start_pane(
     };
     let _ = fs::remove_file(files.agent_file(&s.id));
     let env = launch_env(d, s, plan.launch, &profile);
-    let body = launch::script(&env, &wrapped);
+    let status_file = files.status_file(&s.id);
+    let run = setup.map(|command| launch::SetupRun {
+        command,
+        marker: &marker,
+        status_file: &status_file,
+    });
+    let body = launch::script_with_setup(&env, run.as_ref(), &wrapped);
     let tmp = d.paths.home.join("tmp");
     if in_existing {
         let path = launch::write_script(&tmp, &format!("am-relaunch-{}-{}.sh", s.id, rand_hex(6)), &body)?;
@@ -1712,6 +1754,7 @@ fn archive(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
 
 pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
     if archived && d.running(&s.id) {
+        stop_setup(d, &s.id);
         capture_snapshot(d, &s.id);
     }
     let st = d.store();
@@ -1736,8 +1779,18 @@ pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
     Ok(())
 }
 
+/// Stop a setup still running in the session's pane, with its child processes.
+pub fn stop_setup(d: &Daemon, id: &str) {
+    if d.running(id)
+        && let Some(launch::SetupState::Running(Some(pgid))) = launch::setup_state(&d.files().setup_file(id))
+    {
+        launch::stop_setup_group(pgid, Duration::from_secs(3));
+    }
+}
+
 pub fn kill_session(d: &Daemon, s: &Session) -> RpcResult<()> {
     if d.running(&s.id) {
+        stop_setup(d, &s.id);
         capture_snapshot(d, &s.id);
         let _ = d.tmux(&["kill-session", "-t", &nanduti_core::tmux::session_name(&s.id)]);
     }
@@ -1817,7 +1870,8 @@ pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
         return Err(RpcError::new(format!("working directory no longer exists: {}", s.cwd)));
     }
     let running = d.running(&s.id);
-    if running && d.agent_alive(s) {
+    let setup_state = launch::setup_state(&d.files().setup_file(&s.id));
+    if running && d.agent_alive(s) && setup_state != Some(launch::SetupState::Failed) {
         return Err(RpcError::new(format!(
             "session {} is still running; revive brings back an agent that exited",
             s.id
@@ -1825,13 +1879,30 @@ pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
     }
     let profile = check_env(&d.store(), &s.environment)?;
     let now = now_ns();
+    // The agent never started if its setup did not pass: run it again, fresh.
+    let unstarted = matches!(
+        setup_state,
+        Some(launch::SetupState::Running(_) | launch::SetupState::Failed)
+    );
+    let setup = if unstarted && !s.worktree_repo.is_empty() {
+        ops_more::worktree_config(&d.store(), Path::new(&s.worktree_repo))?
+            .map(|c| c.setup)
+            .filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    let named = s.name != format!("{}-{}", s.tool, &s.id[..4.min(s.id.len())]);
     let plan = Plan {
         fork_from: String::new(),
         id: s.id.clone(),
         tool,
-        prompt: String::new(),
+        prompt: if unstarted {
+            launch::compose_prompt(named, &s.launch_prompt)
+        } else {
+            String::new()
+        },
         conversation: s.agent_session_id.clone(),
-        resume: !s.agent_session_id.is_empty(),
+        resume: !unstarted && !s.agent_session_id.is_empty(),
         model: s.model.clone(),
         effort: s.effort.clone(),
         launch: now,
@@ -1851,7 +1922,7 @@ pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
         st.set_int(&s.id, SessionIntColumn::Acked, 0)?;
         st.set_field(&s.id, SessionColumn::TmuxSocket, d.socket_name())?;
     }
-    start_pane(d, s, &plan, &profile, running)?;
+    start_pane_with_setup(d, s, &plan, &profile, running, setup.as_deref())?;
     let _ = d.refresh_panes();
     d.changed(&s.id);
     Ok(())
@@ -2079,6 +2150,8 @@ fn model_and_effort_are_checked_against_the_tool() {
     assert!(check_model_effort(&opencode, "", "low").is_err());
 }
 
+const TEARDOWN_LIMIT: Duration = Duration::from_secs(60);
+
 /// Remove a session for good: pane, nested terminals, hook files, row, and
 /// its worktree when nothing is left in it. Returns the worktree notice.
 pub fn delete_session(d: &Daemon, s: &Session) -> RpcResult<String> {
@@ -2090,6 +2163,7 @@ pub fn delete_session(d: &Daemon, s: &Session) -> RpcResult<String> {
         .collect();
     for c in children.iter().chain(std::iter::once(s)) {
         if d.running(&c.id) {
+            stop_setup(d, &c.id);
             let _ = d.tmux(&["kill-session", "-t", &nanduti_core::tmux::session_name(&c.id)]);
         }
         for f in d.files().session_files(&c.id) {
@@ -2112,11 +2186,29 @@ pub fn delete_session(d: &Daemon, s: &Session) -> RpcResult<String> {
                 .query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE cwd = ?1)", [&s.cwd], |r| {
                     r.get(0)
                 })?;
-        if !shared
-            && let Some(n) =
-                git::remove_worktree_if_clean(Path::new(&s.worktree_repo), Path::new(&s.cwd), &s.worktree_branch)
-        {
-            notice = n;
+        if !shared {
+            let teardown = ops_more::worktree_config(&d.store(), Path::new(&s.worktree_repo))
+                .ok()
+                .flatten()
+                .map(|c| c.teardown)
+                .unwrap_or_default();
+            let profile = check_env(&d.store(), &s.environment).unwrap_or_default();
+            let kept = git::remove_worktree_if_clean_with(
+                Path::new(&s.worktree_repo),
+                Path::new(&s.cwd),
+                &s.worktree_branch,
+                |path| {
+                    if teardown.is_empty() {
+                        return None;
+                    }
+                    git::run_teardown(path, &teardown, &profile, TEARDOWN_LIMIT)
+                        .err()
+                        .map(|why| format!("teardown failed ({why}); worktree kept: {}", path.display()))
+                },
+            );
+            if let Some(n) = kept {
+                notice = n;
+            }
         }
     }
     d.emit(json!({ "event": "sessions" }));

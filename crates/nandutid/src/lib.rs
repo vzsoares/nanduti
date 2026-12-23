@@ -314,6 +314,17 @@ impl Daemon {
             }
             return;
         }
+        // Setup runs where the agent will; its pane is no agent's output.
+        match launch::setup_state(&self.files().setup_file(&s.id)) {
+            Some(launch::SetupState::Running(_)) => return,
+            Some(launch::SetupState::Failed) => {
+                if s.status != "errored" {
+                    self.set_status(&s.id, "errored");
+                }
+                return;
+            }
+            _ => {}
+        }
         if !self.agent_alive(s) {
             if s.status != "dead" && s.status != "starting" {
                 self.set_status(&s.id, "dead");
@@ -473,6 +484,10 @@ impl Daemon {
                 !s.is_terminal()
                     && launch::tool(&s.tool).is_some_and(|t| !t.hooks && !t.command.is_empty())
                     && self.running(&s.id)
+                    && !matches!(
+                        launch::setup_state(&self.files().setup_file(&s.id)),
+                        Some(launch::SetupState::Running(_) | launch::SetupState::Failed)
+                    )
             })
             .collect();
         for s in &rows {

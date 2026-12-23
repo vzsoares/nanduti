@@ -2412,3 +2412,380 @@ fn tui_sizes_the_cockpit_to_the_preview_and_hands_it_back_on_attach() {
         "previewing an agent leaves its size alone"
     );
 }
+
+// ---- worktree setup (task 1402) ----
+
+fn git_in(e: &Env, dir: &Path, args: &[&str]) {
+    let o = e.base("git").arg("-C").arg(dir).args(args).output().expect("git");
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// A repo with a tracked file and an ignored 0600 `.env`.
+fn wt_repo(e: &Env, name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = e.dir.path().join(name);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git_in(e, &root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join(".gitignore"), ".env\nnode_modules/\n").expect("write");
+    std::fs::write(root.join("tracked.txt"), "t").expect("write");
+    git_in(e, &root, &["add", "."]);
+    git_in(
+        e,
+        &root,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+    );
+    std::fs::write(root.join(".env"), "TOKEN=hunter2").expect("write");
+    std::fs::set_permissions(root.join(".env"), std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    root
+}
+
+fn set_worktrees(e: &Env, root: &Path, cfg: Value) {
+    let file = e.dir.path().join("worktrees.json");
+    let doc = json!({ "version": 1, "worktrees": { root.to_str().expect("utf8"): cfg } });
+    std::fs::write(&file, doc.to_string()).expect("write");
+    e.ok(&["import", "--worktrees", file.to_str().expect("utf8")]);
+}
+
+fn spawn_wt(e: &Env, root: &Path, name: &str, prompt: &str) -> Value {
+    e.json(&[
+        "spawn",
+        "--name",
+        name,
+        "--directory",
+        root.to_str().expect("utf8"),
+        "--worktree",
+        "--prompt",
+        prompt,
+    ])
+}
+
+fn pane_text(e: &Env, id: &str) -> String {
+    let pane = format!("am_{id}:^.0");
+    String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", &pane]).stdout).into_owned()
+}
+
+fn agent_started(e: &Env, prompt: &str) -> bool {
+    e.typed().iter().any(|v| {
+        v["argv"]
+            .as_array()
+            .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|w| w.ends_with(prompt)))
+    })
+}
+
+fn exported(e: &Env, args: &[&str]) -> Value {
+    serde_json::from_str(&e.ok(args)).expect("export json")
+}
+
+fn at_rest(e: &Env, id: &str) -> bool {
+    ["idle", "finished"].contains(
+        &e.wait_status(id, &["idle", "finished"], Duration::from_secs(10))
+            .as_str(),
+    )
+}
+
+fn process_alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn setup_runs_in_the_pane_before_the_agent_gets_its_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    set_worktrees(
+        &e,
+        &root,
+        json!({ "copy": [".env", "missing.txt"], "setup": "sleep 2; echo ready > setup.out" }),
+    );
+    let v = spawn_wt(&e, &root, "alpha", "first prompt");
+    let id = v["id"].as_str().expect("id").to_string();
+    let wt = PathBuf::from(v["directory"].as_str().or(v["cwd"].as_str()).expect("cwd"));
+    assert!(v["warning"].as_str().is_some_and(|w| w.contains("missing.txt")), "{v}");
+    assert!(!v["warning"].as_str().unwrap_or("").contains("hunter2"));
+    assert_eq!(
+        std::fs::read_to_string(wt.join(".env")).expect("copied"),
+        "TOKEN=hunter2"
+    );
+    assert_eq!(
+        std::fs::metadata(wt.join(".env")).expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(e.session(&id)["status"], "starting");
+    assert!(
+        e.until(Duration::from_secs(5), || pane_text(&e, &id)
+            .contains("nanduti: running setup: sleep 2")),
+        "{}",
+        pane_text(&e, &id)
+    );
+    assert!(!agent_started(&e, "first prompt"), "the agent waits for setup");
+    assert_eq!(e.session(&id)["status"], "starting", "a quiet setup stays starting");
+    assert!(
+        e.until(Duration::from_secs(20), || agent_started(&e, "first prompt")),
+        "{}",
+        pane_text(&e, &id)
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("setup.out")).expect("setup ran").trim(),
+        "ready"
+    );
+    assert!(
+        e.until(Duration::from_secs(10), || e
+            .typed()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|t| t.ends_with("first prompt")))),
+        "the prompt reaches the agent"
+    );
+    assert!(at_rest(&e, &id));
+    // A later revive does not run setup again.
+    e.ok(&["kill", &id]);
+    std::fs::remove_file(wt.join("setup.out")).expect("rm");
+    e.ok(&["revive", &id]);
+    assert!(at_rest(&e, &id));
+    assert!(!wt.join("setup.out").exists());
+}
+
+#[test]
+fn a_failed_setup_holds_the_agent_and_revive_runs_it_again() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let gate = e.dir.path().join("gate");
+    set_worktrees(&e, &root, json!({ "setup": format!("test -f {}", gate.display()) }));
+    let id = spawn_wt(&e, &root, "beta", "do the thing")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    assert_eq!(e.wait_status(&id, &["errored"], Duration::from_secs(10)), "errored");
+    let screen = pane_text(&e, &id);
+    assert!(screen.contains("nanduti: running setup: test -f"), "{screen}");
+    assert!(screen.contains("setup failed (exit 1)"), "{screen}");
+    assert!(!agent_started(&e, "do the thing"));
+    let conversation = e.session(&id)["agent_session_id"].as_str().unwrap_or("").to_string();
+    // Revive with the same failure stays errored.
+    e.ok(&["revive", &id]);
+    assert_eq!(e.wait_status(&id, &["errored"], Duration::from_secs(10)), "errored");
+    std::fs::write(&gate, "").expect("gate");
+    e.ok(&["revive", &id]);
+    assert!(
+        e.until(Duration::from_secs(20), || agent_started(&e, "do the thing")),
+        "{}",
+        pane_text(&e, &id)
+    );
+    let argv: Vec<String> = e
+        .typed()
+        .iter()
+        .filter_map(|v| v["argv"].as_array().cloned())
+        .flatten()
+        .filter_map(|w| w.as_str().map(str::to_string))
+        .collect();
+    assert!(!argv.iter().any(|w| w == "--resume"), "a fresh conversation: {argv:?}");
+    assert!(argv.contains(&conversation), "{argv:?}");
+    assert!(at_rest(&e, &id));
+}
+
+#[test]
+fn a_daemon_restart_during_setup_leaves_a_revivable_session() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let gate = e.dir.path().join("gate");
+    set_worktrees(
+        &e,
+        &root,
+        json!({ "setup": format!("sleep 3; test -f {}", gate.display()) }),
+    );
+    let id = spawn_wt(&e, &root, "gamma", "after restart")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let pid = std::fs::read_to_string(e.home().join("daemon.lock")).expect("lock");
+    let pid = pid.split_whitespace().next().expect("pid").to_string();
+    assert!(Command::new("kill").arg(&pid).status().expect("kill").success());
+    assert!(e.until(Duration::from_secs(5), || !process_alive(&pid)));
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(e.wait_status(&id, &["errored"], Duration::from_secs(10)), "errored");
+    std::fs::write(&gate, "").expect("gate");
+    e.ok(&["revive", &id]);
+    assert!(
+        e.until(Duration::from_secs(20), || agent_started(&e, "after restart")),
+        "{}",
+        pane_text(&e, &id)
+    );
+}
+
+#[test]
+fn killing_or_deleting_a_session_stops_a_running_setup_and_its_children() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let pids = e.dir.path().join("pids");
+    set_worktrees(
+        &e,
+        &root,
+        json!({ "setup": format!("nohup sleep 60 >/dev/null 2>&1 & echo $! >> {}; wait", pids.display()) }),
+    );
+    let first = spawn_wt(&e, &root, "delta", "x");
+    let id = first["id"].as_str().expect("id").to_string();
+    let read_pid = |n: usize| {
+        let mut got = None;
+        e.until(Duration::from_secs(10), || {
+            got = std::fs::read_to_string(&pids)
+                .unwrap_or_default()
+                .lines()
+                .nth(n)
+                .map(str::to_string);
+            got.is_some()
+        });
+        got.expect("setup child pid")
+    };
+    let child = read_pid(0);
+    // nohup: the child survives the pane's SIGHUP, so only nanduti's own stop ends it.
+    assert!(process_alive(&child));
+    e.ok(&["kill", &id]);
+    assert!(
+        e.until(Duration::from_secs(10), || !process_alive(&child)),
+        "kill left the child"
+    );
+    // Delete during setup removes the clean worktree like any other.
+    let second = spawn_wt(&e, &root, "epsilon", "x");
+    let wt = PathBuf::from(second["directory"].as_str().or(second["cwd"].as_str()).expect("cwd"));
+    let child = read_pid(1);
+    assert!(wt.exists());
+    e.ok(&["delete", second["id"].as_str().expect("id")]);
+    assert!(
+        e.until(Duration::from_secs(10), || !process_alive(&child)),
+        "delete left the child"
+    );
+    assert!(!wt.exists(), "the worktree goes as for any other session");
+}
+
+#[test]
+fn teardown_runs_only_in_a_clean_worktree_and_a_failure_keeps_it() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let log = e.dir.path().join("teardown.log");
+    set_worktrees(
+        &e,
+        &root,
+        json!({ "copy": [".env"], "teardown": format!("echo \"$PWD\" >> {}", log.display()) }),
+    );
+    let wt_of = |v: &Value| PathBuf::from(v["directory"].as_str().or(v["cwd"].as_str()).expect("cwd"));
+    // Clean apart from the copied, ignored file: teardown runs, worktree goes.
+    let a = spawn_wt(&e, &root, "clean", "");
+    let wt = wt_of(&a);
+    assert!(wt.join(".env").exists());
+    e.ok(&["delete", a["id"].as_str().expect("id")]);
+    let ran = std::fs::read_to_string(&log).expect("teardown ran");
+    assert!(ran.trim_end().ends_with("clean"), "{ran}");
+    assert!(!wt.exists());
+    // Dirty: no teardown, worktree kept.
+    let b = spawn_wt(&e, &root, "dirty", "");
+    let wt = wt_of(&b);
+    std::fs::write(wt.join("work.txt"), "unsaved").expect("write");
+    let out = e.ok(&["delete", b["id"].as_str().expect("id")]);
+    assert!(out.contains("worktree kept"), "{out}");
+    assert_eq!(std::fs::read_to_string(&log).expect("log").lines().count(), 1);
+    assert!(wt.exists());
+    // A failing teardown keeps the worktree and says so.
+    set_worktrees(&e, &root, json!({ "teardown": "exit 4" }));
+    let c = spawn_wt(&e, &root, "failing", "");
+    let wt = wt_of(&c);
+    let out = e.ok(&["delete", c["id"].as_str().expect("id")]);
+    assert!(out.contains("teardown failed (exit 4)"), "{out}");
+    assert!(wt.exists());
+    // A teardown that leaves work behind keeps it too.
+    set_worktrees(&e, &root, json!({ "teardown": "echo x > leftover.txt" }));
+    let d = spawn_wt(&e, &root, "leaves", "");
+    let wt = wt_of(&d);
+    let out = e.ok(&["delete", d["id"].as_str().expect("id")]);
+    assert!(out.contains("worktree kept"), "{out}");
+    assert!(wt.join("leftover.txt").exists());
+}
+
+#[test]
+fn without_a_worktrees_entry_spawn_revive_and_delete_are_unchanged() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let other = wt_repo(&e, "other");
+    set_worktrees(
+        &e,
+        &other,
+        json!({ "copy": [".env"], "setup": "false", "teardown": "false" }),
+    );
+    let v = spawn_wt(&e, &root, "plain", "hello");
+    let id = v["id"].as_str().expect("id").to_string();
+    let wt = PathBuf::from(v["directory"].as_str().or(v["cwd"].as_str()).expect("cwd"));
+    assert!(v.get("warning").is_none(), "{v}");
+    assert!(!wt.join(".env").exists());
+    assert!(e.until(Duration::from_secs(20), || agent_started(&e, "hello")));
+    assert!(!pane_text(&e, &id).contains("nanduti: running setup"));
+    assert!(!e.home().join("hooks").join(format!("{id}.setup")).exists());
+    e.ok(&["kill", &id]);
+    e.ok(&["revive", &id]);
+    assert!(at_rest(&e, &id));
+    let out = e.ok(&["delete", &id]);
+    assert!(!out.contains("kept") && !out.contains("teardown"), "{out}");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn worktrees_round_trip_through_export_and_import_and_bad_entries_are_refused() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    let cfg = json!({ "copy": [".env", "config/local.toml"], "setup": "bun install", "teardown": "just wt-db --drop" });
+    set_worktrees(&e, &root, cfg.clone());
+    let out = exported(&e, &["export", "--worktrees"]);
+    assert_eq!(out["worktrees"][root.to_str().expect("utf8")], cfg);
+    // The default export carries it too; an import naming it replaces it.
+    assert!(exported(&e, &["export"])["worktrees"].is_object());
+    let file = e.dir.path().join("again.json");
+    std::fs::write(&file, json!({ "version": 1, "worktrees": {} }).to_string()).expect("write");
+    e.ok(&["import", "--worktrees", file.to_str().expect("utf8")]);
+    assert!(exported(&e, &["export", "--worktrees"]).get("worktrees").is_none());
+    for bad in [
+        json!({ "copy": ["../x"] }),
+        json!({ "copy": ["/etc/passwd"] }),
+        json!({ "setup": "x", "run": "y" }),
+    ] {
+        let doc = json!({ "version": 1, "worktrees": { root.to_str().expect("utf8"): bad } });
+        std::fs::write(&file, doc.to_string()).expect("write");
+        let o = e.run(&["import", "--worktrees", file.to_str().expect("utf8")]);
+        assert!(!o.status.success(), "{bad}");
+    }
+    let doc = json!({ "version": 1, "worktrees": { "relative/path": {} } });
+    std::fs::write(&file, doc.to_string()).expect("write");
+    assert!(
+        !e.run(&["import", "--worktrees", file.to_str().expect("utf8")])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn a_quiet_setup_does_not_read_as_a_finished_pane_tool() {
+    let e = Env::new();
+    let root = wt_repo(&e, "repo");
+    set_worktrees(&e, &root, json!({ "setup": "sleep 12" }));
+    let o = e.json(&[
+        "spawn",
+        "--name",
+        "quiet",
+        "--tool",
+        "codex",
+        "--directory",
+        root.to_str().expect("utf8"),
+        "--worktree",
+    ]);
+    let id = o["id"].as_str().expect("id").to_string();
+    for _ in 0..100 {
+        assert_eq!(e.session(&id)["status"], "starting", "{}", pane_text(&e, &id));
+        thread::sleep(Duration::from_millis(100));
+    }
+    let logged = || e.agent_logs().iter().any(|v| v["tool"] == "codex");
+    assert!(e.until(Duration::from_secs(20), logged), "{}", pane_text(&e, &id));
+}

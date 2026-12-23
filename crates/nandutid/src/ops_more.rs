@@ -2,6 +2,7 @@
 //! tasks, reservations, review, and the TUI's own calls.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1154,18 +1155,27 @@ struct Sections {
     connections: bool,
     terminals: bool,
     launch: bool,
+    worktrees: bool,
     data: Value,
 }
 
 impl Sections {
     fn normalized(mut self) -> Sections {
-        if !(self.settings || self.presets || self.groups || self.connections || self.terminals || self.launch) {
+        if !(self.settings
+            || self.presets
+            || self.groups
+            || self.connections
+            || self.terminals
+            || self.launch
+            || self.worktrees)
+        {
             self.settings = true;
             self.presets = true;
             self.groups = true;
             self.connections = true;
             self.terminals = true;
             self.launch = true;
+            self.worktrees = true;
         }
         self
     }
@@ -1196,6 +1206,60 @@ fn check_launch_defaults(m: &BTreeMap<String, LaunchOptions>) -> RpcResult<()> {
         })?;
         o.check(&t)
             .map_err(|e| RpcError::new(format!("launch options for {name}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Setting holding the `worktrees` section as JSON: main checkout path to its `WorktreeConfig`.
+const WORKTREES_KEY: &str = "worktree_config";
+
+fn expand_home(raw: &str) -> PathBuf {
+    match raw.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            PathBuf::from(format!("{}{rest}", std::env::var("HOME").unwrap_or_default()))
+        }
+        _ => PathBuf::from(raw),
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn stored_worktrees(st: &Store) -> RpcResult<BTreeMap<String, git::WorktreeConfig>> {
+    match st.setting(WORKTREES_KEY)?.filter(|v| !v.is_empty()) {
+        None => Ok(BTreeMap::new()),
+        Some(raw) => serde_json::from_str(&raw).map_err(|e| RpcError::new(format!("setting {WORKTREES_KEY}: {e}"))),
+    }
+}
+
+/// The configuration for the repo whose main checkout is `root`, if any.
+pub fn worktree_config(st: &Store, root: &Path) -> RpcResult<Option<git::WorktreeConfig>> {
+    Ok(stored_worktrees(st)?
+        .into_iter()
+        .find(|(k, _)| same_dir(&expand_home(k), root))
+        .map(|(_, c)| c))
+}
+
+fn check_worktrees(m: &BTreeMap<String, git::WorktreeConfig>) -> RpcResult<()> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for (key, cfg) in m {
+        let path = expand_home(key);
+        if !path.is_absolute() {
+            return Err(RpcError::new(format!(
+                "worktrees key {} must be an absolute path or start with ~",
+                go_quote(key)
+            )));
+        }
+        if seen.iter().any(|p| same_dir(p, &path)) {
+            return Err(RpcError::new(format!("worktrees names {} twice", go_quote(key))));
+        }
+        seen.push(path);
+        cfg.check()
+            .map_err(|e| RpcError::new(format!("worktrees {}: {e}", go_quote(key))))?;
     }
     Ok(())
 }
@@ -1390,6 +1454,15 @@ fn export(d: &Daemon, p: &Value) -> RpcResult {
             );
         }
     }
+    if a.worktrees {
+        let m = stored_worktrees(&st)?;
+        if !m.is_empty() {
+            v.insert(
+                "worktrees".into(),
+                serde_json::to_value(m).map_err(|e| RpcError::new(e.to_string()))?,
+            );
+        }
+    }
     if a.terminals {
         let list = startup_terminals(&st)?;
         if !list.is_empty() {
@@ -1418,6 +1491,8 @@ struct Config {
     terminals: Option<Vec<StartupTerminal>>,
     /// Replaces every tool's defaults when present; absent keeps them.
     launch: Option<BTreeMap<String, LaunchOptions>>,
+    /// Replaces every repo's worktree setup when present; absent keeps them.
+    worktrees: Option<BTreeMap<String, git::WorktreeConfig>>,
 }
 
 #[derive(Deserialize)]
@@ -1488,6 +1563,12 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
     }
     if let Some(m) = &c.launch {
         check_launch_defaults(m)?;
+    }
+    if !a.worktrees {
+        c.worktrees = None;
+    }
+    if let Some(m) = &c.worktrees {
+        check_worktrees(m)?;
     }
     for (k, v) in &c.settings {
         if KEYBINDING_KEYS.contains(&k.as_str()) {
@@ -1598,6 +1679,13 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
             params![LAUNCH_OPTIONS_KEY, raw],
         )?;
     }
+    if let Some(m) = &c.worktrees {
+        let raw = serde_json::to_string(m).map_err(|e| RpcError::new(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![WORKTREES_KEY, raw],
+        )?;
+    }
     tx.commit()?;
     drop(st);
     d.emit(json!({ "event": "sessions" }));
@@ -1619,6 +1707,12 @@ fn import(d: &Arc<Daemon>, p: &Value) -> RpcResult {
             } else {
                 tools.join(", ")
             }
+        ));
+    }
+    if let Some(m) = &c.worktrees {
+        text.push_str(&format!(
+            "\nWorktree setup set for {} repo(s); new worktrees copy, set up and tear down by it. Review its commands with export --worktrees.",
+            m.len()
         ));
     }
     if let Some(list) = &c.terminals {
@@ -2592,6 +2686,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 )));
             }
             if d.running(&s.id) {
+                ops::stop_setup(d, &s.id);
                 let _ = d.tmux(&["kill-session", "-t", &tmux::session_name(&s.id)]);
                 lock(&d.panes).remove(&s.id);
             }

@@ -173,6 +173,10 @@ impl Files<'_> {
         self.hooks_dir.join(format!("{id}.agent"))
     }
 
+    pub fn setup_file(&self, id: &str) -> PathBuf {
+        self.hooks_dir.join(format!("{id}.setup"))
+    }
+
     pub fn mcp_file(&self) -> PathBuf {
         self.hooks_dir.join("mcp-claude.json")
     }
@@ -379,8 +383,59 @@ pub fn wrap_agent(files: &Files, id: &str, launch: i64, priority: &str, command:
 
 pub const RELAUNCH_HINT: &str = "agent-manager: agent exited - revive it in Agent Manager to relaunch it here.";
 
+/// A setup command the launch script runs, in the pane, before the agent.
+pub struct SetupRun<'a> {
+    pub command: &'a str,
+    /// Holds `running <pgid>`, `done` or `failed <code>`.
+    pub marker: &'a Path,
+    /// Gets `errored` when the setup fails.
+    pub status_file: &'a Path,
+}
+
+/// Where a session's setup stands, from its marker file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupState {
+    Running(Option<i32>),
+    Done,
+    Failed,
+}
+
+pub fn setup_state(marker: &Path) -> Option<SetupState> {
+    let text = fs::read_to_string(marker).ok()?;
+    let mut words = text.split_whitespace();
+    match words.next()? {
+        "running" => Some(SetupState::Running(words.next().and_then(|p| p.parse().ok()))),
+        "done" => Some(SetupState::Done),
+        "failed" => Some(SetupState::Failed),
+        _ => None,
+    }
+}
+
+/// Stop a setup's process group: SIGTERM, then SIGKILL after `grace`.
+pub fn stop_setup_group(pgid: i32, grace: std::time::Duration) {
+    // SAFETY: a signal to a process group; pgid > 1 keeps it off init and our own group.
+    let sig = |s: i32| pgid > 1 && pgid != unsafe { libc::getpgrp() } && unsafe { libc::killpg(pgid, s) } == 0;
+    if !sig(libc::SIGTERM) {
+        return;
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < grace {
+        if !sig(0) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    sig(libc::SIGKILL);
+}
+
 /// The launch script body; it deletes itself first.
 pub fn script(env: &BTreeMap<String, String>, command: &str) -> String {
+    script_with_setup(env, None, command)
+}
+
+/// The launch script with an optional setup step. When setup fails the agent
+/// does not start; the output stays in the pane.
+pub fn script_with_setup(env: &BTreeMap<String, String>, setup: Option<&SetupRun>, command: &str) -> String {
     let mut s = String::from("#!/bin/sh\n'rm' -f -- \"$0\"\ntrap : INT\nset -m\n");
     s.push_str("for key in $AGENT_MANAGER_ENV_KEYS; do unset \"$key\"; done\n");
     for (k, v) in env {
@@ -391,10 +446,38 @@ pub fn script(env: &BTreeMap<String, String>, command: &str) -> String {
         "export AGENT_MANAGER_ENV_KEYS={}\n",
         sh_quote(&keys.join(" "))
     ));
-    if !command.is_empty() {
-        s.push_str(command);
-        s.push('\n');
-        s.push_str(&format!("printf '%s\\n' {}\n", sh_quote(RELAUNCH_HINT)));
+    let agent = |s: &mut String| {
+        if !command.is_empty() {
+            s.push_str(command);
+            s.push('\n');
+            s.push_str(&format!("printf '%s\\n' {}\n", sh_quote(RELAUNCH_HINT)));
+        }
+    };
+    if let Some(run) = setup {
+        let marker = sh_quote(&run.marker.to_string_lossy());
+        let status = sh_quote(&run.status_file.to_string_lossy());
+        s.push_str(&format!(
+            "printf '%s\\n' {}\n",
+            sh_quote(&format!("nanduti: running setup: {}", run.command))
+        ));
+        // The job is its own process group (set -m); the daemon stops it by that id.
+        s.push_str(&format!(
+            "sh -c 'printf \"running %s\\n\" \"$$\" > \"$1\"; exec sh -c \"$2\"' sh {marker} {}\n",
+            sh_quote(run.command)
+        ));
+        s.push_str("rc=$?\nif [ \"$rc\" -eq 0 ]; then\n");
+        s.push_str(&format!("printf 'done\\n' > {marker}\n"));
+        s.push_str("printf '%s\\n' 'nanduti: setup finished'\n");
+        agent(&mut s);
+        s.push_str("else\n");
+        s.push_str(&format!("printf 'failed %s\\n' \"$rc\" > {marker}\n"));
+        s.push_str(&format!("printf errored > {status}\n"));
+        s.push_str(
+            "printf '%s\\n' \"nanduti: setup failed (exit $rc); the agent did not start. Revive the session to run setup again.\"\n",
+        );
+        s.push_str("fi\n");
+    } else {
+        agent(&mut s);
     }
     let shell = std::env::var("SHELL")
         .ok()
@@ -508,6 +591,46 @@ pub fn sanitize(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn setup_script_shows_the_command_and_holds_the_agent_on_failure() {
+        let env = BTreeMap::new();
+        let run = SetupRun {
+            command: "bun install; echo 'quoted'",
+            marker: Path::new("/h/ab.setup"),
+            status_file: Path::new("/h/ab.status"),
+        };
+        let body = script_with_setup(&env, Some(&run), "claude 'hi'");
+        let shown = body.find("nanduti: running setup: bun install").expect("shown");
+        let ran = body.find("exec sh -c").expect("setup job");
+        let agent = body.find("claude 'hi'").expect("agent");
+        assert!(shown < ran && ran < agent);
+        // The agent only sits on the passing branch.
+        let (pass, fail) = body.split_once("else\n").expect("else");
+        assert!(pass.contains("claude 'hi'") && !fail.contains("claude 'hi'"));
+        assert!(fail.contains("printf errored > '/h/ab.status'"));
+        assert_eq!(
+            script_with_setup(&env, None, "claude 'hi'"),
+            script(&env, "claude 'hi'")
+        );
+    }
+
+    #[test]
+    fn setup_state_reads_the_marker() {
+        let d = tempfile::tempdir().unwrap();
+        let m = d.path().join("x.setup");
+        assert_eq!(setup_state(&m), None);
+        for (text, want) in [
+            ("running\n", Some(SetupState::Running(None))),
+            ("running 123\n", Some(SetupState::Running(Some(123)))),
+            ("done\n", Some(SetupState::Done)),
+            ("failed 2\n", Some(SetupState::Failed)),
+            ("junk\n", None),
+        ] {
+            fs::write(&m, text).unwrap();
+            assert_eq!(setup_state(&m), want, "{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

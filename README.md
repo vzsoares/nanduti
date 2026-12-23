@@ -71,7 +71,7 @@ Pass `--prompt "<handoff>"` to provide a custom handoff. `nanduti options
 --json` lists available providers, effort settings, and profile names without
 printing profile values. The TUI's `S` editor shows configured options.
 
-`nanduti import`/`export` take two sections upstream lacks. Each, when
+`nanduti import`/`export` take three sections upstream lacks. Each, when
 imported, replaces what is stored.
 
 - `terminals`: terminals the daemon opens when it starts, when it restarts a
@@ -91,10 +91,45 @@ imported, replaces what is stored.
   `--dangerously-bypass-approvals-and-sandbox` for codex, `--auto` for
   opencode; pi has no prompts.
 
+- `worktrees`: per repo, keyed by the main checkout's path (`~` allowed), what
+  a new worktree gets before its agent starts. All fields are optional and
+  unknown ones are refused. It lives only in nanduti's database, never in the
+  repo, so a cloned repo cannot supply a command.
+  - `copy`: git-ignored paths of the main checkout, files or directories,
+    copied into the new worktree by nanduti before the pane starts. Absolute
+    paths and `..` are refused. A source that resolves outside the checkout
+    (a symlink, also inside a copied directory) is refused. A tracked or
+    not-ignored path, a missing source and a file that already exists in the
+    worktree are skipped. Each is a warning in the `spawn` result that names
+    the relative path, never contents. Copies keep their permission bits
+    (setuid and sticky bits are dropped), so a `0600` `.env` stays `0600`.
+  - `setup`: a shell command run in the session's pane, in the worktree,
+    before the agent command. The pane shows it first, so its output stays on
+    screen and no lock is held while it runs. The session stays `starting`.
+    When it exits non-zero the agent does not start and the session is
+    `errored`, so messages stay held. `revive` runs setup again and starts a
+    fresh conversation with the original prompt. A setup that passed does not
+    run again on a later revive, switch or fork, nor for sessions that did
+    not get a new worktree. Kill, archive and delete stop a running setup
+    and its processes.
+  - `teardown`: a shell command run in the worktree when a session is deleted,
+    once the existing clean check has passed and only if the worktree is about
+    to go. The worktree is checked for work again after it. A failure or a
+    60 s timeout is a warning in the delete result and keeps the worktree.
+    Copied, git-ignored files do not make a worktree dirty.
+
+  Both commands run with the daemon's environment plus the session's
+  environment profile. `import --worktrees` replaces the stored section and
+  runs nothing; review commands with `export --worktrees`.
+
 ```json
 { "version": 1,
   "terminals": [{ "name": "cockpit", "group": "chief", "command": "zen-inbox watch" }],
-  "launch": { "claude": { "args": ["--dangerously-skip-permissions"] } } }
+  "launch": { "claude": { "args": ["--dangerously-skip-permissions"] } },
+  "worktrees": { "~/code/acme/shop": {
+    "copy": [".env", "config/local.toml"],
+    "setup": "bun install",
+    "teardown": "just db-drop" } } }
 ```
 
 ## Moving from agent-manager

@@ -234,12 +234,12 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd("settings", "settings <list|get|set>", "settings"),
             cmd(
                 "export",
-                "export [--settings] [--presets] [--groups] [--connections] [--terminals] [--launch] [file|-]",
+                "export [--settings] [--presets] [--groups] [--connections] [--terminals] [--launch] [--worktrees] [file|-]",
                 "export configuration as JSON. All sections by default. May contain secrets",
             ),
             cmd(
                 "import",
-                "import [--settings] [--presets] [--groups] [--connections] [--terminals] [--launch] [file|-]",
+                "import [--settings] [--presets] [--groups] [--connections] [--terminals] [--launch] [--worktrees] [file|-]",
                 "merge JSON configuration by matching keys and names. Unrelated entries remain",
             ),
         ],
@@ -1065,11 +1065,12 @@ const SECTION_FLAGS: &[(&str, Kind)] = &[
     ("connections", Bool),
     ("terminals", Bool),
     ("launch", Bool),
+    ("worktrees", Bool),
 ];
 const SCOPE: &str = "Configuration includes settings, keybindings, the editor, presets, groups and SSH connections. It excludes sessions, tasks, inbox messages, reviews, worktrees, agent history, environment profiles and SSH keys.";
 
 fn sections(p: &Parsed) -> Value {
-    json!({ "settings": p.bool("settings"), "presets": p.bool("presets"), "groups": p.bool("groups"), "connections": p.bool("connections"), "terminals": p.bool("terminals"), "launch": p.bool("launch") })
+    json!({ "settings": p.bool("settings"), "presets": p.bool("presets"), "groups": p.bool("groups"), "connections": p.bool("connections"), "terminals": p.bool("terminals"), "launch": p.bool("launch"), "worktrees": p.bool("worktrees") })
 }
 
 fn export(paths: &Paths, usage: &str, rest: &[String]) -> Res {
