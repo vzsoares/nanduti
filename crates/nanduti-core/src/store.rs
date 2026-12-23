@@ -1563,6 +1563,7 @@ mod tests {
         let s = Store::open(&path).unwrap();
         let (claimer, canceller) = (Store::open(&path).unwrap(), Store::open(&path).unwrap());
         let t = now_ns();
+        let setup = s.conn.unchecked_transaction().unwrap();
         let ids: Vec<i64> = (0..200)
             .map(|i| {
                 let to = format!("r{i}");
@@ -1573,6 +1574,7 @@ mod tests {
                 raced
             })
             .collect();
+        setup.commit().unwrap();
         let gate = std::sync::Barrier::new(2);
         let (claimed, cancelled) = std::thread::scope(|scope| {
             let (ids, gate) = (&ids, &gate);
