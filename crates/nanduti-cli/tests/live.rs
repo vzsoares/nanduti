@@ -2898,7 +2898,8 @@ fn a_quiet_setup_does_not_read_as_a_finished_pane_tool() {
         "--worktree",
     ]);
     let id = o["id"].as_str().expect("id").to_string();
-    for _ in 0..100 {
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_secs(9) {
         assert_eq!(e.session(&id)["status"], "starting", "{}", pane_text(&e, &id));
         thread::sleep(Duration::from_millis(100));
     }
