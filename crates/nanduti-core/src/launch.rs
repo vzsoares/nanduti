@@ -429,8 +429,8 @@ fn process_start(pid: i32) -> String {
 /// The start time the setup job recorded in `running <pgid> <start time>`.
 fn recorded_start(marker: &Path) -> Option<String> {
     let text = fs::read_to_string(marker).ok()?;
-    let rest: Vec<&str> = text.lines().next()?.split_whitespace().skip(2).collect();
-    (!rest.is_empty()).then(|| rest.join(" "))
+    let words: Vec<&str> = text.lines().next()?.split_whitespace().collect();
+    words.get(2..).filter(|r| !r.is_empty()).map(|r| r.join(" "))
 }
 
 /// Stop the setup recorded in `marker`, if it still runs. The group leader is
