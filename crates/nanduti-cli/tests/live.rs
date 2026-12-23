@@ -4020,3 +4020,57 @@ fn a_one_command_setup_that_ignores_sighup_is_stopped_on_kill() {
         "kill left the setup"
     );
 }
+
+#[test]
+fn mail_to_a_session_that_ends_goes_back_to_its_sender() {
+    let e = Env::new();
+    let ann = e.spawn("ann", "");
+    let bob = e.spawn("bob", "");
+    let tester = e.spawn("tester", "");
+    let came_back = |e: &Env| -> Vec<String> {
+        e.typed()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|t| t.contains("Your messages came back"))
+            .collect()
+    };
+    assert!(e.run_as(&tester, &["archive-self"]).status.success());
+    let held = send_as(&e, &ann, &tester, "hold the recording")["message_id"]
+        .as_i64()
+        .expect("id");
+    send_as(&e, &bob, &tester, "use the new tip");
+    let pane = format!("am_{tester}:^.0");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "last turn"]);
+    e.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    assert!(e.until(Duration::from_secs(20), || came_back(&e).len() == 2));
+    for text in came_back(&e) {
+        assert!(text.contains(&format!("\"tester\" ({tester}) was archived")), "{text}");
+        let (own, other) = if text.contains("> hold the recording") {
+            ("> hold the recording", "use the new tip")
+        } else {
+            ("> use the new tip", "hold the recording")
+        };
+        assert!(text.contains(own) && !text.contains(other), "{text}");
+    }
+    let status = e.status_of(&ann, held);
+    assert_eq!(status["state"], "cancelled");
+    assert!(
+        status["reason"].as_str().is_some_and(|r| r.contains("returned to you")),
+        "{status}"
+    );
+
+    let (target, pane) = spawn_with_draft(&e, "target");
+    send_as(&e, &ann, &target, "never typed there");
+    e.ok(&["archive", &target]);
+    assert!(e.until(Duration::from_secs(20), || came_back(&e).len() == 3));
+    e.ok(&["archive", &target, "--restore"]);
+    clear_draft(&e, &pane);
+    thread::sleep(HEARTBEAT);
+    assert!(
+        !e.typed()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|t| t.contains("never typed there") && !t.contains("Your messages came back")),
+        "a returned message was typed in"
+    );
+}

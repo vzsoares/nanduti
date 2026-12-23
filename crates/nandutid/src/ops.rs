@@ -1134,6 +1134,7 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let m = own_message(d, id, me.as_deref(), from.as_deref())?;
     let mut state = m.status().to_string();
     let mut reason = match state.as_str() {
+        "cancelled" if delivery::bounced(&d.store(), &m)? => "it was returned to you, its sender, in a notice, because that session ended before reading it; it was never typed in".to_string(),
         "cancelled" => "it was withdrawn before it was typed in, so that session never saw it".to_string(),
         "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away, or could not press Enter or finish typing it. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
         "dropped" => "Agent Manager could not type it into the pane, and never retries a message; send it again".to_string(),
@@ -1836,6 +1837,12 @@ pub fn set_archived(d: &Daemon, s: &Session, archived: bool) -> RpcResult<()> {
     }
     drop(st);
     d.changed(&s.id);
+    if archived {
+        let rows = d.store().sessions(true)?;
+        for c in rows.iter().filter(|c| c.id == s.id || c.parent_id == s.id) {
+            delivery::bounce_queued(d, c, "archived");
+        }
+    }
     if !archived {
         let row = d.store().require_session(&s.id)?;
         d.reconcile(&row);
@@ -2355,6 +2362,10 @@ pub fn delete_session(d: &Daemon, s: &Session) -> RpcResult<String> {
         drop(st);
         lock(&d.panes).remove(&c.id);
     }
+    // After the sweep, so a sender it deleted is passed over.
+    for c in children.iter().chain(std::iter::once(s)) {
+        delivery::bounce_queued(d, c, "deleted");
+    }
     let mut notice = String::new();
     if !s.worktree_branch.is_empty() && !s.worktree_repo.is_empty() {
         let shared: bool =
@@ -2535,6 +2546,15 @@ pub fn run_after_turn(d: &Daemon, id: &str) {
         if s.after_turn == "archive" {
             let _ = d.store().set_archived(&c.id, true);
         }
+    }
+    // After the sweep, so a sender it archived is passed over.
+    let gone = if s.after_turn == "archive" {
+        "archived"
+    } else {
+        "killed"
+    };
+    for c in children.iter().chain(std::iter::once(&s)) {
+        delivery::bounce_queued(d, c, gone);
     }
     let st = d.store();
     let _ = st.set_field(id, SessionColumn::AfterTurn, "");
