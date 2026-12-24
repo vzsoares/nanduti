@@ -2,8 +2,9 @@
 """Fake claude for tests: a composer with bracketed paste, the hook
 commands from --settings run at claude's events, and a turn per submitted
 prompt. A prompt holding ASKPERM puts a
-permission dialog up until the next key. `$& <cmd>` leaves cmd running."""
-import codecs, json, os, subprocess, sys, threading, time, tty, uuid
+permission dialog up until the next key; REALPERM draws Claude's own screens
+and, like Claude, runs no hook when it closes. `$& <cmd>` leaves cmd running."""
+import codecs, json, os, select, subprocess, sys, threading, time, tty, uuid
 
 args = sys.argv[1:]
 settings = {"env": {}, "hooks": {}}
@@ -56,6 +57,37 @@ def shell(cmd):
     record({"ran": cmd, "stdout": p.stdout, "stderr": p.stderr, "code": p.returncode})
 
 
+RULE = "─" * 40
+
+
+def screen(above, footer="⏸ manual mode on · ? for shortcuts"):
+    """The composer under `above`, with the cursor on its prompt."""
+    out("\x1b[2J\x1b[H" + "\r\n".join([*above, "", RULE, "❯ ", RULE, "  " + footer]) + "\x1b[2A\r\x1b[2C")
+
+
+def real_prompt(text):
+    """A prompt as Claude draws it: 1 accepts, 4 refuses, Esc declines, and
+    with `expire` it closes by itself."""
+    status("waiting")
+    out("\x1b[2J\x1b[H" + "\r\n".join(["⏺ Bash(sleep 90)", "  ⎿  Waiting…", "", RULE, " Bash command", "",
+                                        " Do you want to proceed?", " ❯ 1. Yes", "   4. No", "",
+                                        " tab to amend · esc to cancel"]))
+    ready = select.select([fd], [], [], 3 if "expire" in text else None)[0]
+    key = os.read(fd, 64).decode() if ready else ""
+    record({"prompt_closed_by": key})
+    if key == "4":
+        screen(["⏺ Bash(sleep 90)", "  ⎿ \u00a0Interrupted · What should Claude do instead?"])
+    elif key == "\x1b":
+        screen(["⏺ Declined to answer Claude's questions:", "  ⎿  · Red or blue? (Red / Blue)"])
+    else:
+        for second in range(int(os.environ.get("FAKE_CLAUDE_COMMAND", "20"))):
+            screen(["⏺ Bash(sleep 90)", "  ⎿  Running…", "", f"· Burrowing… ({second}s)"],
+                   "⏸ manual mode on · esc to interrupt")
+            time.sleep(1)
+        status("finished")
+        screen(["⏺ done"])
+
+
 def turn(text):
     global conversation
     if text.startswith("$& "):
@@ -73,6 +105,9 @@ def turn(text):
         status("idle")
         return
     status("working")
+    if "REALPERM" in text:
+        real_prompt(text)
+        return True
     time.sleep(float(os.environ.get("FAKE_CLAUDE_TURN", "0.4")))
     if "ASKPERM" in text:
         status("waiting")
@@ -97,9 +132,8 @@ status("idle")
 if "--resume" in args and os.path.exists(os.path.join(os.environ["HOME"], "resume-dialog")):
     out("\r\n❯ 1. Resume from summary\r\n  2. Resume full session as-is\r\n")
     record({"answered": os.read(fd, 64).decode()})
-if positional:
-    turn(positional[0])
-out("\r\n❯ ")
+if not (positional and turn(positional[0])):
+    out("\r\n❯ ")
 buf, paste, pending = "", False, ""
 utf8 = codecs.getincrementaldecoder("utf-8")("replace")
 while True:
@@ -118,10 +152,10 @@ while True:
             break
         c, pending = pending[0], pending[1:]
         if c in "\r\n" and not paste:
-            if buf.strip():
-                turn(buf)
+            drawn = buf.strip() and turn(buf)
             buf = ""
-            out("\r\n❯ ")
+            if not drawn:
+                out("\r\n❯ ")
         elif c == "\x7f":
             if buf:
                 buf = buf[:-1]

@@ -8,6 +8,7 @@ mod mcp;
 mod ops;
 mod ops_more;
 mod permission;
+mod prompt;
 mod sleep;
 mod transcript;
 mod upstream;
@@ -93,6 +94,9 @@ pub struct Daemon {
     woken: Mutex<HashSet<String>>,
     /// When the user last looked at or opened each session in the TUI.
     looked: Mutex<HashMap<String, Instant>>,
+    /// Some Claude session is `waiting`, so its pane is polled.
+    prompting: AtomicBool,
+    prompts: Mutex<prompt::Prompts>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     started: Instant,
 }
@@ -133,6 +137,8 @@ impl Daemon {
             waking: Mutex::new(HashSet::new()),
             woken: Mutex::new(HashSet::new()),
             looked: Mutex::new(HashMap::new()),
+            prompting: AtomicBool::new(false),
+            prompts: Mutex::default(),
             watcher: Mutex::new(None),
             started: Instant::now(),
         }))
@@ -460,6 +466,9 @@ impl Daemon {
             status
         };
         self.set_status(&s.id, status);
+        if status == "waiting" {
+            self.prompting.store(true, Ordering::Relaxed);
+        }
         if rest {
             if !s.after_turn.is_empty() && status != "waiting" {
                 ops::run_after_turn(self, &s.id);
@@ -767,7 +776,7 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
     loop {
         let wait = if d.sessions_deferred.load(Ordering::Relaxed) {
             Duration::from_millis(200)
-        } else if pane_tools {
+        } else if pane_tools || d.prompting.load(Ordering::Relaxed) {
             PANE_POLL
         } else {
             HEARTBEAT_EVERY
@@ -798,6 +807,7 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
         if pane_tools {
             pane_tools = d.poll_pane_tools();
         }
+        prompt::poll(d);
         if last_beat.elapsed() >= HEARTBEAT_EVERY {
             last_beat = Instant::now();
             d.heartbeat();

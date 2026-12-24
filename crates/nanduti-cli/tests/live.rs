@@ -518,6 +518,74 @@ fn codex_permission_is_visible_and_blocks_delivery_at_rest() {
     }
 }
 
+/// A session with a prompt drawn as Claude draws it, and mail queued for it.
+fn at_a_prompt(e: &Env, how: &str) -> (String, String, i64) {
+    let sender = e.spawn("sender", "");
+    let target = e.spawn("target", &format!("REALPERM {how}"));
+    assert_eq!(e.wait_status(&target, &["waiting"], Duration::from_secs(10)), "waiting");
+    let id = send_as(e, &sender, &target, "are you there")["message_id"]
+        .as_i64()
+        .expect("id");
+    assert_eq!(e.status_of(&sender, id)["state"], "held");
+    (sender, target, id)
+}
+
+fn press(e: &Env, id: &str, key: &str) {
+    e.tmux(&["send-keys", "-t", &format!("am_{id}:^.0"), key]);
+}
+
+#[test]
+fn an_open_prompt_stays_red_and_takes_no_message() {
+    let e = Env::new();
+    let (sender, target, id) = at_a_prompt(&e, "open");
+    // Longer than a still screen takes to count as at rest.
+    thread::sleep(Duration::from_secs(14));
+    assert_eq!(e.session(&target)["status"], "waiting");
+    assert_eq!(e.status_of(&sender, id)["state"], "held");
+    assert!(e.envelopes().is_empty());
+}
+
+#[test]
+fn accepting_clears_red_while_the_command_still_runs() {
+    let e = Env::new();
+    let (sender, target, id) = at_a_prompt(&e, "accept");
+    press(&e, &target, "1");
+    assert_eq!(e.wait_status(&target, &["working"], Duration::from_secs(6)), "working");
+    thread::sleep(Duration::from_secs(8));
+    assert_eq!(e.session(&target)["status"], "working");
+    assert_eq!(e.status_of(&sender, id)["state"], "queued");
+    assert!(e.envelopes().is_empty());
+    assert!(e.until(Duration::from_secs(30), || !e.envelopes().is_empty()));
+}
+
+/// The queued message reaches the session once the prompt is gone.
+fn closes_to_rest(how: &str, key: &str) {
+    let e = Env::new();
+    let (sender, target, id) = at_a_prompt(&e, how);
+    press(&e, &target, key);
+    assert!(e.until(Duration::from_secs(10), || e.status_of(&sender, id)["state"]
+        == "delivered"));
+    assert_eq!(e.envelopes().len(), 1);
+    assert_ne!(e.session(&target)["status"], "waiting");
+}
+
+#[test]
+fn refusing_a_prompt_clears_red_and_releases_mail() {
+    closes_to_rest("refuse", "4");
+}
+
+#[test]
+fn declining_a_question_clears_red_and_releases_mail() {
+    closes_to_rest("decline", "Escape");
+}
+
+#[test]
+fn a_prompt_that_expires_clears_red() {
+    let e = Env::new();
+    let (_, target, _) = at_a_prompt(&e, "expire");
+    assert_eq!(e.wait_status(&target, &["working"], Duration::from_secs(12)), "working");
+}
+
 #[test]
 fn never_typed_onto_a_permission_prompt() {
     let e = Env::new();

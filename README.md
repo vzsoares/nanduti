@@ -13,7 +13,9 @@ One daemon, `nandutid`, owns everything stateful:
 - the SQLite database (WAL);
 - the tmux server, through a single control-mode client, so idle sessions
   start no processes;
-- status, read from hook files it watches.
+- status, read from hook files it watches. No Claude hook fires when a
+  permission prompt or question is answered, so a `waiting` Claude session
+  also has its pane re-read until the prompt is gone.
 
 The CLI, the MCP server and the TUI are thin clients. They speak JSON lines
 to the daemon over `$NANDUTI_HOME/nanduti.sock`, and the first client starts
