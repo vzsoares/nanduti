@@ -900,7 +900,7 @@ pub fn paste_and_enter(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
 }
 
 /// A failed paste; `pasted` when the text may already be in the pane.
-/// `blocked`: a permission dialog stopped it and nothing was left typed.
+/// `blocked`: a permission dialog stopped it before anything was typed.
 struct Paste {
     pasted: bool,
     blocked: bool,
@@ -970,8 +970,17 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
         _ => thread::sleep(ECHO_WAIT),
     }
     if let Err(err) = permission::ensure_clear(d, &s) {
+        // C-u answers no dialog, but what it cleared cannot be seen from here.
         let _ = d.tmux(&["send-keys", "-t", &target, "C-u"]);
-        return Err(blocked(err));
+        let err = RpcError::new(format!(
+            "{}; it was not submitted, and some of the text may still be in the prompt: once the dialog is answered, read that screen and send or clear what it holds",
+            err.message
+        ));
+        return Err(Paste {
+            pasted: true,
+            blocked: false,
+            err,
+        });
     }
     d.tmux(&["send-keys", "-t", &target, "Enter"]).map_err(|err| Paste {
         pasted: true,

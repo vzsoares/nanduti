@@ -52,7 +52,13 @@ enum Screen<'a> {
 }
 
 /// Footers only a dialog, or a view hiding one, shows.
-const HINTS: [&str; 4] = ["esc to cancel", "enter to confirm", "enter to select", "dialog waiting"];
+const HINTS: [&str; 5] = [
+    "esc to cancel",
+    "enter to confirm",
+    "enter to select",
+    "enter to submit",
+    "dialog waiting",
+];
 
 /// The last `n` non-blank lines as one, since narrow panes wrap the hints.
 fn tail(lines: &[String], n: usize) -> String {
@@ -76,19 +82,21 @@ fn read(lines: &[String]) -> Screen<'_> {
     let end = lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
     let lines = &lines[..end];
     let mut rules = (0..lines.len()).rev().filter(|&i| rule(&lines[i]));
+    let pair = rules.next().zip(rules.next());
+    // With a draft typed, the composer stays under the open dialog, whatever
+    // mode it is in. The hint has to end what is above it: a reply may only
+    // quote it.
+    if let Some((_, top)) = pair {
+        let held = tail(&lines[..top], 4);
+        if held.contains("clear your message to answer") && held.ends_with("to stash") {
+            return Screen::Dialog;
+        }
+    }
     // Dialog options are indented; the composer's `❯` is not.
-    let boxed = rules
-        .next()
-        .zip(rules.next())
-        .filter(|&(_, top)| lines.get(top + 1).is_some_and(|l| l.starts_with('❯')));
+    let boxed = pair.filter(|&(_, top)| lines.get(top + 1).is_some_and(|l| l.starts_with('❯')));
     if let Some((bottom, top)) = boxed {
         let (above, footer) = (&lines[..top], &lines[bottom + 1..]);
-        // With a draft typed, the composer stays under the open dialog. The
-        // hint has to end what is above it: a reply may only quote it.
-        let held = tail(above, 4);
-        if (held.contains("clear your message to answer") && held.ends_with("to stash"))
-            || HINTS.iter().any(|h| tail(footer, footer.len()).contains(h))
-        {
+        if HINTS.iter().any(|h| tail(footer, footer.len()).contains(h)) {
             return Screen::Dialog;
         }
         if footer.len() <= FOOTER_MAX {
@@ -278,6 +286,15 @@ mod tests {
             let shown = format!("{dialog}\n{STATUS}");
             assert_eq!(samples(&[shown.as_str(); 8]), [None; 8], "{shown}");
             assert!(dialog_open(&screen(&shown)), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_draft_in_bash_mode_and_a_submit_footer_are_dialogs() {
+        const DRAFT_BASH: &str = "   3. No\n\n  Send or clear your message to answer · ctrl+s to stash\n{RULE}\n!\u{a0}ls\n{RULE}\n  ! for bash mode";
+        const SUBMIT: &str = "{RULE}\n  Review your answers\n  Submit\n\n  Tab to switch questions · Enter to submit";
+        for dialog in [DRAFT_BASH, SUBMIT] {
+            assert!(dialog_open(&screen(dialog)), "{dialog}");
         }
     }
 

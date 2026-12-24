@@ -86,7 +86,9 @@ def real_prompt(text):
     out("\x1b[2J\x1b[H" + "\r\n".join(["⏺ Bash(sleep 90)", "  ⎿  Waiting…", "", RULE, " Bash command", "",
                                         " Do you want to proceed?", " ❯ 1. Yes", "   4. No", "",
                                         " tab to amend · esc to cancel",
-                                        RULE + (" p12-named ─" if "draft" in text else "")]))
+                                        RULE[:28] + " p12-named ─" if "draft" in text else RULE])
+        # On the `❯ 1. Yes` row, where Claude leaves it.
+        + "\x1b[4A\r\x1b[1C")
     ready = select.select([fd], [], [], 3 if "expire" in text else None)[0]
     key = os.read(fd, 64).decode() if ready else ""
     record({"prompt_closed_by": key})
@@ -101,6 +103,17 @@ def real_prompt(text):
             time.sleep(1)
         status("finished")
         screen(["⏺ done"])
+
+
+def dialog_on_paste():
+    """A dialog that opens between a paste and its Enter: `4` closes it."""
+    out("\x1b[2J\x1b[H" + "\r\n".join([" Do you want to proceed?", " ❯ 1. Yes", "   4. No", "",
+                                        " tab to amend · esc to cancel"]))
+    while True:
+        key = os.read(fd, 4096).decode()
+        record({"dialog_keys": key})
+        if "4" in key:
+            return
 
 
 def turn(text):
@@ -170,6 +183,10 @@ while True:
             continue
         if pending.startswith("\x1b[201~"):
             paste, pending = False, pending[6:]
+            if "DIALOGNOW" in buf:
+                dialog_on_paste()
+                screen([])
+                out(buf)
             continue
         if pending.startswith("\x1b") and len(pending) < 6:
             break

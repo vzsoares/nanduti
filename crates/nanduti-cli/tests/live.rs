@@ -603,6 +603,14 @@ fn a_dialog_over_a_draft_stays_red_and_takes_nothing() {
     thread::sleep(Duration::from_secs(14));
     assert_eq!(e.session(&target)["status"], "waiting");
     misread_as_closed(&e, &target);
+    let at = e.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &format!("am_{target}:^.0"),
+        "#{cursor_x}",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&at.stdout).trim(), "1");
     // Longer than a heartbeat, which retries held mail.
     thread::sleep(HEARTBEAT);
     let st = e.status_of(&sender, id);
@@ -616,6 +624,37 @@ fn a_dialog_over_a_draft_stays_red_and_takes_nothing() {
     press(&e, &target, "4");
     assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, id)["state"]
         == "delivered"));
+}
+
+#[test]
+fn a_dialog_opening_mid_paste_is_not_answered_and_the_text_is_reported() {
+    let e = Env::new();
+    let sender = e.spawn("sender", "");
+    let queued = e.spawn("queued", "");
+    let typed = e.spawn("typed", "");
+    let id = send_as(&e, &sender, &queued, "DIALOGNOW queued")["message_id"]
+        .as_i64()
+        .expect("id");
+    assert!(
+        e.until(Duration::from_secs(20), || e.status_of(&sender, id)["state"]
+            == "unsubmitted"),
+        "{}",
+        e.status_of(&sender, id)
+    );
+    let paths = nanduti_core::paths::Paths {
+        home: e.home(),
+        socket_name: "ntest".into(),
+    };
+    let mut client = nanduti_core::rpc::Client::connect(&paths, nanduti_core::rpc::Caller::default()).expect("connect");
+    let refused = client.call("tui.type", json!({"id": typed, "text": "DIALOGNOW typed"}));
+    let why = refused.expect_err("typed under a dialog").message;
+    assert!(why.contains("may still be in the prompt"), "{why}");
+    let keys: Vec<String> = e
+        .agent_logs()
+        .iter()
+        .filter_map(|l| l["dialog_keys"].as_str().map(str::to_string))
+        .collect();
+    assert!(keys.iter().all(|k| !k.contains('\r')), "{keys:?}");
 }
 
 #[test]

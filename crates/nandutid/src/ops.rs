@@ -2537,7 +2537,6 @@ fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
     out(v, text)
 }
 
-/// The turn that asked to end has ended: archive or kill it and its terminals.
 /// An end held back by a dialog gets no other rest event once it closes.
 pub fn retry_after_turn(d: &Daemon) {
     let rows = d.store().sessions(false).unwrap_or_default();
@@ -2549,6 +2548,7 @@ pub fn retry_after_turn(d: &Daemon) {
     }
 }
 
+/// The turn that asked to end has ended: archive or kill it and its terminals.
 pub fn run_after_turn(d: &Daemon, id: &str) {
     let Ok(Some(s)) = d.store().session(id) else { return };
     if s.after_turn.is_empty() {
