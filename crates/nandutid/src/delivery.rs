@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::ops::{self, Ctx, MAX_MESSAGE_BYTES, go_quote, rand_hex};
 use crate::transcript::{self, Transcript};
-use crate::{Daemon, Kick, lock, permission, sleep};
+use crate::{Daemon, Kick, lock, permission, prompt, sleep};
 
 const CLAIM_GRACE: Duration = Duration::from_secs(30);
 const ECHO_WAIT: Duration = Duration::from_secs(1);
@@ -423,7 +423,7 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
     } else {
         match permission::pending(d, &s) {
             Ok(pending) => pending,
-            Err(_) => return format!("cannot verify session {id} is clear of a Codex permission dialog"),
+            Err(_) => return format!("cannot verify session {id} is clear of a permission dialog"),
         }
     };
     if s.status == "waiting" || permission {
@@ -707,7 +707,9 @@ fn unstick_paste(d: &Daemon, s: &Session, before: u64) {
         match paste_step(&mut streak, prompt_count(d, s) > before, stuck_paste(&lines)) {
             Step::Wait => {}
             Step::Press => {
-                let _ = d.tmux(&["send-keys", "-t", &target, "Enter"]);
+                if !prompt::dialog_open(&lines) {
+                    let _ = d.tmux(&["send-keys", "-t", &target, "Enter"]);
+                }
                 return;
             }
             Step::Stop => return,
@@ -792,7 +794,8 @@ pub fn when_resting<T>(d: &Daemon, id: &str, f: impl FnOnce() -> RpcResult<T>) -
     let s = d.store().require_session(id)?;
     let head = d.store().head_message(id, now_ns(), DEFAULT_INBOX_LIMITS)?;
     let typed = lock(&d.typed).contains_key(id);
-    let dialog = permission::pending(d, &s)?;
+    // A dead or sleeping Claude has no screen, and can still be switched.
+    let dialog = (s.tool != "claude" || d.running(id)) && permission::pending(d, &s)?;
     if let Some(why) = busy(&s.status, head.as_ref(), typed, dialog) {
         return Err(RpcError::new(format!(
             "session {} is busy: {why}; try again once it is idle",

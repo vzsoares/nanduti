@@ -586,6 +586,80 @@ fn a_prompt_that_expires_clears_red() {
     assert_eq!(e.wait_status(&target, &["working"], Duration::from_secs(12)), "working");
 }
 
+/// The draft is cleared with the dialog still open, and the status is then
+/// set to rest by hand, standing in for a screen misread as closed.
+fn misread_as_closed(e: &Env, id: &str) {
+    press(e, id, "C-u");
+    thread::sleep(Duration::from_secs(1));
+    std::fs::write(e.home().join("hooks").join(format!("{id}.status")), "idle").expect("status");
+    assert_eq!(e.wait_status(id, &["idle"], Duration::from_secs(6)), "idle");
+}
+
+#[test]
+fn a_dialog_over_a_draft_stays_red_and_takes_nothing() {
+    let e = Env::new();
+    let (sender, target, id) = at_a_prompt(&e, "draft");
+    e.tmux(&["resize-window", "-t", &format!("am_{target}"), "-x", "40", "-y", "12"]);
+    thread::sleep(Duration::from_secs(14));
+    assert_eq!(e.session(&target)["status"], "waiting");
+    misread_as_closed(&e, &target);
+    // Longer than a heartbeat, which retries held mail.
+    thread::sleep(HEARTBEAT);
+    let st = e.status_of(&sender, id);
+    assert_eq!(st["state"], "held", "{st}");
+    assert!(
+        st["reason"].as_str().unwrap_or("").contains("is sitting on a dialog"),
+        "{st}"
+    );
+    assert!(e.envelopes().is_empty());
+    assert!(e.agent_logs().iter().all(|l| l.get("prompt_closed_by").is_none()));
+    press(&e, &target, "4");
+    assert!(e.until(Duration::from_secs(30), || e.status_of(&sender, id)["state"]
+        == "delivered"));
+}
+
+#[test]
+fn a_session_is_not_killed_under_an_open_dialog() {
+    let e = Env::new();
+    let target = e.spawn("target", "REALPERM draft");
+    assert_eq!(e.wait_status(&target, &["waiting"], Duration::from_secs(10)), "waiting");
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    db.busy_timeout(Duration::from_secs(10)).expect("timeout");
+    db.execute(
+        "UPDATE sessions SET after_turn = 'kill', after_turn_at = ?2 WHERE id = ?1",
+        rusqlite::params![target, nanduti_core::store::now_ns()],
+    )
+    .expect("ask");
+    misread_as_closed(&e, &target);
+    thread::sleep(HEARTBEAT);
+    assert_eq!(e.session(&target)["running"], true);
+    press(&e, &target, "4");
+    assert!(e.until(Duration::from_secs(30), || e.session(&target)["running"] == false));
+}
+
+#[test]
+fn a_resting_claude_still_gets_its_mail() {
+    let e = Env::new();
+    let sender = e.spawn("sender", "");
+    for (n, kind) in ["plain", "vim", "suggestion"].into_iter().enumerate() {
+        let target = e.spawn(kind, &format!("REALIDLE {kind}"));
+        assert_eq!(
+            e.wait_status(&target, &["finished"], Duration::from_secs(10)),
+            "finished"
+        );
+        let id = send_as(&e, &sender, &target, &format!("hello {kind}"))["message_id"]
+            .as_i64()
+            .expect("id");
+        assert!(
+            e.until(Duration::from_secs(20), || e.status_of(&sender, id)["state"]
+                == "delivered"),
+            "{kind}: {}",
+            e.status_of(&sender, id)
+        );
+        assert_eq!(e.envelopes().len(), n + 1);
+    }
+}
+
 #[test]
 fn never_typed_onto_a_permission_prompt() {
     let e = Env::new();

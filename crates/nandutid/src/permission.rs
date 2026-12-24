@@ -3,7 +3,7 @@ use nanduti_core::{
     store::Session,
 };
 
-use crate::Daemon;
+use crate::{Daemon, prompt};
 
 /// The approval menu occupies the bottom of the live screen. Codex can wrap
 /// even inside words at narrow widths.
@@ -30,18 +30,21 @@ pub(crate) fn codex_prompt(lines: &[String]) -> bool {
 }
 
 pub(crate) fn pending(d: &Daemon, s: &Session) -> RpcResult<bool> {
-    if s.tool != "codex" {
-        return Ok(false);
-    }
+    let open: fn(&[String]) -> bool = match s.tool.as_str() {
+        "codex" => codex_prompt,
+        "claude" if !s.sleeping => prompt::dialog_open,
+        _ => return Ok(false),
+    };
     let lines = d.tmux(&["capture-pane", "-p", "-t", &Daemon::target(&s.id)])?;
-    Ok(codex_prompt(&lines))
+    Ok(open(&lines))
 }
 
 pub(crate) fn ensure_clear(d: &Daemon, s: &Session) -> RpcResult<()> {
     if pending(d, s)? {
-        return Err(RpcError::new(
-            "Codex is waiting for permission; answer the dialog in the pane",
-        ));
+        let tool = if s.tool == "codex" { "Codex" } else { "Claude" };
+        return Err(RpcError::new(format!(
+            "{tool} is waiting for permission; answer the dialog in the pane"
+        )));
     }
     Ok(())
 }

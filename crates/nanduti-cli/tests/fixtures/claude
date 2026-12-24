@@ -58,6 +58,7 @@ def shell(cmd):
 
 
 RULE = "─" * 40
+HINT = "  Send or clear your message to answer · ctrl+s to stash"
 
 
 def screen(above, footer="⏸ manual mode on · ? for shortcuts"):
@@ -65,13 +66,27 @@ def screen(above, footer="⏸ manual mode on · ? for shortcuts"):
     out("\x1b[2J\x1b[H" + "\r\n".join([*above, "", RULE, "❯ ", RULE, "  " + footer]) + "\x1b[2A\r\x1b[2C")
 
 
+def draft_under_prompt():
+    """The dialog over a composer that holds a draft, until C-u clears it."""
+    width = os.get_terminal_size().columns
+    hint = [HINT] if width > len(HINT) else ["  Send or clear your message to answer ·", "  ctrl+s to stash"]
+    out("\x1b[2J\x1b[H" + "\r\n".join([" Do you want to proceed?", "   1. Yes", "   4. No", *hint, "",
+                                        RULE, "❯ my early draft", RULE, "  -- INSERT -- ⏸ manual mode on"])
+        + "\x1b[2A\r\x1b[16C")
+    while os.read(fd, 64) != b"\x15":
+        pass
+
+
 def real_prompt(text):
     """A prompt as Claude draws it: 1 accepts, 4 refuses, Esc declines, and
     with `expire` it closes by itself."""
     status("waiting")
+    if "draft" in text:
+        draft_under_prompt()
     out("\x1b[2J\x1b[H" + "\r\n".join(["⏺ Bash(sleep 90)", "  ⎿  Waiting…", "", RULE, " Bash command", "",
                                         " Do you want to proceed?", " ❯ 1. Yes", "   4. No", "",
-                                        " tab to amend · esc to cancel"]))
+                                        " tab to amend · esc to cancel",
+                                        RULE + (" p12-named ─" if "draft" in text else "")]))
     ready = select.select([fd], [], [], 3 if "expire" in text else None)[0]
     key = os.read(fd, 64).decode() if ready else ""
     record({"prompt_closed_by": key})
@@ -105,6 +120,14 @@ def turn(text):
         status("idle")
         return
     status("working")
+    if "REALIDLE" in text:
+        # A finished turn, as each kind of resting composer draws it.
+        footer = {"vim": "⏸ manual mode on · ← 2 agents"}.get(text.split()[-1], "-- INSERT -- ⏸ manual mode on")
+        screen(["⏺ The footer says esc to cancel.", "✻ Worked for 2s"], footer)
+        if text.split()[-1] == "suggestion":
+            out("\x1b[2mtry it again\x1b[22m\x1b[12D")
+        status("finished")
+        return True
     if "REALPERM" in text:
         real_prompt(text)
         return True

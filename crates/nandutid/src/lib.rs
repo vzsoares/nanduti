@@ -813,6 +813,7 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
             d.heartbeat();
             pane_tools = d.poll_pane_tools();
             delivery::retry_held(d);
+            ops::retry_after_turn(d);
             delivery::notice_silent_stops(d);
             sleep::pass(d);
         }

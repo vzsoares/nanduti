@@ -15,7 +15,8 @@ One daemon, `nandutid`, owns everything stateful:
   start no processes;
 - status, read from hook files it watches. No Claude hook fires when a
   permission prompt or question is answered, so a `waiting` Claude session
-  also has its pane re-read until the prompt is gone.
+  also has its pane re-read until the prompt is gone. While the pane shows a
+  dialog, nothing is typed into it and no `archive_self` or `kill_self` runs.
 
 The CLI, the MCP server and the TUI are thin clients. They speak JSON lines
 to the daemon over `$NANDUTI_HOME/nanduti.sock`, and the first client starts

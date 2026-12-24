@@ -42,25 +42,76 @@ struct Composer<'a> {
     footer: &'a [String],
 }
 
-/// The composer at the bottom of the screen. A dialog takes its place, so
-/// `None` means one may still be open.
-fn composer(lines: &[String]) -> Option<Composer<'_>> {
-    let end = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+/// What the bottom of a Claude screen holds.
+#[derive(Debug)]
+enum Screen<'a> {
+    Composer(Composer<'a>),
+    Dialog,
+    /// Neither is recognised.
+    Unknown,
+}
+
+/// Footers only a dialog, or a view hiding one, shows.
+const HINTS: [&str; 4] = ["esc to cancel", "enter to confirm", "enter to select", "dialog waiting"];
+
+/// The last `n` non-blank lines as one, since narrow panes wrap the hints.
+fn tail(lines: &[String], n: usize) -> String {
+    let mut tail: Vec<&str> = lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(n)
+        .collect();
+    tail.reverse();
+    tail.join(" ").to_lowercase()
+}
+
+/// A long session name in a narrow pane leaves only the rule's last `─`.
+fn rule(line: &str) -> bool {
+    line.starts_with("───") || line.ends_with(" ─")
+}
+
+fn read(lines: &[String]) -> Screen<'_> {
+    let end = lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
     let lines = &lines[..end];
-    let mut rules = (0..lines.len()).rev().filter(|&i| lines[i].starts_with("───"));
-    let (bottom, top) = (rules.next()?, rules.next()?);
-    let footer = &lines[bottom + 1..];
+    let mut rules = (0..lines.len()).rev().filter(|&i| rule(&lines[i]));
     // Dialog options are indented; the composer's `❯` is not.
-    let prompt = lines.get(top + 1).is_some_and(|l| l.starts_with('❯'));
-    let hints = ["esc to cancel", "enter to confirm", "enter to select"];
-    let dialog = footer.iter().any(|l| {
-        let l = l.to_lowercase();
-        hints.iter().any(|h| l.contains(h))
+    let boxed = rules
+        .next()
+        .zip(rules.next())
+        .filter(|&(_, top)| lines.get(top + 1).is_some_and(|l| l.starts_with('❯')));
+    if let Some((bottom, top)) = boxed {
+        let (above, footer) = (&lines[..top], &lines[bottom + 1..]);
+        // With a draft typed, the composer stays under the open dialog. The
+        // hint has to end what is above it: a reply may only quote it.
+        let held = tail(above, 4);
+        if (held.contains("clear your message to answer") && held.ends_with("to stash"))
+            || HINTS.iter().any(|h| tail(footer, footer.len()).contains(h))
+        {
+            return Screen::Dialog;
+        }
+        if footer.len() <= FOOTER_MAX {
+            return Screen::Composer(Composer { above, footer });
+        }
+    }
+    let bottom = tail(lines, 6);
+    let option = lines.iter().rev().take(12).any(|l| {
+        l.starts_with(' ')
+            && l.trim_start()
+                .strip_prefix("❯ ")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
     });
-    (prompt && footer.len() <= FOOTER_MAX && !dialog).then_some(Composer {
-        above: &lines[..top],
-        footer,
-    })
+    if option || HINTS.iter().any(|h| bottom.contains(h)) {
+        Screen::Dialog
+    } else {
+        Screen::Unknown
+    }
+}
+
+/// Whether a dialog is on screen, so nothing may be typed or ended.
+pub(crate) fn dialog_open(lines: &[String]) -> bool {
+    matches!(read(lines), Screen::Dialog)
 }
 
 impl Composer<'_> {
@@ -105,7 +156,7 @@ fn spinner(line: &str) -> bool {
 
 /// The status word to write once the prompt is closed; `None` keeps it red.
 fn judge(seen: &mut Seen, lines: &[String]) -> Option<&'static str> {
-    let Some(c) = composer(lines) else {
+    let Screen::Composer(c) = read(lines) else {
         *seen = Seen {
             mark: seen.mark.take(),
             ..Seen::default()
@@ -183,7 +234,7 @@ pub(crate) fn poll(d: &Daemon) {
 mod tests {
     use super::*;
 
-    // Screens from Claude Code 2.1.357, paths shortened.
+    // Screens from Claude Code 2.1.357 and 2.1.358, paths shortened.
     const RULE: &str = "────────────────────────────────────────";
     const PERMISSION: &str = "⏺ Bash(touch a.txt && sleep 90)\n  ⎿  Waiting…\n\n{RULE}\n Bash command\n╌╌╌╌╌╌╌╌\n touch a.txt && sleep 90\n╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · esc to cancel";
     const QUESTION: &str = "❯ ask me\n\n{RULE}\n  Ask · Color\n  Red or blue?\n  ❯ 1. Red\n    2. Blue\n  ↑/↓ to navigate · enter to select · esc to cancel";
@@ -200,6 +251,50 @@ mod tests {
         let status = "\n   ▄▄▄▄   work\n  ▄▀▀▀▀▄  ctx:9%\n   ▀▀▀▀   quota:34% idle\n  -- INSERT -- ⏸ manual mode on\n   ◐ medium · /effort\n  update available\n";
         let refused = format!("{}{status}", REFUSED.trim_end());
         assert_eq!(samples(&[refused.as_str(); 2]), [None, Some("idle")]);
+    }
+
+    // A draft typed before the prompt keeps the composer under it: 200x50,
+    // 100x40 and 40x12.
+    const STATUS: &str =
+        "   ▀▀▀▀   work\n  ▀▀▀▀▀▀  Haiku 5.5 ctx:9%\n   ▀ ▀    quota:44% idle\n  -- INSERT -- ⏸ manual mode on";
+    const DRAFT_WIDE: &str = " Do you want to proceed?\n   1. Yes\n   2. Yes, and always allow access to /tmp/work from this project\n   3. No\n\n  Send or clear your message to answer · ctrl+s to stash\n\n{RULE}{RULE} p12-named ─\n❯\u{a0}my early draft\n{RULE}{RULE}";
+    const DRAFT_MID: &str = " Do you want to proceed?\n   1. Yes\n   2. Yes, and always allow access to /tmp/work\n      from this project\n   3. No\n  Send or clear your message to answer · ctrl+s to stash\n{RULE} p12-named ─\n❯\u{a0}my early draft\n{RULE}";
+    const DRAFT_NARROW: &str = " ↑ 19 more lines\n  Send or clear your message to answer ·\n  ctrl+s to stash\n\n{RULE} p12-named ─\n❯\u{a0}my early draft\n{RULE}";
+    // A named session draws its rule under the dialog too.
+    const NAMED: &str = "{RULE}\n Bash command\n touch q1.txt\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n{RULE} p12-named ─";
+    const TRANSCRIPT: &str =
+        "  ⎿  Waiting…\n{RULE}\n  dialog waiting · Showing detailed transcript · ctrl+o to toggle · ctrl+e to show all";
+    const UNHINTED_MENU: &str =
+        "{RULE}\n Would you like to proceed?\n ❯ 1. Yes\n   2. No, keep planning\n\n ctrl-g to edit in VS Code";
+    const NORMAL: &str = "  Should I leave the file alone?\n✻ Cogitated for 2s · done 1:48 AM\n{RULE} a-very-long-session-name-here ─\n❯\u{a0}\n{RULE}\n  ⏸ manual mode on · ← 2 agents";
+    const SUGGESTION: &str =
+        "✻ Cogitated for 2s\n a-very-long-session-… ─\n❯\u{a0}try it again\n{RULE}\n  -- INSERT -- ⏸ manual mode on";
+    // A reply that only quotes the dialogs' words.
+    const QUOTING: &str = "⏺ The hint reads \"clear your message to answer\" and the footer\n  says esc to cancel.\n✻ Worked for 3s\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏸ manual mode on · ? for shortcuts";
+
+    #[test]
+    fn a_dialog_over_a_draft_stays_red() {
+        for dialog in [DRAFT_WIDE, DRAFT_MID, DRAFT_NARROW] {
+            let shown = format!("{dialog}\n{STATUS}");
+            assert_eq!(samples(&[shown.as_str(); 8]), [None; 8], "{shown}");
+            assert!(dialog_open(&screen(&shown)), "{shown}");
+        }
+    }
+
+    #[test]
+    fn every_dialog_is_one_to_hold_at() {
+        for dialog in [PERMISSION, QUESTION, FORM, NAMED, TRANSCRIPT, UNHINTED_MENU] {
+            assert!(dialog_open(&screen(dialog)), "{dialog}");
+            assert_eq!(samples(&[dialog; 8]), [None; 8], "{dialog}");
+        }
+    }
+
+    #[test]
+    fn a_resting_screen_holds_nothing() {
+        for rest in [REFUSED, DECLINED, RUNNING, STREAMING_DRAFT, NORMAL, SUGGESTION, QUOTING] {
+            assert!(!dialog_open(&screen(rest)), "{rest}");
+            assert!(matches!(read(&screen(rest)), Screen::Composer(_)), "{rest}");
+        }
     }
 
     fn screen(s: &str) -> Vec<String> {

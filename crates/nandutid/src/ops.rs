@@ -17,7 +17,7 @@ use nanduti_core::sysstat;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Daemon, Kick, Pane, delivery, lock, ops_more};
+use crate::{Daemon, Kick, Pane, delivery, lock, ops_more, permission};
 
 pub const NO_CALLER: &str = "not inside an Agent Manager session or terminal (this process does not run in a pane Agent Manager runs, and AGENT_MANAGER_SESSION_ID is unset or was inherited by a process outside one, such as a daemon)";
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -2538,6 +2538,17 @@ fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
 }
 
 /// The turn that asked to end has ended: archive or kill it and its terminals.
+/// An end held back by a dialog gets no other rest event once it closes.
+pub fn retry_after_turn(d: &Daemon) {
+    let rows = d.store().sessions(false).unwrap_or_default();
+    for s in rows {
+        let rests = matches!(s.status.as_str(), "idle" | "finished" | "errored");
+        if rests && !s.after_turn.is_empty() && s.after_turn != RETURNING_MAIL && d.running(&s.id) {
+            run_after_turn(d, &s.id);
+        }
+    }
+}
+
 pub fn run_after_turn(d: &Daemon, id: &str) {
     let Ok(Some(s)) = d.store().session(id) else { return };
     if s.after_turn.is_empty() {
@@ -2551,6 +2562,10 @@ pub fn run_after_turn(d: &Daemon, id: &str) {
     // A request from a run that a revive or restart already ended.
     if s.after_turn_at < s.agent_launched_at {
         let _ = d.store().set_field(id, SessionColumn::AfterTurn, "");
+        return;
+    }
+    // Ending it under an open dialog would lose the question; retried later.
+    if d.running(id) && !matches!(permission::pending(d, &s), Ok(false)) {
         return;
     }
     if s.after_turn == "archive" {
