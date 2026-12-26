@@ -111,7 +111,8 @@ impl Temp {
 }
 
 impl Temp {
-    /// The editor did not end by itself, so what it saved was not given up.
+    /// Keeps what the editor saved before it failed. An nvim that is told to
+    /// stop exits 1, as `:cq` does, so the code does not say it was given up.
     fn died(&self, why: &str, was: &str) -> Edited {
         let why = why.to_owned();
         if !matches!(self.read(was), Edited::Saved(s) if !s.is_empty()) {
@@ -130,7 +131,7 @@ impl Temp {
     fn ended(&self, code: Option<i32>, was: &str) -> Edited {
         match code {
             Some(0) => self.read(was),
-            Some(n) if n <= 128 => Edited::Failed(format!("the editor exited {n}")),
+            Some(n) if n <= 128 => self.died(&format!("the editor exited {n}"), was),
             _ => self.died("the editor was killed", was),
         }
     }

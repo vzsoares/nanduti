@@ -160,9 +160,10 @@ fn discard_input() {
 
 /// Modes a child that was killed may leave on: motion and focus reports, paste
 /// brackets, application keys, a scroll region, colours, the cursor's shape,
-/// key protocols.
+/// key protocols. The scroll region resets inside a cursor save, as it homes the
+/// cursor and the shell goes on from there after a quit.
 const CHILD_LEFT: &str =
-    "\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[r\x1b[0m\x1b[0 q\x1b[<u\x1b[>4;0m";
+    "\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b7\x1b[r\x1b8\x1b[0m\x1b[0 q\x1b[<u\x1b[>4;0m";
 /// How long late replies to a child's terminal queries are waited for.
 const REPLIES: Duration = Duration::from_millis(100);
 

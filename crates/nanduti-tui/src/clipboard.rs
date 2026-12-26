@@ -315,6 +315,17 @@ pub fn copy(s: &str) {
     if !cfg!(target_os = "macos") || remote() {
         return;
     }
+    let text = s.to_owned();
+    let (tx, done) = mpsc::channel();
+    thread::spawn(move || {
+        pbcopy(&text);
+        let _ = tx.send(());
+    });
+    // Waited for so that two copies land in order, but never for long.
+    let _ = done.recv_timeout(Duration::from_millis(500));
+}
+
+fn pbcopy(s: &str) {
     let child = Command::new("pbcopy")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

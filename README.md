@@ -195,9 +195,9 @@ no modes, files or editor.
   `ctrl+c` go from insert, visual or an unfinished command to normal mode. In
   normal mode esc leaves the field and `ctrl+c` quits the TUI; both ask for a
   second press when the text changed.
-- **Enter** sends or saves in every mode. The quick prompt has many lines:
-  `ctrl+j` or `alt+enter` starts a new one, and `ctrl+d` sends too. When the
-  daemon refuses, the field stays open with the reason above it.
+- **Enter** or `ctrl+d` sends or saves in every mode. The quick prompt has many
+  lines: `ctrl+j` or `alt+enter` starts a new one. When the daemon refuses, the
+  field stays open with the reason above it.
 - **Move:** `h j k l`, arrows, `w b e W B E`, `0 ^ $`, `H L` (as `^ $`),
   `gg G`, `f F t T ; ,`, `%`, with counts. `j` and `k` go by line.
 - **Change:** `d c y > <` with a motion or `iw aw iW aW ip ap`, quotes,
@@ -226,15 +226,15 @@ treats as one character:
 - The agent gets `[Attached: <path> (214 KB)]` on a line of its own. The copy is
   in `$NANDUTI_HOME/attach/`, mode 0600, and is removed after 14 days, or when
   the prompt is left without sending.
-- At most 10 MiB a file, 12 files and 25 MiB a message.
+- At most 10 MiB a file, 12 files and 25 MiB a message. The path of a folder,
+  or of a file past that, is pasted as text.
 
 **`ctrl+g`** opens the field's text in `$VISUAL`, else `$EDITOR`, else nvim: in
 a tmux popup, or in place of the TUI outside tmux. The file is `.md`, mode 0600,
 under `$NANDUTI_HOME/edit/`, and removed after. Long pastes are in it in full; a
 file stays its label. Saving brings the text back as one `u` and never sends it.
-An editor that exits non-zero (`:cq`) changes nothing. One that is killed
-changes nothing either, and what it had saved stays there as `kept-*.md` for 14
-days, named above the field.
+An editor that exits non-zero (`:cq`) or is killed changes nothing, and what it
+had saved by then stays there as `kept-*.md` for 14 days, named above the field.
 
 ## Moving from agent-manager
 

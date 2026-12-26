@@ -27,9 +27,9 @@ const EMPTY: &str = "nothing to paste: the clipboard has no image, file or text"
 const SSH: &str = "over ssh this reads the clipboard of the machine nanduti runs on: paste a path instead";
 /// The message cap of a daemon that does not say.
 const MAX_MESSAGE: usize = 64 * 1024;
-/// An enter this soon after one that sent a field is the same press: the list
-/// would attach on it.
-const ENTER_ECHO: Duration = Duration::from_millis(400);
+/// The key that sent a field, again this soon, is the same press: the list
+/// would attach on enter and delete on ctrl+d.
+const SEND_ECHO: Duration = Duration::from_millis(400);
 
 pub type ReadClipboard = Arc<dyn Fn(&Path, &Cancel) -> Result<Data, Error> + Send + Sync>;
 
@@ -141,10 +141,12 @@ fn read_into_temp(read: &ReadClipboard, cancel: &Cancel) -> Clip {
     Clip { dir, data }
 }
 
-fn sends(k: KeyEvent) -> bool {
+/// Whether `k` can send a field; in one of many `lines` some start a new line.
+fn sends(k: KeyEvent, lines: bool) -> bool {
     match k.code {
-        KeyCode::Enter => !k.modifiers.contains(KeyModifiers::ALT),
+        KeyCode::Enter => !lines || !k.modifiers.contains(KeyModifiers::ALT),
         KeyCode::Char('d' | 'm') => k.modifiers.contains(KeyModifiers::CONTROL),
+        KeyCode::Char('j') => !lines && k.modifiers.contains(KeyModifiers::CONTROL),
         _ => false,
     }
 }
@@ -229,7 +231,7 @@ impl App {
             return;
         }
         match f.text.key(k) {
-            Edit::Submit => self.submit_field(),
+            Edit::Submit => self.submit_field(k),
             Edit::Cancel => self.leave_field(),
             Edit::Clipboard => self.read_clipboard(Where::Terminal),
             Edit::Put(at) => self.read_clipboard(at),
@@ -247,6 +249,7 @@ impl App {
         if f.text.escape() {
             f.note.clear();
             f.armed = None;
+            self.after_edit();
         } else if f.changed() && f.armed != Some(Armed::Quit) {
             f.armed = Some(Armed::Quit);
             f.say("unsent text: ctrl+c again to quit");
@@ -308,18 +311,20 @@ impl App {
         }
     }
 
-    /// Existing files become chips, anything else goes in as it is.
+    /// Existing files become chips. Anything else goes in as it is, and so do
+    /// the paths of a folder or of a file that cannot be attached.
     fn put_text(&mut self, text: &str, at: Where) {
         let Some(f) = self.field() else { return };
         if !f.text.paste_copied(text, at) {
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
             let files = f.text.takes_files().then(|| pasted_paths(text, &home)).flatten();
-            match files {
-                Some(files) => self.put_files(&files, at),
-                None => {
-                    let multiline = matches!(f.purpose, Purpose::Quick(_));
-                    f.text.paste(&pasted_text(text, multiline), at);
-                }
+            let refused = files.map(|files| f.text.attach(&files, at));
+            if !matches!(refused, Some(Ok(()))) {
+                let multiline = matches!(f.purpose, Purpose::Quick(_));
+                f.text.paste(&pasted_text(text, multiline), at);
+            }
+            if let Some(Err(why)) = refused {
+                f.say(&format!("pasted as text: {why}"));
             }
         }
         self.after_edit();
@@ -403,7 +408,7 @@ impl App {
             // enter pressed before the paste was seen would send without it.
             let note = f.note.clone();
             match h {
-                Held::Key(k) if sends(k) => {
+                Held::Key(k) if sends(k, f.text.takes_files()) => {
                     if note.is_empty() {
                         f.say("pasted: enter again to send");
                     }
@@ -441,7 +446,7 @@ impl App {
         self.after_edit();
     }
 
-    fn submit_field(&mut self) {
+    fn submit_field(&mut self, k: KeyEvent) {
         let Some(f) = self.field() else { return };
         if f.read.is_some() {
             return f.say(READING_SEND);
@@ -465,7 +470,7 @@ impl App {
         if self.submit(purpose, text) {
             self.close_field();
             self.flash = self.flash.take().or(before);
-            self.sent = (!search).then(Instant::now);
+            self.sent = (!search).then(|| (k, Instant::now()));
             self.after_setting();
         } else {
             let why = self.flash.take().map_or_else(String::new, |(why, _)| why);
@@ -483,10 +488,11 @@ impl App {
         }
     }
 
-    /// Whether `k` repeats the enter that just sent a field.
-    pub(super) fn echoes_enter(&mut self, k: KeyEvent) -> bool {
-        let echo = k.code == KeyCode::Enter && self.sent.is_some_and(|t| t.elapsed() < ENTER_ECHO);
-        self.sent = echo.then(Instant::now);
+    /// Whether `k` repeats the key that just sent a field.
+    pub(super) fn echoes_send(&mut self, k: KeyEvent) -> bool {
+        let same = |s: KeyEvent| (s.code, s.modifiers) == (k.code, k.modifiers);
+        let echo = self.sent.is_some_and(|(s, t)| same(s) && t.elapsed() < SEND_ECHO);
+        self.sent = echo.then(|| (k, Instant::now()));
         echo
     }
 

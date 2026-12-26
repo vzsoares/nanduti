@@ -369,7 +369,7 @@ impl Env {
             ("FAKE_NVIM_REVIEW", "src.txt:2: use three".into()),
             ("FAKE_CLAUDE_LOG", self.log().display().to_string()),
         ];
-        let mut cmd = format!("{before}exec env -i");
+        let mut cmd = format!("{before}env -i");
         for (k, v) in &vars {
             cmd.push_str(&format!(" {k}='{v}'"));
         }
@@ -4409,7 +4409,11 @@ exit 0
 "#,
     )
     .expect("script");
-    e.start_tui_with("", &format!("sh {}", script.display()));
+    // What the shell had on screen, and where it goes on after the TUI.
+    e.start_tui_with(
+        "seq 101 112; trap 'echo back; sleep 60' EXIT; ",
+        &format!("sh {}", script.display()),
+    );
     let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
     let keys = |k: &[&str]| {
         let mut a = vec!["send-keys", "-t", "tui"];
@@ -4476,4 +4480,6 @@ exit 0
         screen(),
         log()
     );
+    keys(&["q"]);
+    shows("111\n112\nback");
 }

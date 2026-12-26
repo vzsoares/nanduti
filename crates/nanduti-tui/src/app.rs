@@ -179,8 +179,8 @@ pub struct App {
     /// The system clipboard; replaced in tests.
     clip: field::ReadClipboard,
     copy: Box<dyn FnMut(&str)>,
-    /// When enter last sent a field.
-    sent: Option<Instant>,
+    /// The key that last sent a field, and when.
+    sent: Option<(KeyEvent, Instant)>,
     /// Rows the help popup showed last frame.
     pub help_rows: std::cell::Cell<usize>,
 }
@@ -470,7 +470,7 @@ impl App {
 
     /// A key in any mode; digits before j/k/arrows build a vim-style count.
     pub fn key(&mut self, k: KeyEvent) {
-        if self.echoes_enter(k) {
+        if self.echoes_send(k) {
             return;
         }
         let rows_mode = matches!(

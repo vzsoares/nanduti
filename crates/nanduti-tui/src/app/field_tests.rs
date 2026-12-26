@@ -289,7 +289,12 @@ fn the_enter_that_sent_a_prompt_does_not_attach() {
     assert_eq!(r.sent(), ["hi"]);
     assert!(r.app.pending.is_none());
     r.press("k\n");
-    assert!(r.app.pending.is_some(), "after another key enter is the list's");
+    assert!(r.app.pending.take().is_some(), "after another key enter is the list's");
+    r.press(" hi");
+    r.ctrl('d');
+    r.ctrl('d');
+    assert_eq!(r.sent(), ["hi", "hi"]);
+    assert!(matches!(r.app.mode, Mode::List), "the list deletes on d");
 }
 
 #[test]
@@ -319,6 +324,28 @@ fn a_dragged_file_and_a_long_paste_are_chips_and_arrive_whole() {
     assert_eq!(r.copies(), 2);
     r.press("\x1b\x1b\x1b");
     assert_eq!(r.copies(), 1, "a prompt that was left takes its copies along");
+}
+
+#[test]
+fn a_path_that_cannot_be_attached_is_pasted_as_text() {
+    let mut r = rig();
+    let dir = r.dir.join("repo");
+    fs::create_dir(&dir).unwrap();
+    let big = r.file("big.log", 0);
+    fs::File::options()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(11 << 20)
+        .unwrap();
+    for path in [dir.display().to_string(), big] {
+        r.press(" at ");
+        r.app.paste(&path);
+        assert_eq!(r.text(), format!("at {path}"));
+        assert!(r.note().starts_with("pasted as text: "), "{}", r.note());
+        r.press("\x1b\x1b\x1b");
+    }
+    assert_eq!(r.copies(), 0);
 }
 
 #[test]
@@ -388,6 +415,26 @@ fn ctrl_v_puts_a_clipboard_image_in_and_enter_waits_for_it() {
 }
 
 #[test]
+fn ctrl_j_waits_for_the_clipboard_where_it_would_send() {
+    let mut r = rig();
+    r.app.clip = Arc::new(|_, _| {
+        Ok(Data {
+            text: "PASTED".into(),
+            ..Data::default()
+        })
+    });
+    r.press("r\x1b");
+    r.ctrl('v');
+    r.ctrl('j');
+    r.read_done();
+    assert_eq!(
+        r.field(),
+        Some(("onePASTED".into(), "pasted: enter again to send".into()))
+    );
+    assert!(r.calls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn an_empty_or_failed_clipboard_says_so() {
     let mut r = rig();
     r.press(" hi");
@@ -440,7 +487,12 @@ fn the_search_follows_undo_and_the_editor() {
     let mut r = rig();
     r.press("/one\x1b");
     assert_eq!(r.app.search, "one");
-    r.press("u");
+    r.press("3ix");
+    r.ctrl('c');
+    assert_eq!(r.text().matches('x').count(), 3);
+    let text = r.text();
+    assert_eq!(r.app.search, text, "ctrl+c ends a counted insert too");
+    r.press("uu");
     assert_eq!(r.app.search, "");
     r.app.edited(Edited::Saved("on\n".into()));
     assert_eq!(r.app.search, "on");
@@ -479,17 +531,24 @@ fn ctrl_g_round_trips_chips_and_accents_and_never_submits() {
     r.press("\x1bu");
     assert_eq!(r.text(), before, "one undo");
 
-    edit_with(&mut r, "echo lost >\"$1\"; exit 1");
+    edit_with(&mut r, "exit 1");
     assert_eq!(
         r.field(),
         Some((before.clone(), "the editor exited 1: text unchanged".into()))
+    );
+    // As nvim ends on SIGTERM.
+    edit_with(&mut r, "echo saved >\"$1\"; exit 1");
+    assert_eq!(r.text(), before);
+    assert!(
+        r.note()
+            .starts_with("the editor exited 1: text unchanged; your save is in ")
     );
     edit_with(&mut r, "echo saved >\"$1\"; kill -9 $$");
     assert_eq!(r.text(), before);
     let kept = r.note().rsplit('/').next().unwrap().to_owned();
     let dir = edit_dir(&r.app.paths);
     assert_eq!(fs::read_to_string(dir.join(kept)).unwrap(), "saved\n");
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "only the kept save stays");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "only the kept saves stay");
     edit_with(&mut r, ": >\"$1\"");
     assert_eq!(r.text(), "");
     r.press("u\n");
