@@ -54,6 +54,8 @@ enum Armed {
 pub struct Field {
     pub purpose: Purpose,
     pub text: TextBox,
+    /// The session or group it is about, as named when it opened.
+    pub target: String,
     /// The text it opened with.
     was: String,
     note: String,
@@ -181,6 +183,7 @@ impl App {
         let text = TextBox::new(text, attach_root(&self.paths), regs, line);
         self.mode = Mode::Input(Box::new(Field {
             was: text.raw().to_owned(),
+            target: self.target(&purpose),
             purpose,
             text,
             note: String::new(),
@@ -512,7 +515,7 @@ impl App {
     }
 
     /// The session or group a field is about.
-    pub fn target(&self, purpose: &Purpose) -> String {
+    pub(super) fn target(&self, purpose: &Purpose) -> String {
         match purpose {
             Purpose::Rename(id) | Purpose::Move(id) | Purpose::Quick(id) | Purpose::Fork(id) => {
                 self.snap.session(id).map_or_else(|| id.clone(), |s| s.name.clone())

@@ -52,9 +52,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("q", "quit"),
     ("in a text field", ""),
     ("enter", "send or save, in every mode"),
-    ("ctrl+j alt+enter", "a new line in the quick prompt"),
+    ("ctrl+j", "a new line in the quick prompt (or alt+enter)"),
     ("esc", "normal mode, vim's keys · again: leave the field"),
-    ("i a v V u ctrl+r", "insert · select · undo, redo"),
+    ("i a v u ctrl+r", "insert · select · undo, redo"),
     ("ctrl+v", "paste; the quick prompt takes images and files"),
     ("space y  \"+p", "copy to, put from the system clipboard"),
     ("ctrl+g", "the text in $VISUAL or $EDITOR"),
@@ -597,16 +597,30 @@ fn mode_name(mode: Vim) -> &'static str {
     }
 }
 
-/// The keys the last row of a field names.
-fn field_hint(purpose: &Purpose, mode: Vim) -> String {
-    let quick = matches!(purpose, Purpose::Quick(_));
-    let verb = purpose.verb();
-    match mode {
-        Vim::Insert if quick => format!("enter {verb} · ctrl+j new line · ctrl+v paste · ctrl+g editor · esc normal"),
-        Vim::Insert => format!("enter {verb} · ctrl+v paste · ctrl+g editor · esc normal"),
-        Vim::Normal => format!("enter {verb} · i insert · v select · ctrl+g editor · esc leave"),
-        Vim::Visual | Vim::VisualLine => format!("y copy · d cut · enter {verb} · esc normal"),
+/// The keys the last row of a field names, as many as fit in `width`.
+fn field_hint(purpose: &Purpose, mode: Vim, width: usize) -> String {
+    let enter = format!("enter {}", purpose.verb());
+    let keys: &[&str] = match mode {
+        Vim::Insert if matches!(purpose, Purpose::Quick(_)) => {
+            &[&enter, "esc normal", "ctrl+j new line", "ctrl+v paste", "ctrl+g editor"]
+        }
+        Vim::Insert => &[&enter, "esc normal", "ctrl+v paste", "ctrl+g editor"],
+        Vim::Normal => &[&enter, "esc leave", "i insert", "v select", "ctrl+g editor"],
+        Vim::Visual | Vim::VisualLine => &["y copy", "d cut", "esc normal", &enter],
+    };
+    let mut out = String::new();
+    for key in keys {
+        let more = if out.is_empty() {
+            (*key).to_owned()
+        } else {
+            format!("{out} · {key}")
+        };
+        if Span::raw(&*more).width() > width {
+            break;
+        }
+        out = more;
     }
+    out
 }
 
 const FIELD_ROWS: usize = 12;
@@ -615,7 +629,7 @@ const NOTE_ROWS: usize = 4;
 /// An open field, over the bottom rows of the screen: a rule naming what it is
 /// about, why a key did nothing, the text, and the mode with its keys. A plain
 /// field is the footer row alone.
-fn draw_field(f: &mut Frame, app: &App, field: &Field, area: Rect) {
+fn draw_field(f: &mut Frame, field: &Field, area: Rect) {
     let name = match &field.purpose {
         Purpose::Setting(key) => key.as_str(),
         p => p.label(),
@@ -637,7 +651,7 @@ fn draw_field(f: &mut Frame, app: &App, field: &Field, area: Rect) {
         // A label that leaves the text too little room gets its own row.
         let above = width < label.width() + 20;
         let indent = if above { 1 } else { label.width() };
-        let target = app.target(&field.purpose);
+        let target = &field.target;
         let title = if target.is_empty() {
             String::new()
         } else {
@@ -667,10 +681,10 @@ fn draw_field(f: &mut Frame, app: &App, field: &Field, area: Rect) {
             rows.push(line);
         }
         let state = format!(" {} {}", mode_name(mode), field.text.pending());
-        rows.push(Line::from(vec![
-            Span::raw(format!("{} ", state.trim_end())),
-            Span::styled(format!(" {}", field_hint(&field.purpose, mode)), dim),
-        ]));
+        let state = format!("{}  ", state.trim_end());
+        let room = width.saturating_sub(Span::raw(&*state).width());
+        let hint = field_hint(&field.purpose, mode, room);
+        rows.push(Line::from(vec![Span::raw(state), Span::styled(hint, dim)]));
     } else {
         rows.extend(notes);
         let mut line = field.text.view_line(width.saturating_sub(label.width()));
@@ -691,7 +705,7 @@ fn draw_field(f: &mut Frame, app: &App, field: &Field, area: Rect) {
 fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
     match &app.mode {
         Mode::List => {}
-        Mode::Input(field) => draw_field(f, app, field, f.area()),
+        Mode::Input(field) => draw_field(f, field, f.area()),
         Mode::Confirm { prompt, .. } => {
             f.render_widget(Clear, foot);
             f.render_widget(
@@ -888,7 +902,7 @@ mod tests {
         let rows = screen(&app, 100, 20);
         assert_eq!(rows[18], " new group path: some words to wrap ending in last");
         assert!(
-            rows[19].starts_with(" -- INSERT --  enter create · ctrl+v paste"),
+            rows[19].starts_with(" -- INSERT --  enter create · esc normal · ctrl+v paste"),
             "{}",
             rows[19]
         );
@@ -902,6 +916,26 @@ mod tests {
             let text = &rows[usize::from(h) - 2];
             assert!(w < 12 || text.ends_with("last"), "{w}x{h} {rows:?}");
         }
+    }
+
+    #[test]
+    fn the_hint_names_whole_keys_and_the_way_out_first() {
+        let quick = Purpose::Quick("s".into());
+        for (width, want) in [
+            (
+                80,
+                "enter send · esc normal · ctrl+j new line · ctrl+v paste · ctrl+g editor",
+            ),
+            (65, "enter send · esc normal · ctrl+j new line · ctrl+v paste"),
+            (35, "enter send · esc normal"),
+            (5, ""),
+        ] {
+            assert_eq!(field_hint(&quick, Vim::Insert, width), want);
+        }
+        assert!(
+            HELP.iter().all(|(k, _)| k.chars().count() < 16),
+            "a key runs into its text"
+        );
     }
 
     #[test]

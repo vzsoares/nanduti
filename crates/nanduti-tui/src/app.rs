@@ -892,7 +892,15 @@ impl App {
                 }
                 set
             }
-            Purpose::Move(id) => self.act("move", json!({ "session_id": id, "group": text })).is_some(),
+            Purpose::Move(id) => {
+                let name = self.target(&Purpose::Move(id.clone()));
+                let moved = self.act("move", json!({ "session_id": id, "group": text })).is_some();
+                if moved {
+                    let group = if text.is_empty() { "the root group" } else { &text };
+                    self.say(format!("moved {name} to {group}"));
+                }
+                moved
+            }
             Purpose::Quick(id) => text.is_empty() || self.act("tui.type", json!({ "id": id, "text": text })).is_some(),
             Purpose::Fork(id) => {
                 let Some(src) = self.snap.session(&id).cloned() else {
@@ -1129,14 +1137,15 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        if let Some(v) = self.act("settings.list", json!({})) {
-            let rows = v["json"].as_array().cloned().unwrap_or_default();
-            let sel = match &self.mode {
-                Mode::Settings { sel, .. } => (*sel).min(rows.len().saturating_sub(1)),
-                _ => 0,
-            };
-            self.mode = Mode::Settings { rows, sel };
-        }
+        let rows = match self.call("settings.list", json!({})) {
+            Ok(v) => v["json"].as_array().cloned().unwrap_or_default(),
+            Err(e) => return self.say(e),
+        };
+        let sel = match &self.mode {
+            Mode::Settings { sel, .. } => (*sel).min(rows.len().saturating_sub(1)),
+            _ => 0,
+        };
+        self.mode = Mode::Settings { rows, sel };
     }
 
     fn in_group<'a>(&'a self, group: &'a str) -> impl Iterator<Item = &'a Session> {
