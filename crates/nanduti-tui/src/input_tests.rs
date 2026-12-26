@@ -1,10 +1,24 @@
 use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+/// A test's folders, removed as its thread ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Vec<Scratch>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("nanduti-in-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     assert!(fs::create_dir_all(&d).is_ok());
+    SCRATCH.with_borrow_mut(|s| s.push(Scratch(d.clone())));
     d.canonicalize().unwrap_or(d)
 }
 
