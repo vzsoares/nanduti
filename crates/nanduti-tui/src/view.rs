@@ -560,13 +560,35 @@ fn picker(f: &mut Frame, area: Rect, title: &str, lines: Vec<ListItem>, sel: usi
     );
 }
 
+/// The end of `buf` that fits `width` columns, newlines shown as `⏎`.
+fn input_tail(buf: &str, width: usize) -> String {
+    let mut used = 0;
+    let mut tail: Vec<char> = buf
+        .chars()
+        .rev()
+        .map(|c| match c {
+            '\n' => '⏎',
+            '\t' => ' ',
+            c => c,
+        })
+        .take_while(|c| {
+            used += Span::raw(c.to_string()).width();
+            used <= width
+        })
+        .collect();
+    tail.reverse();
+    tail.into_iter().collect()
+}
+
 fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
     match &app.mode {
         Mode::List => {}
         Mode::Input { purpose, buf } => {
+            let label = Span::styled(format!(" {}: ", purpose.label()), Style::default().fg(Color::Blue));
+            let room = usize::from(foot.width).saturating_sub(label.width() + 1);
             let line = Line::from(vec![
-                Span::styled(format!(" {}: ", purpose.label()), Style::default().fg(Color::Blue)),
-                Span::raw(buf.clone()),
+                label,
+                Span::raw(input_tail(buf, room)),
                 Span::styled("█", Style::default().fg(Color::Gray)),
             ]);
             f.render_widget(Clear, foot);

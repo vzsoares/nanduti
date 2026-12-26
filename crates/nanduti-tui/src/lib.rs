@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use nanduti_core::paths::Paths;
 use nanduti_core::rpc::{Caller, Client};
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
+use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 
@@ -122,11 +123,36 @@ fn set_mouse(on: bool) {
     let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
 }
 
+/// Without bracketed paste a paste arrives as keys: its newlines submit and the rest runs as commands.
+fn set_paste(on: bool) {
+    let mut out = std::io::stdout();
+    let _ = if on {
+        execute!(out, EnableBracketedPaste)
+    } else {
+        execute!(out, DisableBracketedPaste)
+    };
+}
+
+const INPUT_QUIET: Duration = Duration::from_millis(50);
+const INPUT_DISCARD_MAX: Duration = Duration::from_secs(1);
+
+/// Drops input until the terminal is quiet. What arrived while bracketed paste was off reads as
+/// keys, and a half-read paste must end before a child takes the tty.
+fn discard_input() {
+    let start = Instant::now();
+    while start.elapsed() < INPUT_DISCARD_MAX && matches!(event::poll(INPUT_QUIET), Ok(true)) {
+        if event::read().is_err() {
+            return;
+        }
+    }
+}
+
 /// Apply every queued terminal event, so a key repeat burst draws once.
 fn keys(app: &mut App, area: Rect) -> Result<(), String> {
     loop {
         match event::read() {
             Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => app.key(k),
+            Ok(Event::Paste(text)) => app.paste(&text),
             Ok(Event::Mouse(m)) => {
                 app.mouse_event(m, area);
             }
@@ -160,8 +186,12 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         set_mouse(false);
+        set_paste(false);
         hook(info);
     }));
+    // Only in raw mode: a cooked tty cuts a long line, end marker and all.
+    set_paste(true);
+    discard_input();
     let mut mouse_on = app.mouse;
     set_mouse(mouse_on);
     let mut area = Rect::default();
@@ -225,12 +255,17 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         if let Some(ext) = app.pending.take() {
             let popup = matches!(ext, External::Script { .. }) && inside_tmux();
             if !popup {
+                discard_input();
                 set_mouse(false);
+                set_paste(false);
                 ratatui::restore();
             }
             let r = external(&ext, paths);
             if !popup {
                 term = ratatui::init();
+                // The child, a tmux client above all, leaves it off.
+                set_paste(true);
+                discard_input();
                 let _ = term.clear();
                 set_mouse(mouse_on);
             }
@@ -253,6 +288,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         }
     };
     set_mouse(false);
+    set_paste(false);
     ratatui::restore();
     res
 }

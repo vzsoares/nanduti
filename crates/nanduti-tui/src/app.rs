@@ -426,6 +426,25 @@ impl App {
         }
     }
 
+    /// Pasted text goes into the input being typed; every other mode drops it, so it is never a key.
+    pub fn paste(&mut self, text: &str) {
+        self.count = 0;
+        let Mode::Input { purpose, buf } = &mut self.mode else {
+            return;
+        };
+        buf.push_str(&pasted_text(text, matches!(purpose, Purpose::Quick(_))));
+        if matches!(purpose, Purpose::Search) {
+            let search = buf.clone();
+            self.search_for(search);
+        }
+    }
+
+    fn search_for(&mut self, text: String) {
+        self.search = text;
+        self.sel = 0;
+        self.rebuild();
+    }
+
     /// A key in any mode; digits before j/k/arrows build a vim-style count.
     pub fn key(&mut self, k: KeyEvent) {
         let rows_mode = matches!(
@@ -845,9 +864,7 @@ impl App {
             _ => {}
         }
         if matches!(purpose, Purpose::Search) {
-            self.search.clone_from(&buf);
-            self.sel = 0;
-            self.rebuild();
+            self.search_for(buf.clone());
         }
         Mode::Input { purpose, buf }
     }
@@ -1704,9 +1721,30 @@ fn excerpt(repo: &str, file: &str, line: i64) -> String {
         .unwrap_or_default()
 }
 
+/// Terminals send a paste's newlines as CR. Only a `multiline` input keeps them.
+fn pasted_text(text: &str, multiline: bool) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = if multiline {
+        text.as_str()
+    } else {
+        text.trim_matches('\n')
+    };
+    text.chars()
+        .map(|c| if !multiline && matches!(c, '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_keeps_newlines_only_in_a_multiline_input() {
+        let text = "\r\none\ttwo\r\nthree\x1b\r";
+        assert_eq!(pasted_text(text, true), "\none\ttwo\nthree\n");
+        assert_eq!(pasted_text(text, false), "one two three");
+    }
 
     #[test]
     fn monitor_samples_only_while_open() {

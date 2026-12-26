@@ -349,6 +349,11 @@ impl Env {
 
     /// Runs the TUI in a 160x40 tmux session `tui` on the test server.
     fn start_tui(&self) {
+        self.start_tui_after("");
+    }
+
+    /// `before` is shell text the pane runs ahead of the TUI.
+    fn start_tui_after(&self, before: &str) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
         let vars = [
@@ -364,7 +369,7 @@ impl Env {
             ("FAKE_NVIM_REVIEW", "src.txt:2: use three".into()),
             ("FAKE_CLAUDE_LOG", self.log().display().to_string()),
         ];
-        let mut cmd = String::from("exec env -i");
+        let mut cmd = format!("{before}exec env -i");
         for (k, v) in &vars {
             cmd.push_str(&format!(" {k}='{v}'"));
         }
@@ -4276,4 +4281,103 @@ fn a_restart_finishes_a_return_it_cut_off() {
             .filter_map(Value::as_str)
             .any(|t| t.contains("Your messages came back") && t.contains("> queued before the stop"))
     }));
+}
+
+#[test]
+fn tui_takes_a_paste_as_text_and_never_as_keys() {
+    let e = Env::new();
+    let beta = e.spawn("beta", "");
+    // Held back so that the first paste lands before the TUI is up.
+    e.start_tui_after("sleep 1; ");
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    let keys = |k: &[&str]| {
+        let mut a = vec!["send-keys", "-t", "tui"];
+        a.extend_from_slice(k);
+        e.tmux(&a);
+    };
+    // Brackets only if the pane asked for them, newlines as CR: what a terminal does.
+    let paste = |text: &str| {
+        e.tmux(&["set-buffer", "-b", "clip", "--", text]);
+        let o = e.tmux(&["paste-buffer", "-p", "-d", "-b", "clip", "-t", "tui"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let shows = |want: &str| {
+        assert!(
+            e.until(Duration::from_secs(10), || screen().contains(want)),
+            "no {want:?} on screen\n{}",
+            screen()
+        );
+    };
+    let bracketed = || {
+        e.until(Duration::from_secs(10), || {
+            e.tmux(&["display-message", "-p", "-t", "tui", "#{bracket_paste_flag}"])
+                .stdout
+                .starts_with(b"1")
+        })
+    };
+    let log = || std::fs::read_to_string(e.log()).unwrap_or_default();
+    // Unbracketed, this is `x` then `y`: kill. The `?` proves the list was reading.
+    paste("x\ny\n");
+    // The only row, so no `select`: its late focus event would close the prompt.
+    shows("beta");
+    assert!(bracketed(), "{}", screen());
+    keys(&["?"]);
+    shows("fork the conversation");
+    keys(&["Escape"]);
+    assert!(e.until(Duration::from_secs(5), || !screen().contains("fork the conversation")));
+    assert!(!screen().contains("(y/n)"), "{}", screen());
+    assert!(e.tmux(&["has-session", "-t", &format!("am_{beta}")]).status.success());
+
+    keys(&["Space"]);
+    shows("prompt: ");
+    paste("first line\nq second line");
+    shows("prompt: first line⏎q second line");
+    assert!(!log().contains("first line"), "submitted by the paste: {}", log());
+    keys(&["Enter"]);
+    assert!(
+        e.until(Duration::from_secs(10), || log()
+            .contains(r#""first line\nq second line""#)),
+        "{}",
+        log()
+    );
+
+    // In the list every one of these is a command; the `?` after proves they were read.
+    paste("q\nx\nd\ny");
+    keys(&["?"]);
+    shows("fork the conversation");
+    keys(&["Escape"]);
+    assert!(e.until(Duration::from_secs(5), || !screen().contains("fork the conversation")));
+    assert!(!screen().contains("(y/n)"), "{}", screen());
+
+    keys(&["x"]);
+    shows("kill beta? (y/n)");
+    paste("y");
+    keys(&["n"]);
+    assert!(e.until(Duration::from_secs(5), || !screen().contains("(y/n)")));
+    assert!(e.tmux(&["has-session", "-t", &format!("am_{beta}")]).status.success());
+
+    keys(&["r"]);
+    shows("rename to: beta");
+    keys(&["C-u"]);
+    paste("two words\nand more\n");
+    shows("rename to: two words and more");
+    keys(&["Escape"]);
+    assert!(e.until(Duration::from_secs(5), || !screen().contains("rename to")));
+
+    // Attaching releases the terminal, and the tmux client switches the mode off as it leaves.
+    keys(&["Enter"]);
+    let client = || e.tmux(&["list-clients", "-t", &format!("am_{beta}")]).stdout;
+    assert!(
+        e.until(Duration::from_secs(10), || !client().is_empty()),
+        "{}",
+        screen()
+    );
+    keys(&["C-q"]);
+    assert!(e.until(Duration::from_secs(10), || client().is_empty()), "{}", screen());
+    shows("nanduti");
+    assert!(bracketed(), "off after attach\n{}", screen());
+    keys(&["Space"]);
+    shows("prompt: ");
+    paste("third\nfourth");
+    shows("prompt: third⏎fourth");
 }
