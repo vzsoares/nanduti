@@ -1,24 +1,34 @@
 //! The terminal UI: a thin client of the daemon, redrawn on pushed events.
 
 mod app;
+mod attach;
+mod clipboard;
+mod editor;
+mod input;
 mod model;
 mod monitor;
+mod textbox;
 mod view;
 
 use std::io::Write;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nanduti_core::paths::Paths;
 use nanduti_core::rpc::{Caller, Client};
+use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
+use rustix::termios::{self, OptionalActions, QueueSelector};
 use serde_json::{Value, json};
+use signal_hook::consts::{SIGINT, SIGQUIT};
 
-use app::{App, External};
+use app::{App, External, attach_root, edit_dir};
 
 /// Forwards daemon events, reconnecting when the daemon restarts.
 fn subscribe(paths: Paths, tx: Sender<Value>) {
@@ -77,6 +87,7 @@ fn external(ext: &External, paths: &Paths) -> Result<(), String> {
             };
             st.map_err(|e| format!("run the editor: {e}"))?;
         }
+        External::Edit { .. } => {}
     }
     Ok(())
 }
@@ -147,6 +158,68 @@ fn discard_input() {
     }
 }
 
+/// Modes a child that was killed may leave on: motion and focus reports, paste
+/// brackets, application keys, a scroll region, colours, the cursor's shape,
+/// key protocols.
+const CHILD_LEFT: &str =
+    "\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[r\x1b[0m\x1b[0 q\x1b[<u\x1b[>4;0m";
+/// How long late replies to a child's terminal queries are waited for.
+const REPLIES: Duration = Duration::from_millis(100);
+
+/// SIGINT and SIGQUIT end the TUI except while this is false: a child shares
+/// the terminal, and its ctrl+c must not take the TUI and its text along.
+fn signals() -> Arc<AtomicBool> {
+    static ENDS: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    Arc::clone(ENDS.get_or_init(|| {
+        let ends = Arc::new(AtomicBool::new(true));
+        for signal in [SIGINT, SIGQUIT] {
+            let _ = signal_hook::flag::register_conditional_default(signal, Arc::clone(&ends));
+        }
+        ends
+    }))
+}
+
+/// Runs `child` with the terminal as the shell left it, then takes it back
+/// however the child ended.
+fn suspended<T>(term: &mut DefaultTerminal, mouse: bool, child: impl FnOnce() -> T) -> T {
+    let ends = signals();
+    discard_input();
+    ends.store(false, Ordering::SeqCst);
+    set_mouse(false);
+    set_paste(false);
+    let _ = term.show_cursor();
+    ratatui::restore();
+    // A child that dies in raw mode leaves it on, and raw mode would then save
+    // that as the mode to go back to.
+    let cooked = termios::tcgetattr(std::io::stdin()).ok();
+    let out = child();
+    print!("{CHILD_LEFT}");
+    if let Some(mode) = &cooked {
+        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Now, mode);
+    }
+    *term = ratatui::init();
+    // What arrived in cooked mode wakes no poll until the next key.
+    thread::sleep(REPLIES);
+    let _ = termios::tcflush(std::io::stdin(), QueueSelector::IFlush);
+    // The child, a tmux client above all, leaves it off.
+    set_paste(true);
+    discard_input();
+    let _ = term.clear();
+    set_mouse(mouse);
+    ends.store(true, Ordering::SeqCst);
+    out
+}
+
+/// ctrl+g: the field's text in the editor. Nothing typed meanwhile is a key here.
+fn edit(app: &mut App, term: &mut DefaultTerminal, mouse: bool, text: &str) {
+    let dir = edit_dir(&app.paths);
+    let mut run = |cmd: &mut Command| -> std::io::Result<ExitStatus> { suspended(term, mouse, || cmd.status()) };
+    let popup = editor::popup_client();
+    let done = editor::edit(text, &dir, &editor::command(), popup.as_deref(), &mut run);
+    discard_input();
+    app.edited(done);
+}
+
 /// Apply every queued terminal event, so a key repeat burst draws once.
 fn keys(app: &mut App, area: Rect) -> Result<(), String> {
     loop {
@@ -172,6 +245,8 @@ fn preview_changed(app: &mut App, force: bool) -> bool {
 }
 
 pub fn run(paths: &Paths) -> Result<(), String> {
+    attach::prune_drafts(&attach_root(paths), SystemTime::now());
+    editor::prune(&edit_dir(paths), SystemTime::now());
     let mut app = App::new(paths.clone());
     app.refresh();
     app.refresh_stats();
@@ -232,6 +307,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             Err(e) => break Err(format!("poll the terminal: {e}")),
         }
         dirty = drain(&rx, &mut app) || dirty;
+        dirty = app.poll_clipboard() || dirty;
         dirty = stale_at.is_some_and(|t| Instant::now() >= t) || dirty;
         if stats_at.elapsed() >= STATS_EVERY {
             stats_at = Instant::now();
@@ -253,27 +329,22 @@ pub fn run(paths: &Paths) -> Result<(), String> {
             }
         }
         if let Some(ext) = app.pending.take() {
-            let popup = matches!(ext, External::Script { .. }) && inside_tmux();
-            if !popup {
-                discard_input();
-                set_mouse(false);
-                set_paste(false);
-                ratatui::restore();
-            }
-            let r = external(&ext, paths);
-            if !popup {
-                term = ratatui::init();
-                // The child, a tmux client above all, leaves it off.
-                set_paste(true);
-                discard_input();
-                let _ = term.clear();
-                set_mouse(mouse_on);
-            }
-            if let Err(e) = r {
-                app.say(e);
-            }
-            if let External::Script { after, .. } = ext {
-                app.after(after);
+            match ext {
+                External::Edit { text } => edit(&mut app, &mut term, mouse_on, &text),
+                ext => {
+                    let popup = matches!(ext, External::Script { .. }) && inside_tmux();
+                    let r = if popup {
+                        external(&ext, paths)
+                    } else {
+                        suspended(&mut term, mouse_on, || external(&ext, paths))
+                    };
+                    if let Err(e) = r {
+                        app.say(e);
+                    }
+                    if let External::Script { after, .. } = ext {
+                        app.after(after);
+                    }
+                }
             }
             app.refresh();
             app.refresh_preview(true);

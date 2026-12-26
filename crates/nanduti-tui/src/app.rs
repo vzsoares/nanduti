@@ -1,8 +1,10 @@
 //! TUI state, keys and the daemon calls they make.
 
+mod field;
+
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nanduti_core::paths::Paths;
@@ -11,8 +13,12 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 
+pub use field::{Field, attach_root, edit_dir};
+
+use crate::clipboard;
 use crate::model::{self, Filter, Row, Session, Snapshot};
 use crate::monitor::{self as mon, Monitor};
+use crate::textbox::SharedRegisters;
 use crate::view;
 
 /// What a line of typed input is for.
@@ -44,6 +50,20 @@ impl Purpose {
             Purpose::Setting(_) => "value",
         }
     }
+
+    /// What enter does.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Purpose::Search => "keep",
+            Purpose::Rename(_) | Purpose::RenameGroup(_) => "rename",
+            Purpose::NewGroup => "create",
+            Purpose::Move(_) => "move",
+            Purpose::Quick(_) => "send",
+            Purpose::NewSession { .. } => "go on",
+            Purpose::Fork(_) => "fork",
+            Purpose::GroupTool(_) | Purpose::Setting(_) => "save",
+        }
+    }
 }
 
 /// An action that asks `y` before it runs.
@@ -58,13 +78,12 @@ pub enum Confirm {
     DeleteArchived(String),
 }
 
-#[derive(Clone, Debug)]
 pub enum Mode {
     List,
-    Input { purpose: Purpose, buf: String },
+    Input(Box<Field>),
     Confirm { what: Confirm, prompt: String },
     Copy,
-    Help,
+    Help { top: usize },
     Settings { rows: Vec<Value>, sel: usize },
     Messages { rows: Vec<Value>, sel: usize },
     Archived { rows: Vec<Session>, sel: usize, more: bool },
@@ -82,6 +101,10 @@ pub enum External {
         script: String,
         dir: PathBuf,
         after: After,
+    },
+    /// The open field's text in the user's editor.
+    Edit {
+        text: String,
     },
 }
 
@@ -151,6 +174,15 @@ pub struct App {
     fit_at: Option<Instant>,
     pub quit: bool,
     pub pending: Option<External>,
+    /// What the fields share when they take vim keys; `NANDUTI_VIM=0` turns that off.
+    vim: Option<SharedRegisters>,
+    /// The system clipboard; replaced in tests.
+    clip: field::ReadClipboard,
+    copy: Box<dyn FnMut(&str)>,
+    /// When enter last sent a field.
+    sent: Option<Instant>,
+    /// Rows the help popup showed last frame.
+    pub help_rows: std::cell::Cell<usize>,
 }
 
 const SPLIT_STEP: u16 = 50;
@@ -221,6 +253,13 @@ impl App {
             fit_at: None,
             quit: false,
             pending: None,
+            vim: std::env::var_os("NANDUTI_VIM")
+                .is_none_or(|v| v != "0")
+                .then(SharedRegisters::default),
+            clip: Arc::new(clipboard::read),
+            copy: Box::new(clipboard::copy),
+            sent: None,
+            help_rows: std::cell::Cell::new(0),
         }
     }
 
@@ -384,6 +423,9 @@ impl App {
         let id = s(ev, "id");
         if kind == "focus" {
             self.refresh();
+            if self.focus_waits(&id) {
+                return;
+            }
             if let Some(g) = self.snap.session(&id).map(|x| x.group.clone()) {
                 let mut path = g.as_str();
                 while !path.is_empty() {
@@ -426,27 +468,11 @@ impl App {
         }
     }
 
-    /// Pasted text goes into the input being typed; every other mode drops it, so it is never a key.
-    pub fn paste(&mut self, text: &str) {
-        self.count = 0;
-        let Mode::Input { purpose, buf } = &mut self.mode else {
-            return;
-        };
-        buf.push_str(&pasted_text(text, matches!(purpose, Purpose::Quick(_))));
-        if matches!(purpose, Purpose::Search) {
-            let search = buf.clone();
-            self.search_for(search);
-        }
-    }
-
-    fn search_for(&mut self, text: String) {
-        self.search = text;
-        self.sel = 0;
-        self.rebuild();
-    }
-
     /// A key in any mode; digits before j/k/arrows build a vim-style count.
     pub fn key(&mut self, k: KeyEvent) {
+        if self.echoes_enter(k) {
+            return;
+        }
         let rows_mode = matches!(
             self.mode,
             Mode::List | Mode::Settings { .. } | Mode::Messages { .. } | Mode::Archived { .. }
@@ -476,13 +502,16 @@ impl App {
 
     fn key_once(&mut self, k: KeyEvent) {
         self.end_drag();
+        if matches!(self.mode, Mode::Input(_)) {
+            return self.field_key(k);
+        }
         let mode = std::mem::replace(&mut self.mode, Mode::List);
         self.mode = match mode {
-            Mode::List => {
+            mode @ (Mode::List | Mode::Input(_)) => {
+                self.mode = mode;
                 self.list_key(k);
                 return;
             }
-            Mode::Input { purpose, buf } => self.input_key(k, purpose, buf),
             Mode::Confirm { what, prompt } => match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.confirmed(what);
@@ -495,8 +524,30 @@ impl App {
                 self.copy_key(k);
                 Mode::List
             }
-            Mode::Help => Mode::List,
-            Mode::Settings { rows, sel } => self.settings_key(k, rows, sel),
+            Mode::Help { top } => {
+                let last = view::HELP.len().saturating_sub(self.help_rows.get());
+                let page = self.help_rows.get().max(1);
+                match k.code {
+                    _ if last == 0 => Mode::List,
+                    KeyCode::Down | KeyCode::Char('j') => Mode::Help {
+                        top: (top + 1).min(last),
+                    },
+                    KeyCode::Up | KeyCode::Char('k') => Mode::Help {
+                        top: top.saturating_sub(1),
+                    },
+                    KeyCode::PageDown | KeyCode::Char(' ') => Mode::Help {
+                        top: (top + page).min(last),
+                    },
+                    KeyCode::PageUp => Mode::Help {
+                        top: top.saturating_sub(page),
+                    },
+                    _ => Mode::List,
+                }
+            }
+            Mode::Settings { rows, sel } => {
+                self.settings_key(k, rows, sel);
+                return;
+            }
             Mode::Messages { rows, sel } => match k.code {
                 KeyCode::Down | KeyCode::Char('j') => Mode::Messages {
                     sel: (sel + 1).min(rows.len().saturating_sub(1)),
@@ -574,10 +625,7 @@ impl App {
             }
             KeyCode::Char('n') => {
                 let directory = self.directory_for(&group, sel.as_ref());
-                self.mode = Mode::Input {
-                    purpose: Purpose::NewSession { group, directory },
-                    buf: String::new(),
-                };
+                self.open_field(Purpose::NewSession { group, directory }, "");
             }
             KeyCode::Char('T') => {
                 let directory = self.directory_for(&group, sel.as_ref());
@@ -598,10 +646,7 @@ impl App {
                 } else {
                     format!("{group}/")
                 };
-                self.mode = Mode::Input {
-                    purpose: Purpose::NewGroup,
-                    buf,
-                };
+                self.open_field(Purpose::NewGroup, &buf);
             }
             KeyCode::Char('G') => {
                 if let Some(Row::Group { path, .. }) = row {
@@ -612,27 +657,18 @@ impl App {
                         .find(|g| g.path == path)
                         .map(|g| g.tool.clone())
                         .unwrap_or_default();
-                    self.mode = Mode::Input {
-                        purpose: Purpose::GroupTool(path),
-                        buf: cur,
-                    };
+                    self.open_field(Purpose::GroupTool(path), &cur);
                 }
             }
             KeyCode::Char('C') => self.say("SSH connections are not part of nanduti"),
             KeyCode::Char('f') => {
                 if let Some(s) = sel {
-                    self.mode = Mode::Input {
-                        purpose: Purpose::Fork(s.id.clone()),
-                        buf: format!("{}-fork", s.name),
-                    };
+                    self.open_field(Purpose::Fork(s.id), &format!("{}-fork", s.name));
                 }
             }
             KeyCode::Char(' ') => {
                 if let Some(s) = sel {
-                    self.mode = Mode::Input {
-                        purpose: Purpose::Quick(s.id),
-                        buf: String::new(),
-                    };
+                    self.open_field(Purpose::Quick(s.id), "");
                 }
             }
             KeyCode::Char('y') => {
@@ -648,27 +684,18 @@ impl App {
             KeyCode::Char('r') => match row {
                 Some(Row::Group { path, .. }) => {
                     let leaf = path.rsplit('/').next().unwrap_or_default().to_string();
-                    self.mode = Mode::Input {
-                        purpose: Purpose::RenameGroup(path),
-                        buf: leaf,
-                    };
+                    self.open_field(Purpose::RenameGroup(path), &leaf);
                 }
                 Some(Row::Session { .. }) => {
                     if let Some(s) = sel {
-                        self.mode = Mode::Input {
-                            purpose: Purpose::Rename(s.id),
-                            buf: s.name,
-                        };
+                        self.open_field(Purpose::Rename(s.id), &s.name);
                     }
                 }
                 None => {}
             },
             KeyCode::Char('m') => {
                 if let Some(s) = sel {
-                    self.mode = Mode::Input {
-                        purpose: Purpose::Move(s.id),
-                        buf: s.group,
-                    };
+                    self.open_field(Purpose::Move(s.id), &s.group);
                 }
             }
             KeyCode::Char('o') => {
@@ -795,10 +822,8 @@ impl App {
                 None => {}
             },
             KeyCode::Char('/') => {
-                self.mode = Mode::Input {
-                    purpose: Purpose::Search,
-                    buf: self.search.clone(),
-                }
+                let search = self.search.clone();
+                self.open_field(Purpose::Search, &search);
             }
             KeyCode::Esc => {
                 if !self.search.is_empty() || self.filter != Filter::All {
@@ -833,7 +858,7 @@ impl App {
                     self.mode = Mode::Messages { rows, sel: 0 };
                 }
             }
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help { top: 0 },
             KeyCode::Char('u') => {
                 self.monitor = Monitor::default();
                 self.mode = Mode::Monitor;
@@ -843,49 +868,20 @@ impl App {
         self.preview_due = true;
     }
 
-    fn input_key(&mut self, k: KeyEvent, purpose: Purpose, mut buf: String) -> Mode {
-        match k.code {
-            KeyCode::Esc => {
-                if matches!(purpose, Purpose::Search) {
-                    self.search.clear();
-                    self.rebuild();
-                }
-                return Mode::List;
-            }
-            KeyCode::Enter => {
-                self.submit(purpose, buf.trim().to_string());
-                return std::mem::replace(&mut self.mode, Mode::List);
-            }
-            KeyCode::Backspace => {
-                buf.pop();
-            }
-            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
-            KeyCode::Char(c) => buf.push(c),
-            _ => {}
-        }
-        if matches!(purpose, Purpose::Search) {
-            self.search_for(buf.clone());
-        }
-        Mode::Input { purpose, buf }
-    }
-
-    fn submit(&mut self, purpose: Purpose, text: String) {
+    /// Sends a field's text; false when nothing went, which the flash line explains.
+    fn submit(&mut self, purpose: Purpose, text: String) -> bool {
         match purpose {
-            Purpose::Search => {}
-            Purpose::Rename(id) => {
-                self.act("tui.rename", json!({ "id": id, "name": text }));
-            }
-            Purpose::RenameGroup(path) => {
-                self.act("rename-group", json!({ "path": path, "name": text }));
-            }
-            Purpose::NewGroup => {
-                self.act("create-group", json!({ "path": text }));
-            }
+            Purpose::Search => true,
+            Purpose::Rename(id) => self.act("tui.rename", json!({ "id": id, "name": text })).is_some(),
+            Purpose::RenameGroup(path) => self
+                .act("rename-group", json!({ "path": path, "name": text }))
+                .is_some(),
+            Purpose::NewGroup => self.act("create-group", json!({ "path": text })).is_some(),
             Purpose::GroupTool(path) => {
-                if self
+                let set = self
                     .act("tui.group-set", json!({ "name": path, "field": "tool", "value": text }))
-                    .is_some()
-                {
+                    .is_some();
+                if set {
                     let msg = if text.is_empty() {
                         format!("cleared default tool for {path}")
                     } else {
@@ -894,33 +890,30 @@ impl App {
                     self.say(msg);
                     self.refresh();
                 }
+                set
             }
-            Purpose::Move(id) => {
-                self.act("move", json!({ "session_id": id, "group": text }));
-            }
-            Purpose::Quick(id) => {
-                if !text.is_empty() {
-                    self.act("tui.type", json!({ "id": id, "text": text }));
-                }
-            }
+            Purpose::Move(id) => self.act("move", json!({ "session_id": id, "group": text })).is_some(),
+            Purpose::Quick(id) => text.is_empty() || self.act("tui.type", json!({ "id": id, "text": text })).is_some(),
             Purpose::Fork(id) => {
                 let Some(src) = self.snap.session(&id).cloned() else {
-                    return;
+                    self.say("that session is gone");
+                    return false;
                 };
-                if self
+                let forked = self
                     .act(
                         "spawn",
                         json!({ "name": text, "fork": id, "tool": src.tool, "group": src.group, "directory": src.directory, "worktree": false }),
                     )
-                    .is_some()
-                {
+                    .is_some();
+                if forked {
                     self.say(format!("forked {} into {text}", src.name));
                 }
+                forked
             }
             Purpose::NewSession { group, directory } => {
                 if text.is_empty() {
                     self.say("a session needs a name");
-                    return;
+                    return false;
                 }
                 let file = self.paths.home.join(format!("prompt-{}.md", std::process::id()));
                 let (mut tool, mut args, mut env, mut yolo) = (String::new(), String::new(), String::new(), false);
@@ -952,7 +945,7 @@ impl App {
                 let header = prompt_header(&tools, &tool, &group, &args, &env, yolo, &self.snap.groups);
                 if let Err(e) = std::fs::write(&file, header) {
                     self.say(format!("write {}: {e}", file.display()));
-                    return;
+                    return false;
                 }
                 self.pending = Some(External::Script {
                     script: format!("exec ${{EDITOR:-nvim}} {}", sh_quote(&file.to_string_lossy())),
@@ -968,11 +961,11 @@ impl App {
                         env,
                     },
                 });
+                true
             }
-            Purpose::Setting(key) => {
-                self.act("tui.settings-set", json!({ "field": key, "value": text }));
-                self.open_settings();
-            }
+            Purpose::Setting(key) => self
+                .act("tui.settings-set", json!({ "field": key, "value": text }))
+                .is_some(),
         }
     }
 
@@ -1038,55 +1031,39 @@ impl App {
             self.say(format!("{} has no {what}", sel.name));
             return;
         }
-        let seq = format!("\x1b]52;c;{}\x07", model::base64(text.as_bytes()));
-        let mut out = std::io::stdout();
-        let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+        clipboard::osc52(&text);
         self.say(format!("copied the {what}"));
     }
 
-    fn settings_key(&mut self, k: KeyEvent, rows: Vec<Value>, sel: usize) -> Mode {
-        match k.code {
-            KeyCode::Down | KeyCode::Char('j') => Mode::Settings {
-                sel: (sel + 1).min(rows.len().saturating_sub(1)),
-                rows,
-            },
-            KeyCode::Up | KeyCode::Char('k') => Mode::Settings {
-                sel: sel.saturating_sub(1),
-                rows,
-            },
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                let Some(row) = rows.get(sel) else {
-                    return Mode::Settings { rows, sel };
-                };
-                let key = s(row, "key");
-                let values: Vec<String> = row["values"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                if values.is_empty() || row["list"].as_bool().unwrap_or(false) {
-                    return Mode::Input {
-                        purpose: Purpose::Setting(key),
-                        buf: s(row, "value"),
-                    };
-                }
-                let cur = s(row, "value");
-                let i = values
-                    .iter()
-                    .position(|v| *v == cur)
-                    .map_or(0, |i| (i + 1) % values.len());
-                self.act("tui.settings-set", json!({ "field": key, "value": values[i] }));
-                self.open_settings();
-                match std::mem::replace(&mut self.mode, Mode::List) {
-                    Mode::Settings { rows, .. } => Mode::Settings { rows, sel },
-                    m => m,
-                }
-            }
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('s') => Mode::List,
-            _ => Mode::Settings { rows, sel },
+    fn settings_key(&mut self, k: KeyEvent, rows: Vec<Value>, sel: usize) {
+        let last = rows.len().saturating_sub(1);
+        let to = match k.code {
+            KeyCode::Down | KeyCode::Char('j') => (sel + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => sel.saturating_sub(1),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('s') => return,
+            _ => sel,
+        };
+        let row = rows.get(sel).cloned();
+        self.mode = Mode::Settings { rows, sel: to };
+        let (KeyCode::Enter | KeyCode::Char(' '), Some(row)) = (k.code, row) else {
+            return;
+        };
+        let (key, cur) = (s(&row, "key"), s(&row, "value"));
+        let values: Vec<&str> = row["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if values.is_empty() || row["list"].as_bool().unwrap_or(false) {
+            return self.open_setting(key, &cur);
         }
+        let i = values
+            .iter()
+            .position(|v| *v == cur)
+            .map_or(0, |i| (i + 1) % values.len());
+        self.act("tui.settings-set", json!({ "field": key, "value": values[i] }));
+        self.open_settings();
     }
 
     fn archived_key(&mut self, k: KeyEvent, mut rows: Vec<Session>, sel: usize, more: bool) -> Mode {
@@ -1155,7 +1132,7 @@ impl App {
         if let Some(v) = self.act("settings.list", json!({})) {
             let rows = v["json"].as_array().cloned().unwrap_or_default();
             let sel = match &self.mode {
-                Mode::Settings { sel, .. } => *sel,
+                Mode::Settings { sel, .. } => (*sel).min(rows.len().saturating_sub(1)),
                 _ => 0,
             };
             self.mode = Mode::Settings { rows, sel };
@@ -1721,30 +1698,9 @@ fn excerpt(repo: &str, file: &str, line: i64) -> String {
         .unwrap_or_default()
 }
 
-/// Terminals send a paste's newlines as CR. Only a `multiline` input keeps them.
-fn pasted_text(text: &str, multiline: bool) -> String {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let text = if multiline {
-        text.as_str()
-    } else {
-        text.trim_matches('\n')
-    };
-    text.chars()
-        .map(|c| if !multiline && matches!(c, '\n' | '\t') { ' ' } else { c })
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_paste_keeps_newlines_only_in_a_multiline_input() {
-        let text = "\r\none\ttwo\r\nthree\x1b\r";
-        assert_eq!(pasted_text(text, true), "\none\ttwo\nthree\n");
-        assert_eq!(pasted_text(text, false), "one two three");
-    }
 
     #[test]
     fn monitor_samples_only_while_open() {

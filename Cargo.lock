@@ -782,10 +782,23 @@ name = "nanduti-tui"
 version = "0.1.0"
 dependencies = [
  "nanduti-core",
+ "nanduti-vim",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "shlex",
+ "signal-hook",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
+name = "nanduti-vim"
+version = "0.1.0"
+dependencies = [
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

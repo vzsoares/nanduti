@@ -1,0 +1,512 @@
+use std::cell::RefCell;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::rc::Rc;
+use std::sync::Mutex;
+
+use super::*;
+use crate::model::{Row, Session};
+use crate::textbox::SharedRegisters;
+
+type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// An app on a made-up daemon that records each call; `refuse` names methods it fails.
+struct Rig {
+    app: App,
+    calls: Calls,
+    refuse: Arc<Mutex<Vec<&'static str>>>,
+    copied: Rc<RefCell<Vec<String>>>,
+    dir: PathBuf,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn settings() -> Value {
+    json!([{ "key": "a", "value": "1" }, { "key": "b", "value": "2" }, { "key": "c", "value": "3" }])
+}
+
+fn rig() -> Rig {
+    static N: AtomicU64 = AtomicU64::new(0);
+    // Short: a socket path has room for about 100 bytes.
+    let dir = PathBuf::from(format!(
+        "/tmp/ndf-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let paths = Paths {
+        home: dir.join("h"),
+        socket_name: "nanduti-test".into(),
+    };
+    let socket = paths.daemon_socket();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let calls = Calls::default();
+    let refuse = Arc::new(Mutex::new(Vec::new()));
+    let (log, no) = (Arc::clone(&calls), Arc::clone(&refuse));
+    thread::spawn(move || {
+        for conn in listener.incoming().map_while(Result::ok) {
+            let mut out = conn.try_clone().unwrap();
+            for line in BufReader::new(conn).lines().map_while(Result::ok) {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let method = v["method"].as_str().unwrap().to_owned();
+                let result = match method.as_str() {
+                    "settings.list" => settings(),
+                    "limits" => json!({ "max_message_bytes": 20_000 }),
+                    _ => json!({}),
+                };
+                let reply = if no.lock().unwrap().contains(&method.as_str()) {
+                    json!({ "error": { "message": format!("{method} refused") } })
+                } else {
+                    json!({ "result": { "json": result, "text": "" } })
+                };
+                log.lock().unwrap().push((method, v["params"].clone()));
+                writeln!(out, "{reply}").unwrap();
+            }
+        }
+    });
+    let mut app = App::new(paths);
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&copied);
+    app.copy = Box::new(move |t| sink.borrow_mut().push(t.to_owned()));
+    app.clip = Arc::new(|_, _| Ok(Data::default()));
+    app.vim = Some(SharedRegisters::default());
+    app.snap.sessions.push(Session {
+        id: "s0".into(),
+        name: "one".into(),
+        ..Session::default()
+    });
+    app.rows = vec![Row::Session {
+        id: "s0".into(),
+        depth: 0,
+    }];
+    Rig {
+        app,
+        calls,
+        refuse,
+        copied,
+        dir,
+    }
+}
+
+impl Rig {
+    fn press(&mut self, keys: &str) {
+        for c in keys.chars() {
+            self.app.key(KeyEvent::from(match c {
+                '\x1b' => KeyCode::Esc,
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            }));
+        }
+    }
+
+    fn ctrl(&mut self, c: char) {
+        self.app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    /// The open field's text and note; None once it closed.
+    fn field(&mut self) -> Option<(String, String)> {
+        self.app.field().map(|f| (f.text.raw().to_owned(), f.note().to_owned()))
+    }
+
+    fn text(&mut self) -> String {
+        self.field().map(|f| f.0).unwrap_or_default()
+    }
+
+    fn note(&mut self) -> String {
+        self.field().map(|f| f.1).unwrap_or_default()
+    }
+
+    /// The texts typed into a session.
+    fn sent(&self) -> Vec<String> {
+        let calls = self.calls.lock().unwrap();
+        let typed = calls.iter().filter(|c| c.0 == "tui.type");
+        typed.map(|c| c.1["text"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn file(&self, name: &str, bytes: usize) -> String {
+        let p = self.dir.join(name);
+        fs::write(&p, vec![b'x'; bytes]).unwrap();
+        p.display().to_string()
+    }
+
+    /// The copies under the attach folder.
+    fn copies(&self) -> usize {
+        let drafts = fs::read_dir(attach_root(&self.app.paths).join("draft"));
+        let files = |d: fs::DirEntry| fs::read_dir(d.path()).map_or(0, Iterator::count);
+        drafts.into_iter().flatten().flatten().map(files).sum()
+    }
+
+    fn read_done(&mut self) {
+        let start = Instant::now();
+        while !self.app.poll_clipboard() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no clipboard answer");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn a_paste_keeps_newlines_only_in_a_multiline_field() {
+    let text = "\r\none\ttwo\r\nthree\x1b\r";
+    assert_eq!(pasted_text(text, true), "\none\ttwo\nthree\n");
+    assert_eq!(pasted_text(text, false), "one two three");
+}
+
+/// Every field of the list, as the key that opens it and the call enter makes.
+const FIELDS: [(&str, &str); 9] = [
+    (" ", "tui.type"),
+    ("r", "tui.rename"),
+    ("m", "move"),
+    ("f", "spawn"),
+    ("g", "create-group"),
+    ("Gr", "rename-group"),
+    ("GG", "tui.group-set"),
+    ("n", "tui.launch-defaults"),
+    ("/", ""),
+];
+
+/// Opens one of [`FIELDS`]; a leading `G` puts a group under the cursor first.
+fn open(r: &mut Rig, key: &str) {
+    if let Some(key) = key.strip_prefix('G') {
+        r.app.rows = vec![Row::Group {
+            path: "work".into(),
+            depth: 0,
+            count: 0,
+            folded: false,
+        }];
+        return r.press(key);
+    }
+    r.press(key);
+}
+
+#[test]
+fn every_field_takes_vim_keys_and_a_second_esc_to_drop_a_change() {
+    for (key, method) in FIELDS {
+        let mut r = rig();
+        open(&mut r, key);
+        assert!(r.field().is_some(), "{key}");
+        r.press("\x1b");
+        assert!(r.field().is_some(), "{key}: esc in insert mode stays");
+        r.press("\x1b");
+        assert!(r.field().is_none(), "{key}: unchanged, one esc leaves");
+
+        open(&mut r, key);
+        r.ctrl('u');
+        r.press("ab cd\x1bbvd");
+        assert_eq!(r.text(), "ab d", "{key}");
+        r.press("\x1b");
+        assert_eq!(r.note(), "esc again drops the change", "{key}");
+        r.press("u");
+        assert_eq!((r.text().as_str(), r.note().as_str()), ("ab cd", ""), "{key}");
+        r.press("\x1bl\x1b");
+        assert!(r.field().is_some(), "{key}: a key takes the warning back");
+        r.press("\x1b");
+        assert!(r.field().is_none(), "{key}");
+        assert!(r.calls.lock().unwrap().is_empty(), "{key}: nothing ran");
+
+        open(&mut r, key);
+        r.ctrl('u');
+        r.press("ab cd\x1b\n");
+        assert!(r.field().is_none(), "{key}: enter in normal mode");
+        let first = r.calls.lock().unwrap().first().map(|c| c.0.clone());
+        assert_eq!(first.unwrap_or_default(), method, "{key}");
+    }
+}
+
+#[test]
+fn ctrl_c_leaves_the_mode_then_quits_and_types_nothing() {
+    let mut r = rig();
+    r.press("rx");
+    r.ctrl('c');
+    assert_eq!(r.text(), "onex");
+    assert!(!r.app.quit);
+    r.ctrl('c');
+    assert_eq!(r.note(), "unsent text: ctrl+c again to quit");
+    assert!(!r.app.quit);
+    r.ctrl('c');
+    assert!(r.app.quit);
+
+    let mut plain = rig();
+    plain.app.vim = None;
+    plain.press("r");
+    plain.ctrl('c');
+    assert_eq!(plain.text(), "one");
+    assert!(plain.app.quit, "nothing typed: no question");
+}
+
+#[test]
+fn a_setting_goes_back_to_its_row() {
+    for vim in [true, false] {
+        let mut r = rig();
+        if !vim {
+            r.app.vim = None;
+        }
+        let row = |r: &Rig| match &r.app.mode {
+            Mode::Settings { sel, rows } => Some((*sel, rows.len())),
+            _ => None,
+        };
+        r.press("sj\n");
+        assert_eq!(r.text(), "2");
+        r.press(if vim { "\x1b\x1b" } else { "\x1b" });
+        assert_eq!(row(&r), Some((1, 3)), "esc leaves the line, not the settings");
+        r.press("\n9\n");
+        assert_eq!(row(&r), Some((1, 3)));
+        r.press("\n");
+        assert_eq!(row(&r), Some((1, 3)), "the same enter opens nothing");
+        let calls = r.calls.lock().unwrap();
+        let set: Vec<&Value> = calls
+            .iter()
+            .filter(|c| c.0 == "tui.settings-set")
+            .map(|c| &c.1)
+            .collect();
+        assert_eq!(set, [&json!({ "field": "b", "value": "29" })]);
+    }
+}
+
+#[test]
+fn a_refused_text_stays_in_its_field() {
+    for (key, method) in FIELDS.into_iter().filter(|f| !matches!(f.0, "/" | "n")) {
+        let mut r = rig();
+        r.refuse.lock().unwrap().push(method);
+        open(&mut r, key);
+        r.ctrl('u');
+        r.press("ab\n");
+        assert_eq!(r.field(), Some(("ab".into(), format!("{method} refused"))), "{key}");
+    }
+}
+
+#[test]
+fn the_enter_that_sent_a_prompt_does_not_attach() {
+    let mut r = rig();
+    r.press(" hi\n\n\n");
+    assert_eq!(r.sent(), ["hi"]);
+    assert!(r.app.pending.is_none());
+    r.press("k\n");
+    assert!(r.app.pending.is_some(), "after another key enter is the list's");
+}
+
+#[test]
+fn a_dragged_file_and_a_long_paste_are_chips_and_arrive_whole() {
+    let mut r = rig();
+    let shot = r.file("my shot.png", 2048);
+    let long = "a line\r".repeat(9);
+    r.press(" see ");
+    r.app.paste(&shot.replace(' ', "\\ "));
+    r.app.paste(&long);
+    assert_eq!(r.text(), "see [Image #1: my shot.png · 2 KB] [Pasted text #2 +9 lines]");
+    // Gone, and back with one undo.
+    r.press("\x1bbx");
+    assert!(!r.text().contains("Image"), "{}", r.text());
+    assert_eq!(r.copies(), 1);
+    r.press("u\n");
+    assert!(r.field().is_none());
+    let sent = r.sent();
+    let (head, rest) = sent[0].split_once("[Attached: ").unwrap();
+    let (path, rest) = rest.split_once(" (2 KB)]\n").unwrap();
+    assert_eq!(head, "see\n");
+    assert_eq!(rest, "a line\n".repeat(9).trim_end());
+    assert_eq!(fs::read(path).unwrap().len(), 2048);
+
+    r.press("k ");
+    r.app.paste(&shot);
+    assert_eq!(r.copies(), 2);
+    r.press("\x1b\x1b\x1b");
+    assert_eq!(r.copies(), 1, "a prompt that was left takes its copies along");
+}
+
+#[test]
+fn one_line_fields_take_a_path_as_text_and_no_files() {
+    let mut r = rig();
+    let shot = r.file("a.png", 3);
+    r.press("g");
+    r.app.paste(&format!("{shot}\r"));
+    assert_eq!(r.text(), shot);
+    let png = shot.clone();
+    r.app.clip = Arc::new(move |_, _| {
+        Ok(Data {
+            files: vec![png.clone()],
+            ..Data::default()
+        })
+    });
+    r.ctrl('v');
+    r.read_done();
+    assert_eq!(
+        r.field(),
+        Some((shot, "not pasted: this field takes text, not files".into()))
+    );
+}
+
+#[test]
+fn ctrl_v_puts_a_clipboard_image_in_and_enter_waits_for_it() {
+    let mut r = rig();
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    r.app.clip = Arc::new(move |dir, _| {
+        let _ = wait.lock().unwrap().recv();
+        let png = dir.join("clip.png");
+        fs::write(&png, "PNG").unwrap();
+        Ok(Data {
+            image: Some(png),
+            ..Data::default()
+        })
+    });
+    r.press(" look ");
+    r.ctrl('v');
+    assert_eq!(r.note(), READING);
+    r.press("\n");
+    assert_eq!(r.note(), READING_SEND);
+    assert!(r.sent().is_empty(), "it would go without the image");
+    go.send(()).unwrap();
+    r.read_done();
+    assert_eq!(r.text(), "look [Image #1: screenshot.png · 3 B] ");
+
+    // In normal mode the keys wait for what they act on.
+    r.press("\x1b");
+    r.ctrl('v');
+    r.press("x\n");
+    assert!(r.text().contains("#1"));
+    go.send(()).unwrap();
+    r.read_done();
+    assert!(r.sent().is_empty());
+    r.press("u\n");
+    assert!(r.sent()[0].starts_with("look\n[Attached: "), "{:?}", r.sent());
+
+    // Left meanwhile: nothing lands anywhere.
+    r.press("k ");
+    r.ctrl('v');
+    r.press("\x1b\x1b");
+    assert!(r.field().is_none());
+    drop(go);
+    assert!(!r.app.poll_clipboard());
+}
+
+#[test]
+fn an_empty_or_failed_clipboard_says_so() {
+    let mut r = rig();
+    r.press(" hi");
+    r.app.paste("");
+    r.read_done();
+    assert!(r.note().starts_with(EMPTY));
+    r.app.clip = Arc::new(|_, _| Err(Error::Failed("no\x1b tool".into())));
+    r.ctrl('v');
+    r.read_done();
+    assert!(r.note().starts_with("clipboard read failed: no  tool"), "{}", r.note());
+    assert_eq!(r.text(), "hi");
+    assert_eq!(whose("none", true), format!("none; {SSH}"));
+}
+
+#[test]
+fn a_yank_goes_to_another_field_and_to_the_clipboard() {
+    let mut r = rig();
+    r.press("ro\x1b yyyiw\x1b\x1b");
+    assert_eq!(*r.copied.borrow(), ["oneo\n"]);
+    r.press(" \x1bp");
+    assert_eq!(r.text(), "oneo");
+}
+
+#[test]
+fn a_message_over_the_cap_is_refused_in_the_box() {
+    let mut r = rig();
+    r.press(" ");
+    r.app.paste(&"x".repeat(20_001));
+    r.press("\n");
+    assert!(
+        r.note()
+            .starts_with("message is 20001 bytes, over the 20000 byte limit")
+    );
+    assert!(r.sent().is_empty());
+    r.press("\x1bx\x1b\x1b");
+    assert!(r.field().is_none());
+}
+
+#[test]
+fn a_focus_request_leaves_an_open_field_alone() {
+    let mut r = rig();
+    r.press(" half a thought");
+    r.app.on_event(&json!({ "event": "focus", "id": "s0", "enter": true }));
+    assert_eq!(r.text(), "half a thought");
+    assert!(r.app.pending.is_none());
+}
+
+#[test]
+fn the_search_follows_undo_and_the_editor() {
+    let mut r = rig();
+    r.press("/one\x1b");
+    assert_eq!(r.app.search, "one");
+    r.press("u");
+    assert_eq!(r.app.search, "");
+    r.app.edited(Edited::Saved("on\n".into()));
+    assert_eq!(r.app.search, "on");
+    r.press("\n");
+    assert_eq!(r.app.search, "on");
+    r.press("/\x1b\x1b");
+    assert_eq!(r.app.search, "", "esc clears the search");
+}
+
+/// Presses ctrl+g and runs `editor`, a shell script, on the text it asked for.
+fn edit_with(r: &mut Rig, editor: &str) {
+    r.ctrl('g');
+    let Some(External::Edit { text }) = r.app.pending.take() else {
+        panic!("ctrl+g asked for no editor");
+    };
+    let dir = edit_dir(&r.app.paths);
+    let bin = r.dir.join("editor");
+    fs::write(&bin, editor).unwrap();
+    let editor = format!("sh {}", bin.display());
+    let done = crate::editor::edit(&text, &dir, &editor, None, &mut |cmd| cmd.status());
+    r.app.edited(done);
+}
+
+#[test]
+fn ctrl_g_round_trips_chips_and_accents_and_never_submits() {
+    let mut r = rig();
+    let shot = r.file("a.png", 3);
+    let long = "çedilha\n".repeat(9);
+    r.press(" olá ");
+    r.app.paste(&shot);
+    r.app.paste(&long);
+    let before = r.text();
+    edit_with(&mut r, "grep -q 'çedilha' \"$1\" || exit 3\nprintf 'fim\\n' >>\"$1\"");
+    assert_eq!(r.text(), format!("{before}\nfim"), "{}", r.note());
+    assert!(r.sent().is_empty());
+    r.press("\x1bu");
+    assert_eq!(r.text(), before, "one undo");
+
+    edit_with(&mut r, "echo lost >\"$1\"; exit 1");
+    assert_eq!(
+        r.field(),
+        Some((before.clone(), "the editor exited 1: text unchanged".into()))
+    );
+    edit_with(&mut r, "echo saved >\"$1\"; kill -9 $$");
+    assert_eq!(r.text(), before);
+    let kept = r.note().rsplit('/').next().unwrap().to_owned();
+    let dir = edit_dir(&r.app.paths);
+    assert_eq!(fs::read_to_string(dir.join(kept)).unwrap(), "saved\n");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "only the kept save stays");
+    edit_with(&mut r, ": >\"$1\"");
+    assert_eq!(r.text(), "");
+    r.press("u\n");
+    assert!(r.sent()[0].contains("[Attached: "), "the file came back with the undo");
+}
+
+#[test]
+fn without_vim_the_fields_are_plain() {
+    let mut r = rig();
+    r.app.vim = None;
+    r.press(" hi");
+    r.app.paste("a\rb");
+    r.app.paste("");
+    r.ctrl('g');
+    assert!(r.app.pending.is_none());
+    r.press("!\n");
+    assert_eq!(r.sent(), ["hia\nb!"]);
+    r.press("k x\x1b");
+    assert!(r.field().is_none(), "one esc leaves");
+}

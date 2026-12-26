@@ -9,10 +9,15 @@ repository.workspace = true
 
 [dependencies]
 nanduti-core.workspace = true
+nanduti-vim.workspace = true
 ratatui.workspace = true
+rustix = { version = "1", features = ["process", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 shlex = "2"
+signal-hook = "0.3"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 [lints]
 workspace = true

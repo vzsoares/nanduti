@@ -1,5 +1,6 @@
 //! Drawing.
 
+use nanduti_vim::Mode as Vim;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -7,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use serde_json::Value;
 
-use crate::app::{App, Mode, Purpose, now_ns};
+use crate::app::{App, Field, Mode, Purpose, now_ns};
 use crate::model::{self, Row, Session};
 
 pub const HELP: &[(&str, &str)] = &[
@@ -49,6 +50,15 @@ pub const HELP: &[(&str, &str)] = &[
     ("u", "resource monitor: cpu, memory, swap, agents"),
     ("?", "help"),
     ("q", "quit"),
+    ("in a text field", ""),
+    ("enter", "send or save, in every mode"),
+    ("ctrl+j alt+enter", "a new line in the quick prompt"),
+    ("esc", "normal mode, vim's keys · again: leave the field"),
+    ("i a v V u ctrl+r", "insert · select · undo, redo"),
+    ("ctrl+v", "paste; the quick prompt takes images and files"),
+    ("space y  \"+p", "copy to, put from the system clipboard"),
+    ("ctrl+g", "the text in $VISUAL or $EDITOR"),
+    ("ctrl+c", "normal mode · again: quit nanduti"),
 ];
 
 fn glyph(s: &Session) -> (&'static str, Color) {
@@ -560,44 +570,128 @@ fn picker(f: &mut Frame, area: Rect, title: &str, lines: Vec<ListItem>, sel: usi
     );
 }
 
-/// The end of `buf` that fits `width` columns, newlines shown as `⏎`.
-fn input_tail(buf: &str, width: usize) -> String {
+/// `text` in rows of at most `width` columns, cut anywhere.
+fn chunks(text: &str, width: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
     let mut used = 0;
-    let mut tail: Vec<char> = buf
-        .chars()
-        .rev()
-        .map(|c| match c {
-            '\n' => '⏎',
-            '\t' => ' ',
-            c => c,
-        })
-        .take_while(|c| {
-            used += Span::raw(c.to_string()).width();
-            used <= width
-        })
-        .collect();
-    tail.reverse();
-    tail.into_iter().collect()
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w > width && used > 0 {
+            out.push(String::new());
+            used = 0;
+        }
+        used += w;
+        if let Some(row) = out.last_mut() {
+            row.push(c);
+        }
+    }
+    out
+}
+
+fn mode_name(mode: Vim) -> &'static str {
+    match mode {
+        Vim::Insert => "-- INSERT --",
+        Vim::Normal => "-- NORMAL --",
+        Vim::Visual => "-- VISUAL --",
+        Vim::VisualLine => "-- VISUAL LINE --",
+    }
+}
+
+/// The keys the last row of a field names.
+fn field_hint(purpose: &Purpose, mode: Vim) -> String {
+    let quick = matches!(purpose, Purpose::Quick(_));
+    let verb = purpose.verb();
+    match mode {
+        Vim::Insert if quick => format!("enter {verb} · ctrl+j new line · ctrl+v paste · ctrl+g editor · esc normal"),
+        Vim::Insert => format!("enter {verb} · ctrl+v paste · ctrl+g editor · esc normal"),
+        Vim::Normal => format!("enter {verb} · i insert · v select · ctrl+g editor · esc leave"),
+        Vim::Visual | Vim::VisualLine => format!("y copy · d cut · enter {verb} · esc normal"),
+    }
+}
+
+const FIELD_ROWS: usize = 12;
+const NOTE_ROWS: usize = 4;
+
+/// An open field, over the bottom rows of the screen: a rule naming what it is
+/// about, why a key did nothing, the text, and the mode with its keys. A plain
+/// field is the footer row alone.
+fn draw_field(f: &mut Frame, app: &App, field: &Field, area: Rect) {
+    let name = match &field.purpose {
+        Purpose::Setting(key) => key.as_str(),
+        p => p.label(),
+    };
+    let blue = Style::default().fg(Color::Blue);
+    let dim = Style::default().fg(Color::DarkGray);
+    let width = usize::from(area.width);
+    let label = Span::styled(format!(" {name}: "), blue);
+    let mut rows: Vec<Line> = Vec::new();
+    let notes: Vec<Line> = match field.note() {
+        "" => Vec::new(),
+        note => chunks(note, width.saturating_sub(2))
+            .into_iter()
+            .take(NOTE_ROWS)
+            .map(|n| Line::styled(format!(" {n}"), Style::default().fg(Color::Yellow)))
+            .collect(),
+    };
+    if let Some(mode) = field.text.mode() {
+        // A label that leaves the text too little room gets its own row.
+        let above = width < label.width() + 20;
+        let indent = if above { 1 } else { label.width() };
+        let target = app.target(&field.purpose);
+        let title = if target.is_empty() {
+            String::new()
+        } else {
+            format!(" {target} ")
+        };
+        let rule = width.saturating_sub(2 + Span::raw(&*title).width());
+        rows.push(Line::from(vec![
+            Span::styled("──", dim),
+            Span::raw(title),
+            Span::styled("─".repeat(rule), dim),
+        ]));
+        rows.extend(notes);
+        if above {
+            rows.push(Line::from(label.clone()));
+        }
+        // The text keeps its row on the smallest screen.
+        let room = usize::from(area.height).saturating_sub(rows.len() + 1).max(1);
+        let text = field.text.view(width.saturating_sub(indent + 1), room.min(FIELD_ROWS));
+        for (i, mut line) in text.into_iter().enumerate() {
+            let first = i == 0 && !above;
+            let lead = if first {
+                label.clone()
+            } else {
+                Span::raw(" ".repeat(indent))
+            };
+            line.spans.insert(0, lead);
+            rows.push(line);
+        }
+        let state = format!(" {} {}", mode_name(mode), field.text.pending());
+        rows.push(Line::from(vec![
+            Span::raw(format!("{} ", state.trim_end())),
+            Span::styled(format!(" {}", field_hint(&field.purpose, mode)), dim),
+        ]));
+    } else {
+        rows.extend(notes);
+        let mut line = field.text.view_line(width.saturating_sub(label.width()));
+        line.spans.insert(0, label);
+        rows.push(line);
+    }
+    let shown = u16::try_from(rows.len()).unwrap_or(area.height).min(area.height);
+    let cut = rows.len() - usize::from(shown);
+    let at = Rect {
+        y: area.y + area.height - shown,
+        height: shown,
+        ..area
+    };
+    f.render_widget(Clear, at);
+    f.render_widget(Paragraph::new(rows.split_off(cut)), at);
 }
 
 fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
     match &app.mode {
         Mode::List => {}
-        Mode::Input { purpose, buf } => {
-            let name = match purpose {
-                Purpose::Setting(key) => key.as_str(),
-                p => p.label(),
-            };
-            let label = Span::styled(format!(" {name}: "), Style::default().fg(Color::Blue));
-            let room = usize::from(foot.width).saturating_sub(label.width() + 1);
-            let line = Line::from(vec![
-                label,
-                Span::raw(input_tail(buf, room)),
-                Span::styled("█", Style::default().fg(Color::Gray)),
-            ]);
-            f.render_widget(Clear, foot);
-            f.render_widget(Paragraph::new(line), foot);
-        }
+        Mode::Input(field) => draw_field(f, app, field, f.area()),
         Mode::Confirm { prompt, .. } => {
             f.render_widget(Clear, foot);
             f.render_widget(
@@ -628,11 +722,18 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
             .collect();
             f.render_widget(Paragraph::new(lines), inner);
         }
-        Mode::Help => {
+        Mode::Help { top } => {
             let h = u16::try_from(HELP.len()).unwrap_or(30) + 2;
-            let inner = popup(f, body, 70, h, "keys");
+            let title = if h > body.height {
+                "keys · j k scroll · esc closes"
+            } else {
+                "keys"
+            };
+            let inner = popup(f, body, 70, h, title);
+            app.help_rows.set(usize::from(inner.height));
             let lines: Vec<Line> = HELP
                 .iter()
+                .skip(*top)
                 .map(|(k, v)| {
                     Line::from(vec![
                         Span::styled(format!(" {k:<16}"), Style::default().fg(Color::Blue)),
@@ -724,6 +825,8 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
     use super::*;
 
     const AREA: Rect = Rect {
@@ -744,6 +847,78 @@ mod tests {
         assert_eq!(
             needs_you_span(2).map(|s| s.content.into_owned()).as_deref(),
             Some("2 need you")
+        );
+    }
+
+    fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("terminal");
+        term.draw(|f| draw(f, app)).expect("draw");
+        let cells = term.backend().buffer().content();
+        cells
+            .chunks(usize::from(w))
+            .map(|row| {
+                row.iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn app() -> App {
+        App::new(nanduti_core::paths::Paths {
+            home: std::env::temp_dir().join("nanduti-view-none"),
+            socket_name: "nanduti-test".into(),
+        })
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = if c == '\x1b' { KeyCode::Esc } else { KeyCode::Char(c) };
+            app.key(KeyEvent::from(code));
+        }
+    }
+
+    #[test]
+    fn a_field_shows_its_text_and_mode_on_any_screen() {
+        let mut app = app();
+        press(&mut app, "g");
+        press(&mut app, "some words to wrap ending in last");
+        let rows = screen(&app, 100, 20);
+        assert_eq!(rows[18], " new group path: some words to wrap ending in last");
+        assert!(
+            rows[19].starts_with(" -- INSERT --  enter create · ctrl+v paste"),
+            "{}",
+            rows[19]
+        );
+        press(&mut app, "\x1b2");
+        assert!(screen(&app, 100, 20)[19].starts_with(" -- NORMAL -- 2  enter create"));
+        press(&mut app, "\x1b\x1b");
+        assert!(screen(&app, 100, 20)[17].contains("esc again drops the change"));
+        for (w, h) in (4..90).step_by(5).flat_map(|w| (3..12).map(move |h| (w, h))) {
+            let rows = screen(&app, w, h);
+            assert!(rows[usize::from(h) - 1].contains("--"), "{w}x{h} {rows:?}");
+            let text = &rows[usize::from(h) - 2];
+            assert!(w < 12 || text.ends_with("last"), "{w}x{h} {rows:?}");
+        }
+    }
+
+    #[test]
+    fn help_scrolls_where_it_does_not_fit() {
+        let mut app = app();
+        press(&mut app, "?");
+        let last = HELP[HELP.len() - 1].1;
+        let shows = |app: &App| screen(app, 90, 20).iter().any(|r| r.contains(last));
+        assert!(!shows(&app));
+        for _ in 0..HELP.len() {
+            press(&mut app, "j");
+        }
+        assert!(shows(&app));
+        press(&mut app, "x");
+        assert!(
+            !screen(&app, 90, 20).iter().any(|r| r.contains("scroll")),
+            "any other key closes"
         );
     }
 

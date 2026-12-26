@@ -349,11 +349,11 @@ impl Env {
 
     /// Runs the TUI in a 160x40 tmux session `tui` on the test server.
     fn start_tui(&self) {
-        self.start_tui_after("");
+        self.start_tui_with("", "fake-editor");
     }
 
     /// `before` is shell text the pane runs ahead of the TUI.
-    fn start_tui_after(&self, before: &str) {
+    fn start_tui_with(&self, before: &str, editor: &str) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
         let vars = [
@@ -364,7 +364,7 @@ impl Env {
             ("NANDUTI_TMUX_SOCKET", "ntest".into()),
             ("TERM", "xterm-256color".into()),
             ("LANG", "en_US.UTF-8".into()),
-            ("EDITOR", "fake-editor".into()),
+            ("EDITOR", editor.into()),
             ("FAKE_EDITOR_TEXT", "build the thing".into()),
             ("FAKE_NVIM_REVIEW", "src.txt:2: use three".into()),
             ("FAKE_CLAUDE_LOG", self.log().display().to_string()),
@@ -4288,7 +4288,7 @@ fn tui_takes_a_paste_as_text_and_never_as_keys() {
     let e = Env::new();
     let beta = e.spawn("beta", "");
     // Held back so that the first paste lands before the TUI is up.
-    e.start_tui_after("sleep 1; ");
+    e.start_tui_with("sleep 1; ", "fake-editor");
     let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
     let keys = |k: &[&str]| {
         let mut a = vec!["send-keys", "-t", "tui"];
@@ -4329,9 +4329,11 @@ fn tui_takes_a_paste_as_text_and_never_as_keys() {
     assert!(e.tmux(&["has-session", "-t", &format!("am_{beta}")]).status.success());
 
     keys(&["Space"]);
-    shows("prompt: ");
+    shows("prompt:");
     paste("first line\nq second line");
-    shows("prompt: first line⏎q second line");
+    shows("prompt: first line");
+    shows("         q second line");
+    shows("-- INSERT --");
     assert!(!log().contains("first line"), "submitted by the paste: {}", log());
     keys(&["Enter"]);
     assert!(
@@ -4362,6 +4364,10 @@ fn tui_takes_a_paste_as_text_and_never_as_keys() {
     paste("two words\nand more\n");
     shows("rename to: two words and more");
     keys(&["Escape"]);
+    shows("-- NORMAL --");
+    keys(&["Escape"]);
+    shows("esc again drops the change");
+    keys(&["Escape"]);
     assert!(e.until(Duration::from_secs(5), || !screen().contains("rename to")));
 
     // Attaching releases the terminal, and the tmux client switches the mode off as it leaves.
@@ -4377,7 +4383,97 @@ fn tui_takes_a_paste_as_text_and_never_as_keys() {
     shows("nanduti");
     assert!(bracketed(), "off after attach\n{}", screen());
     keys(&["Space"]);
-    shows("prompt: ");
+    shows("prompt:");
     paste("third\nfourth");
-    shows("prompt: third⏎fourth");
+    shows("prompt: third");
+    shows("         fourth");
+}
+
+#[test]
+fn tui_reads_no_key_while_the_editor_runs_and_takes_the_terminal_back() {
+    let e = Env::new();
+    let beta = e.spawn("beta", "");
+    let dir = e.dir.path();
+    // Leaves the terminal as a killed editor would, and waits to be told how to end.
+    let script = dir.join("editor.sh");
+    std::fs::write(
+        &script,
+        r#"d=$(dirname "$0")
+stty raw -echo
+printf '\033[?2004l\033[5 q\033[?1002h'
+echo up >"$d/up"
+while [ ! -s "$d/go" ]; do sleep 0.05; done
+printf 'from the editor\n' >>"$1"
+[ "$(cat "$d/go")" = die ] && kill -9 $$
+exit 0
+"#,
+    )
+    .expect("script");
+    e.start_tui_with("", &format!("sh {}", script.display()));
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    let keys = |k: &[&str]| {
+        let mut a = vec!["send-keys", "-t", "tui"];
+        a.extend_from_slice(k);
+        e.tmux(&a);
+    };
+    let shows = |want: &str| {
+        assert!(
+            e.until(Duration::from_secs(10), || screen().contains(want)),
+            "no {want:?} on screen\n{}",
+            screen()
+        );
+    };
+    let state = || {
+        let o = e.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            "tui",
+            "#{bracket_paste_flag} #{cursor_shape}",
+        ]);
+        String::from_utf8_lossy(&o.stdout).trim().to_owned()
+    };
+    shows("beta");
+    let before = state();
+    keys(&["Space"]);
+    shows("-- INSERT --");
+    keys(&["-l", "my words"]);
+    for (end, text) in [("die", "my words"), ("save", "from the editor")] {
+        for f in ["up", "go"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        keys(&["C-g"]);
+        assert!(
+            e.until(Duration::from_secs(10), || dir.join("up").exists()),
+            "{}",
+            screen()
+        );
+        // Commands of the list, an enter that would send, and ctrl+c.
+        keys(&["Escape", "q", "x", "y", "Enter", "C-c", "C-c"]);
+        std::fs::write(dir.join("go"), end).expect("go");
+        shows("-- INSERT --");
+        shows(text);
+        if end == "die" {
+            shows("text unchanged; your save is in");
+        }
+        assert!(
+            e.until(Duration::from_secs(5), || state() == before),
+            "{} {before}",
+            state()
+        );
+        // The keys typed into the editor are gone, not waiting.
+        keys(&["-l", "!"]);
+        shows("!");
+        assert!(screen().contains("-- INSERT --"), "{}", screen());
+    }
+    let log = || std::fs::read_to_string(e.log()).unwrap_or_default();
+    assert!(!log().contains("my words"), "sent without enter: {}", log());
+    assert!(e.tmux(&["has-session", "-t", &format!("am_{beta}")]).status.success());
+    keys(&["Enter"]);
+    assert!(
+        e.until(Duration::from_secs(10), || log().contains("from the editor")),
+        "{}\n{}",
+        screen(),
+        log()
+    );
 }
