@@ -80,6 +80,7 @@ fn rig() -> Rig {
     app.snap.sessions.push(Session {
         id: "s0".into(),
         name: "one".into(),
+        running: true,
         ..Session::default()
     });
     app.rows = vec![Row::Session {
@@ -280,6 +281,38 @@ fn a_refused_text_stays_in_its_field() {
         r.press("ab\n");
         assert_eq!(r.field(), Some(("ab".into(), format!("{method} refused"))), "{key}");
     }
+}
+
+#[test]
+fn a_prompt_to_a_stopped_or_archived_session_names_it() {
+    let mut r = rig();
+    r.refuse.lock().unwrap().push("tui.type");
+    r.app.snap.sessions[0].running = false;
+    r.press(" hi\n");
+    assert_eq!(r.note(), "one is not running: v in the list revives it");
+    r.app.snap.sessions.clear();
+    r.press("\n");
+    assert_eq!(
+        r.field(),
+        Some(("hi".into(), "one is no longer in the list: nothing was sent".into()))
+    );
+}
+
+#[test]
+fn an_esc_read_together_with_the_next_key_is_both() {
+    let alt = |r: &mut Rig, c| r.app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+    let mut r = rig();
+    r.press(" keep this text");
+    alt(&mut r, '0');
+    r.press("D");
+    assert_eq!(r.text(), "");
+    r.press("uv");
+    alt(&mut r, 'x');
+    assert_eq!(r.text(), "eep this text", "out of visual mode, then one letter");
+    // From normal mode it would leave the field and kill the session.
+    r.press("u");
+    alt(&mut r, 'x');
+    assert!(r.field().is_some());
 }
 
 #[test]

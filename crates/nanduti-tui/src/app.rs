@@ -901,7 +901,16 @@ impl App {
                 }
                 moved
             }
-            Purpose::Quick(id) => text.is_empty() || self.act("tui.type", json!({ "id": id, "text": text })).is_some(),
+            Purpose::Quick(id) => {
+                let sent = text.is_empty() || self.act("tui.type", json!({ "id": id, "text": text })).is_some();
+                let name = self.field().map_or_else(String::new, |f| f.target.clone());
+                match self.snap.session(&id).map(|s| s.running) {
+                    None if !sent => self.say(format!("{name} is no longer in the list: nothing was sent")),
+                    Some(false) if !sent => self.say(format!("{name} is not running: v in the list revives it")),
+                    _ => {}
+                }
+                sent
+            }
             Purpose::Fork(id) => {
                 let Some(src) = self.snap.session(&id).cloned() else {
                     self.say("that session is gone");

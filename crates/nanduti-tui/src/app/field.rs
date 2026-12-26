@@ -211,7 +211,7 @@ impl App {
         }
     }
 
-    pub(super) fn field_key(&mut self, k: KeyEvent) {
+    pub(super) fn field_key(&mut self, mut k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && k.code == KeyCode::Char('c') {
             return self.interrupt();
@@ -224,6 +224,11 @@ impl App {
         f.note.clear();
         if k.code != KeyCode::Esc {
             f.armed = None;
+        }
+        // An esc read together with the key after it, as in vim. With no mode to
+        // leave it would close the field and hand the key to the list.
+        if !ctrl && k.modifiers.contains(KeyModifiers::ALT) && matches!(k.code, KeyCode::Char(_)) && f.text.escape() {
+            k.modifiers.remove(KeyModifiers::ALT);
         }
         if ctrl && k.code == KeyCode::Char('g') && f.text.mode().is_some() {
             // What was read would land under the edit.
