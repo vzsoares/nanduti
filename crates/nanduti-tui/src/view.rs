@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use serde_json::Value;
 
-use crate::app::{App, Mode, now_ns};
+use crate::app::{App, Mode, Purpose, now_ns};
 use crate::model::{self, Row, Session};
 
 pub const HELP: &[(&str, &str)] = &[
@@ -584,7 +584,11 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
     match &app.mode {
         Mode::List => {}
         Mode::Input { purpose, buf } => {
-            let label = Span::styled(format!(" {}: ", purpose.label()), Style::default().fg(Color::Blue));
+            let name = match purpose {
+                Purpose::Setting(key) => key.as_str(),
+                p => p.label(),
+            };
+            let label = Span::styled(format!(" {name}: "), Style::default().fg(Color::Blue));
             let room = usize::from(foot.width).saturating_sub(label.width() + 1);
             let line = Line::from(vec![
                 label,
