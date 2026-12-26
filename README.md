@@ -212,6 +212,8 @@ no modes, files or editor.
   goes after the cursor and is one `u`. A one-line field turns line breaks into
   spaces.
 - Not there: `/` in a field, named registers, marks, macros, block visual.
+- Pressed within a few milliseconds, `esc esc` counts as one esc, and `esc O` is
+  dropped with the key after it: a terminal sends them as one key code.
 
 **Files and long pastes** in the quick prompt become chips, which every key
 treats as one character:

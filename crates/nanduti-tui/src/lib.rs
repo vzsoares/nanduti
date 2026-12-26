@@ -10,6 +10,7 @@ mod monitor;
 mod textbox;
 mod view;
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use nanduti_core::paths::Paths;
 use nanduti_core::rpc::{Caller, Client};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use rustix::termios::{self, OptionalActions, QueueSelector};
@@ -221,19 +222,75 @@ fn edit(app: &mut App, term: &mut DefaultTerminal, mouse: bool, text: &str) {
     app.edited(done);
 }
 
+/// The key of a `CSI` sequence without its lead, such as `D` or `3~`.
+fn csi_key(body: &str) -> Option<KeyCode> {
+    let last = body.chars().next_back()?;
+    Some(match (last, body.split([';', '~']).next()?) {
+        ('A', _) => KeyCode::Up,
+        ('B', _) => KeyCode::Down,
+        ('C', _) => KeyCode::Right,
+        ('D', _) => KeyCode::Left,
+        ('H', _) | ('~', "1" | "7") => KeyCode::Home,
+        ('F', _) | ('~', "4" | "8") => KeyCode::End,
+        ('~', "3") => KeyCode::Delete,
+        ('~', "5") => KeyCode::PageUp,
+        ('~', "6") => KeyCode::PageDown,
+        _ => return None,
+    })
+}
+
+/// What is queued behind an esc. crossterm reads an esc and an arrow that come
+/// together as esc, `[` and `D`, and that `D` is a command.
+fn after_esc() -> std::io::Result<Vec<Event>> {
+    let (mut read, mut body) = (Vec::new(), String::new());
+    while event::poll(Duration::ZERO)? {
+        let ev = event::read()?;
+        let c = match &ev {
+            Event::Key(k) => k.code.as_char(),
+            _ => None,
+        };
+        read.push(ev);
+        match c {
+            Some('[') if read.len() == 1 => {}
+            Some(c) if read.len() > 1 => {
+                body.push(c);
+                if !matches!(c, '0'..='9' | ';') {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(csi_key(&body).map_or(read, |code| vec![Event::Key(code.into())]))
+}
+
 /// Apply every queued terminal event, so a key repeat burst draws once.
 fn keys(app: &mut App, area: Rect) -> Result<(), String> {
+    let failed = |e| format!("read the terminal: {e}");
+    let mut next = VecDeque::new();
     loop {
-        match event::read() {
-            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => app.key(k),
-            Ok(Event::Paste(text)) => app.paste(&text),
-            Ok(Event::Mouse(m)) => {
+        let ev = match next.pop_front() {
+            Some(ev) => ev,
+            None => {
+                let ev = event::read().map_err(failed)?;
+                if ev == Event::Key(KeyCode::Esc.into()) {
+                    next.extend(after_esc().map_err(failed)?);
+                }
+                ev
+            }
+        };
+        match ev {
+            Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
+            Event::Paste(text) => app.paste(&text),
+            Event::Mouse(m) => {
                 app.mouse_event(m, area);
             }
-            Ok(_) => {}
-            Err(e) => return Err(format!("read the terminal: {e}")),
+            _ => {}
         }
-        if app.pending.is_some() || app.quit || !matches!(event::poll(Duration::ZERO), Ok(true)) {
+        if app.pending.is_some() || app.quit {
+            return Ok(());
+        }
+        if next.is_empty() && !matches!(event::poll(Duration::ZERO), Ok(true)) {
             return Ok(());
         }
     }
@@ -363,4 +420,24 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     set_paste(false);
     ratatui::restore();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_csi_body_names_its_key() {
+        for (body, want) in [
+            ("D", Some(KeyCode::Left)),
+            ("1;5C", Some(KeyCode::Right)),
+            ("3~", Some(KeyCode::Delete)),
+            ("4~", Some(KeyCode::End)),
+            ("", None),
+            ("3", None),
+            ("d", None),
+        ] {
+            assert_eq!(csi_key(body), want, "{body}");
+        }
+    }
 }

@@ -4387,6 +4387,11 @@ fn tui_takes_a_paste_as_text_and_never_as_keys() {
     paste("third\nfourth");
     shows("prompt: third");
     shows("         fourth");
+    // An esc and a left arrow in one write, then the letter it stands on.
+    keys(&["-H", "1b", "1b", "5b", "44"]);
+    shows("-- NORMAL --");
+    keys(&["x"]);
+    shows("         fourh");
 }
 
 #[test]
