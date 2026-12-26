@@ -44,7 +44,7 @@ pub enum Go {
 }
 
 /// The keys [`Go::Key`] takes: enter goes a line down, `\u{8}` is backspace.
-pub const KEYS: &str = "hjklwbeWBE0^$HLG;,%\n\u{8}";
+pub const KEYS: &str = "hjklwbeWBE0^_$HLG;,%\n\u{8}";
 
 enum Step {
     /// Now on this position; true when it is a line's end.
@@ -282,6 +282,18 @@ pub fn outer(d: &Doc, i: usize, open: &str, close: &str) -> Option<(usize, usize
     None
 }
 
+/// The line `n - 1` below, or the last one; None when already on it.
+fn down(d: &Doc, from: usize, n: usize) -> Option<usize> {
+    let mut at = from;
+    if n > 1 {
+        at = d.below(at)?;
+    }
+    for _ in 2..n {
+        at = d.below(at).unwrap_or(at);
+    }
+    Some(at)
+}
+
 /// What the motion is for: moving, an operator, or `c`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum For {
@@ -393,16 +405,8 @@ pub fn motion(
         }
         '0' => to(d.line_start(from), Span::Exclusive),
         '^' | 'H' => to(d.first(from), Span::Exclusive),
-        '$' | 'L' => {
-            let mut at = from;
-            if n > 1 {
-                at = d.below(at)?;
-            }
-            for _ in 2..n {
-                at = d.below(at).unwrap_or(at);
-            }
-            to(d.last(at), Span::Inclusive)
-        }
+        '_' => to(d.first(down(d, from, n)?), Span::Lines),
+        '$' | 'L' => to(d.last(down(d, from, n)?), Span::Inclusive),
         'G' => {
             let at = match count {
                 Some(n) => nth_line(d, n),

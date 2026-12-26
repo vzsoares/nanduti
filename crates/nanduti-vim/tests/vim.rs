@@ -203,6 +203,43 @@ fn motions() {
 }
 
 #[test]
+fn underscore() {
+    table(&[
+        ("    foo |bar", "_", "    |foo bar"),
+        ("|    foo", "_", "    |foo"),
+        ("|    ", "_", "   | "),
+        ("a\n|\nb", "_", "a\n|\nb"),
+        ("  |a\n    b\nc", "2_", "  a\n    |b\nc"),
+        ("  |a\n    b\nc", "9_", "  a\n    b\n|c"),
+        ("a\n  |b", "2_", "a\n  |b"),
+        ("a\n  |b", "d2_", "a\n  |b"),
+        ("    foo |bar\n  x\nyy", "d_", "  |x\nyy"),
+        ("a\n    foo |bar\n  xyzzyxyz", "d_", "a\n  xyzzyx|yz"),
+        ("  |a\n  b\nc", "d2_", "|c"),
+        ("a\n    foo |bar\n  x", "c_z<esc>", "a\n|z\n  x"),
+        ("a\n    foo |bar\n  x", "y_", "a\n    foo |bar\n  x"),
+        ("  |a\n  b\nc", "y2_p", "  a\n  |a\n  b\n  b\nc"),
+        ("    foo |bar", "v_d", "    |ar"),
+        ("|    foo", "v_d", "|oo"),
+        ("  |a\n    bcd\ne", "v2_d", "  |cd\ne"),
+        ("  |a\n    bcd\ne", "V2_d", "|e"),
+        ("  |abc\n  defghij", "$_j", "  abc\n  |defghij"),
+        ("  |a\n    b\nc", ">2_", "  |    a\n        b\nc"),
+        ("      ab|c", "<_", "  ab|c"),
+        ("  |a\n  b\nc\nd", "d_.", "|c\nd"),
+        ("  |a\n  b", "d_u", "  |a\n  b"),
+        ("|a,_b", "f_", "a,|_b"),
+        ("|abc", "r_", "|_bc"),
+        ("|abc", "i_<esc>", "|_abc"),
+    ]);
+    let mut b = Bench::new("    foo |bar\nx");
+    b.keys("y_");
+    assert_eq!(b.reg(), ("    foo bar", true));
+    b.keys("\"_d_");
+    assert_eq!((b.marked().as_str(), b.reg().0), ("|x", "    foo bar"));
+}
+
+#[test]
 fn graphemes_are_one_step() {
     table(&[
         ("|e\u{301}x", "l", "e\u{301}|x"),

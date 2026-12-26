@@ -198,7 +198,7 @@ no modes, files or editor.
 - **Enter** or `ctrl+d` sends or saves in every mode. The quick prompt has many
   lines: `ctrl+j` or `alt+enter` starts a new one. When the daemon refuses, the
   field stays open with the reason above it.
-- **Move:** `h j k l`, arrows, `w b e W B E`, `0 ^ $`, `H L` (as `^ $`),
+- **Move:** `h j k l`, arrows, `w b e W B E`, `0 ^ $ _`, `H L` (as `^ $`),
   `gg G`, `f F t T ; ,`, `%`, with counts. `j` and `k` go by line.
 - **Change:** `d c y > <` with a motion or `iw aw iW aW ip ap`, quotes,
   brackets and `<>`; `dd cc yy D C Y x X s S r J ~ p P`, `i a I A o O`, `u`,

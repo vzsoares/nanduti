@@ -526,7 +526,7 @@ impl Vim {
         };
         self.want = match m.span {
             _ if end => Some(usize::MAX),
-            Span::Lines if go != Go::Key('\n') => Some(col),
+            Span::Lines if !matches!(go, Go::Key('\n' | '_')) => Some(col),
             _ => None,
         };
         buf.set_cursor(to);
@@ -583,7 +583,9 @@ impl Vim {
                     return Some((op, NOWHERE, false, at));
                 };
                 let (range, lines) = span(d, at, m, op);
-                Some((op, range, lines, at.min(m.to)))
+                // `y_` leaves the cursor where it is, though `_` may be left of it.
+                let from = if go == Go::Key('_') { at } else { at.min(m.to) };
+                Some((op, range, lines, from))
             }
             _ => None,
         }
