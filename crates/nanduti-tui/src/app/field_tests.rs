@@ -16,6 +16,8 @@ struct Rig {
     app: App,
     calls: Calls,
     refuse: Arc<Mutex<Vec<&'static str>>>,
+    /// What a refused call answers, when not `<method> refused`.
+    error: Arc<Mutex<Option<&'static str>>>,
     copied: Rc<RefCell<Vec<String>>>,
     dir: PathBuf,
 }
@@ -49,7 +51,8 @@ fn rig() -> Rig {
     let listener = UnixListener::bind(&socket).unwrap();
     let calls = Calls::default();
     let refuse = Arc::new(Mutex::new(Vec::new()));
-    let (log, no) = (Arc::clone(&calls), Arc::clone(&refuse));
+    let error = Arc::new(Mutex::new(None));
+    let (log, no, why) = (Arc::clone(&calls), Arc::clone(&refuse), Arc::clone(&error));
     thread::spawn(move || {
         for conn in listener.incoming().map_while(Result::ok) {
             let mut out = conn.try_clone().unwrap();
@@ -62,7 +65,8 @@ fn rig() -> Rig {
                     _ => json!({}),
                 };
                 let reply = if no.lock().unwrap().contains(&method.as_str()) {
-                    json!({ "error": { "message": format!("{method} refused") } })
+                    let why = why.lock().unwrap().map(str::to_owned);
+                    json!({ "error": { "message": why.unwrap_or_else(|| format!("{method} refused")) } })
                 } else {
                     json!({ "result": { "json": result, "text": "" } })
                 };
@@ -91,6 +95,7 @@ fn rig() -> Rig {
         app,
         calls,
         refuse,
+        error,
         copied,
         dir,
     }
@@ -218,6 +223,32 @@ fn every_field_takes_vim_keys_and_a_second_esc_to_drop_a_change() {
         assert!(r.field().is_none(), "{key}: enter in normal mode");
         let first = r.calls.lock().unwrap().first().map(|c| c.0.clone());
         assert_eq!(first.unwrap_or_default(), method, "{key}");
+    }
+}
+
+/// The daemon's refusals, as it words them.
+#[test]
+fn a_refusal_is_worded_for_a_person() {
+    for (key, method, daemon, shown) in [
+        (
+            "f\n",
+            "spawn",
+            "session s0 has no conversation to fork yet",
+            "one has no conversation to fork yet",
+        ),
+        (
+            "mx\n",
+            "move",
+            "group \"x\" does not exist; call agent-manager groups for the existing ones or agent-manager create-group to add it",
+            "no group \"x\": g makes one",
+        ),
+    ] {
+        let mut r = rig();
+        r.refuse.lock().unwrap().push(method);
+        *r.error.lock().unwrap() = Some(daemon);
+        r.press(key);
+        assert_eq!(r.note(), shown);
+        assert!(!r.text().is_empty(), "{key}: the box keeps the text");
     }
 }
 

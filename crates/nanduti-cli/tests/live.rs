@@ -1910,11 +1910,11 @@ fn tui_lists_spawns_and_sends_a_review() {
         .as_str()
         .expect("id")
         .to_string();
-    for target in [&beta, &alpha_id] {
+    for (target, name) in [(&beta, "beta"), (&alpha_id, "al-pha")] {
         e.ok(&["select", target]);
         assert!(
             e.until(Duration::from_secs(5), || screen()
-                .contains(&format!("  {target} · claude"))),
+                .contains(&format!("│ {name} · claude"))),
             "select {target} did not move the selection:\n{}",
             screen()
         );

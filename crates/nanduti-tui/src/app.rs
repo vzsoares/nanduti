@@ -286,6 +286,11 @@ impl App {
 
     /// A call whose failure or text goes to the flash line.
     fn act(&mut self, method: &str, params: Value) -> Option<Value> {
+        self.act_or(method, params, |e| e)
+    }
+
+    /// [`App::act`], with a failure reworded for a person.
+    fn act_or(&mut self, method: &str, params: Value, reword: impl FnOnce(String) -> String) -> Option<Value> {
         match self.call(method, params) {
             Ok(v) => {
                 let text = s(&v, "text");
@@ -295,7 +300,7 @@ impl App {
                 Some(v)
             }
             Err(e) => {
-                self.say(e);
+                self.say(reword(e));
                 None
             }
         }
@@ -894,7 +899,8 @@ impl App {
             }
             Purpose::Move(id) => {
                 let name = self.target(&Purpose::Move(id.clone()));
-                let moved = self.act("move", json!({ "session_id": id, "group": text })).is_some();
+                let params = json!({ "session_id": id, "group": text });
+                let moved = self.act_or("move", params, no_such_group).is_some();
                 if moved {
                     let group = if text.is_empty() { "the root group" } else { &text };
                     self.say(format!("moved {name} to {group}"));
@@ -916,12 +922,9 @@ impl App {
                     self.say("that session is gone");
                     return false;
                 };
-                let forked = self
-                    .act(
-                        "spawn",
-                        json!({ "name": text, "fork": id, "tool": src.tool, "group": src.group, "directory": src.directory, "worktree": false }),
-                    )
-                    .is_some();
+                let params = json!({ "name": text, "fork": id, "tool": src.tool, "group": src.group, "directory": src.directory, "worktree": false });
+                let named = |e: String| e.replace(&format!("session {}", src.id), &src.name);
+                let forked = self.act_or("spawn", params, named).is_some();
                 if forked {
                     self.say(format!("forked {} into {text}", src.name));
                 }
@@ -1582,6 +1585,17 @@ fn parent(path: &str) -> &str {
 
 fn label(group: &str) -> &str {
     if group.is_empty() { "the root group" } else { group }
+}
+
+/// The daemon's missing-group refusal is written for agents. Its quoted name is kept.
+fn no_such_group(e: String) -> String {
+    match e
+        .strip_prefix("group ")
+        .and_then(|r| r.rsplit_once(" does not exist; call "))
+    {
+        Some((group, _)) => format!("no group {group}: g makes one"),
+        None => e,
+    }
 }
 
 pub fn sh_quote(s: &str) -> String {

@@ -298,10 +298,16 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
     rx
 }
 
+/// Marks the one unit-test process that may run [`copy`].
+#[cfg(test)]
+const CHILD: &str = "NANDUTI_CLIP_CHILD";
+
 /// Sets the terminal clipboard by OSC 52, which tmux (set-clipboard on) and
 /// SSH carry through.
 pub fn osc52(s: &str) {
-    if cfg!(test) {
+    // A test must reach neither the user's terminal nor their clipboard.
+    #[cfg(test)]
+    if std::env::var_os(CHILD).is_none() {
         panic!("a test set the real clipboard");
     }
     let osc = format!("\x1b]52;c;{}\x07", base64(s.as_bytes()));
@@ -326,7 +332,9 @@ pub fn copy(s: &str) {
 }
 
 fn pbcopy(s: &str) {
+    // Without a UTF-8 locale pbcopy reads the bytes as MacRoman.
     let child = Command::new("pbcopy")
+        .env("LC_ALL", "en_US.UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

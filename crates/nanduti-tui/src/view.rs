@@ -216,7 +216,7 @@ fn details(app: &App, s: &Session) -> Vec<Line<'static>> {
     let dim = Style::default().fg(Color::DarkGray);
     let mut l = vec![Line::from(vec![
         Span::styled(s.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {} · {} · {}", s.id, s.tool, s.status), dim),
+        Span::styled(format!(" · {} · {}", s.tool, s.status), dim),
     ])];
     if s.sleeping {
         l.push(Line::from(Span::styled(
@@ -954,6 +954,25 @@ mod tests {
             !screen(&app, 90, 20).iter().any(|r| r.contains("scroll")),
             "any other key closes"
         );
+    }
+
+    #[test]
+    fn the_preview_header_shows_no_session_id() {
+        let mut app = app();
+        app.snap.sessions.push(crate::model::Session {
+            id: "18ee0246".into(),
+            name: "alpha".into(),
+            tool: "claude".into(),
+            status: "starting".into(),
+            ..Default::default()
+        });
+        app.rows = vec![Row::Session {
+            id: "18ee0246".into(),
+            depth: 0,
+        }];
+        let rows = screen(&app, 100, 20).join("\n");
+        assert!(rows.contains("alpha · claude · starting"), "{rows}");
+        assert!(!rows.contains("18ee0246"), "{rows}");
     }
 
     #[test]

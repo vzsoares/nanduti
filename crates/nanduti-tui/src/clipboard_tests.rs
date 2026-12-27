@@ -146,3 +146,57 @@ fn a_cancel_from_another_thread_kills_the_read_at_once() {
     let again = read_with(&d, &cancel, 5000).mac(&bin);
     assert_eq!(again, Err(Error::Timeout), "a cancelled read starts nothing");
 }
+
+const ACCENTS: &str = "Olá, ação, coração — R$ 9,90";
+
+/// Runs [`copy`] in a child, whose stdout is a pipe, with only a stand-in
+/// pbcopy on PATH. Like the real one, it reads UTF-8 under a UTF-8 locale and
+/// MacRoman otherwise.
+#[test]
+fn a_copy_keeps_accents_in_any_locale() {
+    if std::env::var_os(CHILD).is_some() {
+        copy(ACCENTS);
+        return;
+    }
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let d = dir("accents");
+    let got = d.join("got");
+    let bin = stub(
+        &d,
+        &format!(
+            r#"case "${{LC_ALL:-${{LC_CTYPE:-$LANG}}}}" in
+*UTF-8) cat > '{got}';;
+*) /usr/bin/iconv -f MACROMAN -t UTF-8 > '{got}';;
+esac"#,
+            got = got.display()
+        ),
+    );
+    assert!(fs::rename(bin, d.join("pbcopy")).is_ok());
+    let envs: [&[(&str, &str)]; 5] = [
+        &[],
+        &[("LANG", "C")],
+        &[("LC_CTYPE", "C")],
+        &[("LC_ALL", "C"), ("LC_CTYPE", "en_US.UTF-8")],
+        &[("LANG", "pt_BR.ISO8859-1")],
+    ];
+    for env in envs {
+        let _ = fs::remove_file(&got);
+        let out = std::env::current_exe().and_then(|exe| {
+            Command::new(exe)
+                .args(["clipboard::tests::a_copy_keeps_accents_in_any_locale"])
+                .args(["--exact", "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", format!("{}:/bin", d.display()))
+                .envs(env.iter().copied())
+                .output()
+        });
+        let out = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let osc = format!("\x1b]52;c;{}\x07", base64(ACCENTS.as_bytes()));
+        assert!(out.is_ok_and(|o| o.contains(&osc)), "{env:?}");
+        let text = fs::read_to_string(&got).unwrap_or_default();
+        assert_eq!(text, ACCENTS, "{env:?}");
+    }
+}
