@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use super::*;
+use crate::app::After;
 use crate::model::{Row, Session};
 use crate::textbox::SharedRegisters;
 
@@ -62,6 +63,9 @@ fn rig() -> Rig {
                 let result = match method.as_str() {
                     "settings.list" => settings(),
                     "limits" => json!({ "max_message_bytes": 20_000 }),
+                    "spawn" if v["params"]["name"] == "" => json!({ "name": "claude-ab12" }),
+                    "spawn" => json!({ "name": v["params"]["name"] }),
+                    "delete-group" => json!({ "removed": ["work", "work/api"], "moved": ["18ee0246", "d11d6622"] }),
                     _ => json!({}),
                 };
                 let reply = if no.lock().unwrap().contains(&method.as_str()) {
@@ -242,6 +246,24 @@ fn a_refusal_is_worded_for_a_person() {
             "group \"x\" does not exist; call agent-manager groups for the existing ones or agent-manager create-group to add it",
             "no group \"x\": g makes one",
         ),
+        (
+            "f\n",
+            "spawn",
+            "a session named \"one-fork\" already runs in the root group (id 18ee0246); message it with agent-manager send or pick another name",
+            "\"one-fork\" already runs in the root group: pick another name",
+        ),
+        (
+            " hi\n",
+            "tui.type",
+            "session s0 is not running; revive it with agent-manager revive first",
+            "one is not running: v in the list revives it",
+        ),
+        (
+            " hi\n",
+            "tui.type",
+            "session s0 was asleep and did not come back in time, so nothing was typed into it; open it to see why",
+            "one was asleep and did not come back in time, so nothing was typed into it; open it to see why",
+        ),
     ] {
         let mut r = rig();
         r.refuse.lock().unwrap().push(method);
@@ -250,6 +272,82 @@ fn a_refusal_is_worded_for_a_person() {
         assert_eq!(r.note(), shown);
         assert!(!r.text().is_empty(), "{key}: the box keeps the text");
     }
+}
+
+/// The flash line after `keys`, with `method` refused in the daemon's words.
+fn flash(r: &mut Rig, keys: &str, refusal: Option<(&'static str, &'static str)>) -> String {
+    r.refuse.lock().unwrap().extend(refusal.map(|x| x.0));
+    *r.error.lock().unwrap() = refusal.map(|x| x.1);
+    r.press(keys);
+    r.app.flash_text().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn the_list_answers_without_ids_or_agent_words() {
+    let still = "session s0 is still running; revive brings back an agent that exited";
+    assert_eq!(
+        flash(&mut rig(), "v", Some(("tui.revive", still))),
+        "one is already running"
+    );
+    let gone = flash(&mut rig(), "Ry", Some(("tui.restart", "no session s0")));
+    assert_eq!(gone, "that session is gone");
+
+    let mut r = rig();
+    r.press("f");
+    r.ctrl('u');
+    assert_eq!(flash(&mut r, "\n", None), "forked one into claude-ab12");
+
+    let mut r = rig();
+    open(&mut r, "Gd");
+    let deleted = flash(&mut r, "y", None);
+    assert_eq!(
+        deleted,
+        "deleted group work and 1 under it; 2 session(s) moved to the root group"
+    );
+}
+
+#[test]
+fn a_terminal_row_refuses_what_only_agents_have() {
+    for (key, shown) in [
+        ("m", "one is a terminal: only agent sessions move"),
+        ("f", "one is a terminal: it has no conversation to fork"),
+        ("Ry", "one is a terminal: it has no conversation to restart"),
+        ("v", "one is already running"),
+    ] {
+        let mut r = rig();
+        r.app.snap.sessions[0].terminal = true;
+        assert_eq!(flash(&mut r, key, None), shown);
+        assert!(r.field().is_none(), "{key}");
+        assert!(r.calls.lock().unwrap().is_empty(), "{key}: the daemon was asked");
+    }
+}
+
+#[test]
+fn review_comments_a_stopped_session_refused_are_kept() {
+    let mut r = rig();
+    let file = r.dir.join("s0.comments");
+    fs::write(&file, "# head\na.rs:1: why\n").unwrap();
+    r.refuse.lock().unwrap().push("tui.review-send");
+    *r.error.lock().unwrap() = Some("session s0 is not running; revive it first");
+    r.app.after(After::Review {
+        id: "s0".into(),
+        repo: r.dir.display().to_string(),
+        file: file.clone(),
+        subject: "x".into(),
+    });
+    assert_eq!(
+        r.app.flash_text(),
+        Some("one is not running: v in the list revives it; your comments are kept: ctrl+r opens them again")
+    );
+    assert!(fs::read_to_string(&file).unwrap().contains("a.rs:1: why"));
+}
+
+#[test]
+fn the_y_menu_copies_through_the_app_clipboard() {
+    let mut r = rig();
+    r.app.snap.sessions[0].name = "olá".into();
+    assert_eq!(flash(&mut r, "yn", None), "copied the name");
+    assert_eq!(*r.copied.borrow(), ["olá"]);
 }
 
 #[test]
@@ -318,7 +416,7 @@ fn a_refused_text_stays_in_its_field() {
 fn a_prompt_to_a_stopped_or_archived_session_names_it() {
     let mut r = rig();
     r.refuse.lock().unwrap().push("tui.type");
-    r.app.snap.sessions[0].running = false;
+    *r.error.lock().unwrap() = Some("session s0 is not running; revive it with agent-manager revive first");
     r.press(" hi\n");
     assert_eq!(r.note(), "one is not running: v in the list revives it");
     r.app.snap.sessions.clear();

@@ -1104,10 +1104,18 @@ fn own_message(d: &Daemon, id: i64, me: Option<&str>, from: Option<&str>) -> Rpc
 
 fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
-    let me = ctx.require(d)?;
-    let sid = own_message(d, id, Some(&me.id), None)?.session_id;
-    if !d.store().cancel_message(id, &me.id, now_ns())? {
-        let m = own_message(d, id, Some(&me.id), None)?;
+    let me = ctx.optional(d)?.map(|s| s.id);
+    let find = || match &me {
+        Some(me) => own_message(d, id, Some(me), None),
+        // The user, outside every session, takes back anyone's.
+        None => d
+            .store()
+            .message(id)?
+            .ok_or_else(|| RpcError::new(format!("message {id} does not exist, or has aged out of the log"))),
+    };
+    let sid = find()?.session_id;
+    if !d.store().cancel_message(id, me.as_deref(), now_ns())? {
+        let m = find()?;
         if m.cancelled_at != 0 {
             return Err(RpcError::new(format!("message {id} is already cancelled")));
         }
@@ -1123,7 +1131,7 @@ fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     d.changed(&sid);
     d.kick(Kick::Deliver(sid.clone()));
     out(
-        json!({ "message_id": id, "session_id": sid }),
+        json!({ "message_id": id, "session_id": sid, "taken_back": me.is_none() }),
         format!("cancelled message {id} to session {sid}; it will not be typed in"),
     )
 }
@@ -1142,6 +1150,7 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let mut state = m.status().to_string();
     let mut reason = match state.as_str() {
         "cancelled" if delivery::bounced(&d.store(), &m)? => "it was returned to you, its sender, in a notice, because that session ended before reading it; it was never typed in".to_string(),
+        "cancelled" if m.taken_back => "the user took it back before it was typed in, so that session never saw it".to_string(),
         "cancelled" => "it was withdrawn before it was typed in, so that session never saw it".to_string(),
         "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away, or could not press Enter or finish typing it. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
         "dropped" => "Agent Manager could not type it into the pane, and never retries a message; send it again".to_string(),

@@ -76,7 +76,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd(
                 "cancel-message",
                 "cancel-message <message-id> [--json]",
-                "withdraw a message you sent that is still queued",
+                "withdraw a message you sent that is still queued; outside every session, anyone's",
             ),
             cmd(
                 "read",

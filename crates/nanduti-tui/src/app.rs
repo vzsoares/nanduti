@@ -284,13 +284,8 @@ impl App {
         Err("cannot reach the nanduti daemon".into())
     }
 
-    /// A call whose failure or text goes to the flash line.
+    /// A call whose text, or failure in words for a person, goes to the flash line.
     fn act(&mut self, method: &str, params: Value) -> Option<Value> {
-        self.act_or(method, params, |e| e)
-    }
-
-    /// [`App::act`], with a failure reworded for a person.
-    fn act_or(&mut self, method: &str, params: Value, reword: impl FnOnce(String) -> String) -> Option<Value> {
         match self.call(method, params) {
             Ok(v) => {
                 let text = s(&v, "text");
@@ -300,7 +295,7 @@ impl App {
                 Some(v)
             }
             Err(e) => {
-                self.say(reword(e));
+                self.say(for_a_person(e, &self.snap));
                 None
             }
         }
@@ -641,6 +636,7 @@ impl App {
                     let id = s(&v["json"], "id");
                     self.refresh();
                     if let Some(t) = self.snap.session(&id).cloned() {
+                        self.say(format!("opened {}", t.name));
                         self.attach(&t);
                     }
                 }
@@ -668,6 +664,9 @@ impl App {
             KeyCode::Char('C') => self.say("SSH connections are not part of nanduti"),
             KeyCode::Char('f') => {
                 if let Some(s) = sel {
+                    if s.terminal {
+                        return self.say(format!("{} is a terminal: it has no conversation to fork", s.name));
+                    }
                     self.open_field(Purpose::Fork(s.id), &format!("{}-fork", s.name));
                 }
             }
@@ -700,6 +699,9 @@ impl App {
             },
             KeyCode::Char('m') => {
                 if let Some(s) = sel {
+                    if s.terminal {
+                        return self.say(format!("{} is a terminal: only agent sessions move", s.name));
+                    }
                     self.open_field(Purpose::Move(s.id), &s.group);
                 }
             }
@@ -716,6 +718,10 @@ impl App {
             }
             KeyCode::Char('R') => {
                 if let Some(s) = sel {
+                    // The daemon would close the shell, then refuse to restart it.
+                    if s.terminal {
+                        return self.say(format!("{} is a terminal: it has no conversation to restart", s.name));
+                    }
                     self.confirm(
                         Confirm::Restart(s.id.clone()),
                         format!("restart {} with a fresh conversation?", s.name),
@@ -790,6 +796,9 @@ impl App {
             }
             KeyCode::Char('v') => {
                 if let Some(s) = sel {
+                    if s.terminal && s.running {
+                        return self.say(format!("{} is already running", s.name));
+                    }
                     self.act("tui.revive", json!({ "id": s.id }));
                 }
             }
@@ -816,7 +825,7 @@ impl App {
                 Some(Row::Group { path, count, .. }) => {
                     self.confirm(
                         Confirm::DeleteGroup(path.clone()),
-                        format!("delete group {path}? its {count} session(s) move to the parent"),
+                        format!("delete group {path}? its {count} session(s) move to the root group"),
                     );
                 }
                 Some(Row::Session { .. }) => {
@@ -900,7 +909,7 @@ impl App {
             Purpose::Move(id) => {
                 let name = self.target(&Purpose::Move(id.clone()));
                 let params = json!({ "session_id": id, "group": text });
-                let moved = self.act_or("move", params, no_such_group).is_some();
+                let moved = self.act("move", params).is_some();
                 if moved {
                     let group = if text.is_empty() { "the root group" } else { &text };
                     self.say(format!("moved {name} to {group}"));
@@ -909,11 +918,9 @@ impl App {
             }
             Purpose::Quick(id) => {
                 let sent = text.is_empty() || self.act("tui.type", json!({ "id": id, "text": text })).is_some();
-                let name = self.field().map_or_else(String::new, |f| f.target.clone());
-                match self.snap.session(&id).map(|s| s.running) {
-                    None if !sent => self.say(format!("{name} is no longer in the list: nothing was sent")),
-                    Some(false) if !sent => self.say(format!("{name} is not running: v in the list revives it")),
-                    _ => {}
+                if !sent && self.snap.session(&id).is_none() {
+                    let name = self.field().map_or_else(String::new, |f| f.target.clone());
+                    self.say(format!("{name} is no longer in the list: nothing was sent"));
                 }
                 sent
             }
@@ -923,12 +930,12 @@ impl App {
                     return false;
                 };
                 let params = json!({ "name": text, "fork": id, "tool": src.tool, "group": src.group, "directory": src.directory, "worktree": false });
-                let named = |e: String| e.replace(&format!("session {}", src.id), &src.name);
-                let forked = self.act_or("spawn", params, named).is_some();
-                if forked {
-                    self.say(format!("forked {} into {text}", src.name));
-                }
-                forked
+                let Some(v) = self.act("spawn", params) else {
+                    return false;
+                };
+                // The daemon names a fork that was given none.
+                self.say(format!("forked {} into {}", src.name, s(&v["json"], "name")));
+                true
             }
             Purpose::NewSession { group, directory } => {
                 if text.is_empty() {
@@ -1009,7 +1016,17 @@ impl App {
                 self.open_archived();
             }
             Confirm::DeleteGroup(path) => {
-                self.act("delete-group", json!({ "path": path }));
+                if let Some(v) = self.act("delete-group", json!({ "path": path })) {
+                    let count = |k: &str| v["json"][k].as_array().map_or(0, Vec::len);
+                    let mut text = format!("deleted group {path}");
+                    if count("removed") > 1 {
+                        text += &format!(" and {} under it", count("removed") - 1);
+                    }
+                    if count("moved") > 0 {
+                        text += &format!("; {} session(s) moved to the root group", count("moved"));
+                    }
+                    self.say(text);
+                }
             }
             Confirm::KillAll(group) => {
                 let ids: Vec<String> = self
@@ -1051,7 +1068,7 @@ impl App {
             self.say(format!("{} has no {what}", sel.name));
             return;
         }
-        clipboard::osc52(&text);
+        (self.copy)(&text);
         self.say(format!("copied the {what}"));
     }
 
@@ -1499,6 +1516,8 @@ impl App {
                         .collect();
                     let _ = std::fs::write(&file, header);
                     self.say(format!("sent {} review comment(s)", notes.len()));
+                } else if let Some((why, _)) = self.flash.take() {
+                    self.say(format!("{why}; your comments are kept: ctrl+r opens them again"));
                 }
             }
             After::Switch { id, file } => {
@@ -1587,15 +1606,30 @@ fn label(group: &str) -> &str {
     if group.is_empty() { "the root group" } else { group }
 }
 
-/// The daemon's missing-group refusal is written for agents. Its quoted name is kept.
-fn no_such_group(e: String) -> String {
-    match e
-        .strip_prefix("group ")
-        .and_then(|r| r.rsplit_once(" does not exist; call "))
-    {
-        Some((group, _)) => format!("no group {group}: g makes one"),
-        None => e,
+/// A daemon refusal without the ids and commands it holds for agents.
+fn for_a_person(e: String, snap: &model::Snapshot) -> String {
+    if e.strip_prefix("no session ").is_some_and(|id| !id.contains(' ')) {
+        return "that session is gone".into();
     }
+    let mut e = e;
+    for s in &snap.sessions {
+        e = e.replace(&format!("session {}", s.id), &s.name);
+    }
+    let cut = |sep: &str| e.split_once(sep).map(|(head, _)| head);
+    if let Some(group) = cut(" does not exist; call ").and_then(|h| h.strip_prefix("group ")) {
+        return format!("no group {group}: g makes one");
+    }
+    if let Some(taken) = cut("; message it with ").and_then(|h| h.strip_prefix("a session named ")) {
+        let taken = taken.rsplit_once(" (id ").map_or(taken, |(head, _)| head);
+        return format!("{taken}: pick another name");
+    }
+    if let Some(name) = cut(" is not running; revive it") {
+        return format!("{name} is not running: v in the list revives it");
+    }
+    if let Some(name) = cut(" is still running; revive ") {
+        return format!("{name} is already running");
+    }
+    e
 }
 
 pub fn sh_quote(s: &str) -> String {

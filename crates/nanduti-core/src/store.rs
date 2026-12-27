@@ -140,6 +140,7 @@ const MIGRATIONS: &[&str] = &[
      UPDATE sessions SET rest_notice_at = (CAST(strftime('%s', 'now') AS INTEGER) + 1) * 1000000000
       WHERE status IN ('idle', 'finished') OR created_at < (CAST(strftime('%s', 'now') AS INTEGER) - 86400) * 1000000000",
     "ALTER TABLE sessions ADD COLUMN sleeping INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE session_inbox ADD COLUMN taken_back INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// Unix nanoseconds, as agent-manager stores times.
@@ -309,6 +310,9 @@ pub struct InboxMessage {
     /// Written by the daemon about its sender, which did not send it: the
     /// first line is the daemon's, the rest is that session's output.
     pub auto: bool,
+    /// Cancelled by a caller with no session, so not by its sender. Set in the
+    /// same write as `cancelled_at`; the zen-inbox cockpit reads it.
+    pub taken_back: bool,
 }
 
 /// A session that has sent its parent nothing since it was last given work.
@@ -377,10 +381,11 @@ fn inbox_row(r: &Row) -> rusqlite::Result<InboxMessage> {
         cancelled_at: r.get(13)?,
         replaced_by: r.get(14)?,
         auto: r.get::<_, i64>(15)? != 0,
+        taken_back: r.get::<_, i64>(16)? != 0,
     })
 }
 
-const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at, cancelled_at, replaced_by, auto";
+const INBOX_COLS: &str = "id, session_id, sender_id, sender_name, body, fingerprint, sent_at, claimed_at, delivered_at, dropped_at, unsubmitted_at, submitted_at, read_at, cancelled_at, replaced_by, auto, taken_back";
 
 /// Times the sender of `m` had messages typed into ?1 since ?2. Messages
 /// typed in together share one `claimed_at`.
@@ -1039,10 +1044,12 @@ impl Store {
         )? > 0)
     }
 
-    /// Withdraw the sender's own message while nothing has claimed it.
-    pub fn cancel_message(&self, id: i64, sender_id: &str, at: i64) -> rusqlite::Result<bool> {
+    /// Withdraw a message while nothing has claimed it: the `sender_id`'s own,
+    /// or with None, a caller with no session, anyone's.
+    pub fn cancel_message(&self, id: i64, sender_id: Option<&str>, at: i64) -> rusqlite::Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE session_inbox SET cancelled_at = ?3, delivered_at = ?3 WHERE id = ?1 AND sender_id = ?2 AND claimed_at = 0 AND delivered_at = 0",
+            "UPDATE session_inbox SET cancelled_at = ?3, delivered_at = ?3, taken_back = ?2 IS NULL
+             WHERE id = ?1 AND (?2 IS NULL OR sender_id = ?2) AND claimed_at = 0 AND delivered_at = 0",
             params![id, sender_id, at],
         )? > 0)
     }
@@ -1058,7 +1065,7 @@ impl Store {
         limits: InboxLimits,
     ) -> RpcResult<(i64, InboxMessage)> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.cancel_message(old, &m.sender_id, m.sent_at)?;
+        self.cancel_message(old, Some(&m.sender_id), m.sent_at)?;
         let was = self
             .message(old)?
             .ok_or_else(|| not_found("message", &old.to_string()))?;
@@ -1584,9 +1591,9 @@ mod tests {
         let send = |body: &str| s.enqueue(&msg("r", "s", body, t), DEFAULT_INBOX_LIMITS).unwrap();
         let first = send("one");
         let second = send("two");
-        assert!(!s.cancel_message(first, "x", t).unwrap(), "another sender");
-        assert!(s.cancel_message(first, "s", t).unwrap());
-        assert!(!s.cancel_message(first, "s", t).unwrap(), "already cancelled");
+        assert!(!s.cancel_message(first, Some("x"), t).unwrap(), "another sender");
+        assert!(s.cancel_message(first, Some("s"), t).unwrap());
+        assert!(!s.cancel_message(first, Some("s"), t).unwrap(), "already cancelled");
         assert!(!s.claim_message(first, t).unwrap());
         assert_eq!(
             s.head_message("r", t, DEFAULT_INBOX_LIMITS).unwrap().unwrap().id,
@@ -1599,10 +1606,30 @@ mod tests {
         assert_eq!((kept.delivered_at, kept.dropped_at, kept.read_at), (t, 0, 0));
         send("one");
         assert!(s.claim_message(second, t).unwrap());
-        assert!(!s.cancel_message(second, "s", t).unwrap(), "claimed");
+        assert!(!s.cancel_message(second, Some("s"), t).unwrap(), "claimed");
         s.mark_delivered("r", t, t).unwrap();
         s.release_claim("r", t).unwrap();
-        assert!(!s.cancel_message(second, "s", t).unwrap(), "delivered");
+        assert!(!s.cancel_message(second, Some("s"), t).unwrap(), "delivered");
+    }
+
+    #[test]
+    fn no_session_takes_back_any_unclaimed_message() {
+        let s = Store::open_memory().unwrap();
+        let t = now_ns();
+        let send = |body: &str| s.enqueue(&msg("r", "s", body, t), DEFAULT_INBOX_LIMITS).unwrap();
+        let (own, taken, typed) = (send("one"), send("two"), send("three"));
+        assert!(!s.cancel_message(own, Some(""), t).unwrap(), "an empty id is no caller");
+        assert!(s.cancel_message(own, Some("s"), t).unwrap());
+        assert!(s.cancel_message(taken, None, t).unwrap());
+        assert!(!s.cancel_message(taken, None, t).unwrap(), "already taken back");
+        assert!(s.claim_message(typed, t).unwrap());
+        assert!(!s.cancel_message(typed, None, t).unwrap(), "claimed");
+        let row = |id| s.message(id).unwrap().unwrap();
+        assert!(!row(own).taken_back);
+        assert!(row(taken).taken_back);
+        assert_eq!(row(taken).status(), "cancelled");
+        assert!(!row(typed).taken_back);
+        assert_eq!(row(typed).cancelled_at, 0);
     }
 
     #[test]
@@ -1698,7 +1725,7 @@ mod tests {
                 ids.iter()
                     .map(|id| {
                         gate.wait();
-                        canceller.cancel_message(*id, "s", t).unwrap()
+                        canceller.cancel_message(*id, Some("s"), t).unwrap()
                     })
                     .collect::<Vec<_>>()
             });
@@ -1734,7 +1761,7 @@ mod tests {
         s.migrate().unwrap();
         let m = s.message(id).unwrap().unwrap();
         assert_eq!((m.status(), m.body.as_str(), m.replaced_by), ("queued", "made up", 0));
-        assert!(s.cancel_message(id, "s", now_ns()).unwrap());
+        assert!(s.cancel_message(id, Some("s"), now_ns()).unwrap());
     }
 
     /// Parent `p` and its child `c`, started with a prompt at time 100.
@@ -1807,7 +1834,7 @@ mod tests {
             .enqueue(&msg("p", "c", "progress", min(1)), DEFAULT_INBOX_LIMITS)
             .unwrap();
         assert!(!silent(&s), "a queued report counts");
-        s.cancel_message(report, "c", min(1)).unwrap();
+        s.cancel_message(report, Some("c"), min(1)).unwrap();
         assert!(silent(&s), "a cancelled one does not");
         typed(&s, "p", "c", "done", min(2));
         assert!(!silent(&s));

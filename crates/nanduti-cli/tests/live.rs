@@ -831,6 +831,64 @@ fn a_cancelled_message_is_kept_and_never_typed() {
     assert_eq!(e.status_of(&sender, old)["state"], "cancelled");
 }
 
+#[test]
+fn a_caller_with_no_session_takes_back_any_queued_message() {
+    let e = Env::new();
+    let (sender, other) = (e.spawn("sender", ""), e.spawn("other", ""));
+    let (target, pane) = spawn_with_draft(&e, "target");
+    let id_of = |v: &Value| v["message_id"].as_i64().expect("id").to_string();
+    let theirs = id_of(&send_as(&e, &sender, &target, "taken-body"));
+    let kept = id_of(&send_as(&e, &sender, &target, "kept-body"));
+    let users = send_from_outside(&e, &target, "user-body").to_string();
+
+    for id in [&theirs, &users] {
+        let o = e.run_as(&other, &["cancel-message", id]);
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("was not sent by this session"), "{err}");
+    }
+    for id in [&theirs, &users] {
+        let v = e.json(&["cancel-message", id]);
+        assert_eq!((&v["session_id"], &v["taken_back"]), (&json!(target), &json!(true)));
+    }
+    let o = e.run(&["cancel-message", &theirs]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is already cancelled"));
+    let o = e.run(&["cancel-message", "999"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("message 999 does not exist"));
+    let st = e.status_of(&sender, theirs.parse().expect("number"));
+    assert_eq!(st["state"], "cancelled");
+    assert!(
+        st["reason"]
+            .as_str()
+            .expect("reason")
+            .starts_with("the user took it back"),
+        "{st}"
+    );
+    fits_message_status_schema(&st);
+
+    clear_draft(&e, &pane);
+    assert!(e.until(Duration::from_secs(20), || times_typed(&e, "kept-body") == 1));
+    let o = e.run(&["cancel-message", &kept]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("so it cannot be cancelled"));
+    assert_eq!(times_typed(&e, "taken-body") + times_typed(&e, "user-body"), 0);
+}
+
+/// Where a lost message was taken back and sent on, the original must not follow.
+#[test]
+fn a_restored_session_does_not_get_what_was_taken_back() {
+    let e = Env::new();
+    let (target, _) = spawn_with_draft(&e, "target");
+    let taken = send_from_outside(&e, &target, "forwarded-body");
+    send_from_outside(&e, &target, "waiting-body");
+    e.ok(&["kill", &target]);
+    e.ok(&["archive", &target, "--force"]);
+    e.ok(&["cancel-message", &taken.to_string()]);
+    e.ok(&["archive", &target, "--restore"]);
+    e.ok(&["revive", &target]);
+    assert!(e.until(Duration::from_secs(20), || times_typed(&e, "waiting-body") == 1));
+    assert_eq!(times_typed(&e, "forwarded-body"), 0);
+}
+
 /// A session started from inside `parent`'s pane, once its first turn ended.
 fn spawn_from(e: &Env, parent: &str, name: &str) -> String {
     let o = e.run_as(parent, &["spawn", "--name", name, "--prompt", "made-up work", "--json"]);
@@ -1729,9 +1787,25 @@ fn cli_contract_texts_and_exit_codes() {
     let o = e.run(&["create-group", "nope/x"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("parent group \"nope\" does not exist; create it first"));
     let id = e.spawn("w", "");
-    // The panel rewords this refusal by these words.
-    let o = e.run(&["move", &id, "nope"]);
-    assert!(String::from_utf8_lossy(&o.stderr).contains("group \"nope\" does not exist; call "));
+    // The panel rewords these refusals by these words.
+    for (args, words) in [
+        (
+            &["move", &id, "nope"][..],
+            "group \"nope\" does not exist; call ".to_string(),
+        ),
+        (
+            &["spawn", "--name", "w", "--directory", "/"],
+            format!("a session named \"w\" already runs in the root group (id {id}); message it with "),
+        ),
+        (
+            &["revive", &id],
+            format!("session {id} is still running; revive brings back"),
+        ),
+    ] {
+        let o = e.run(args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(&words), "{args:?}: {err}");
+    }
     let o = e
         .cmd(&["send", &id, "hi"])
         .env("AGENT_MANAGER_SESSION_ID", &id)

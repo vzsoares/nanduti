@@ -1841,7 +1841,9 @@ mod bounce_tests {
     fn a_withdrawn_message_does_not_read_as_returned() {
         let fx = Fx::new(&["gone", "ann"]);
         let withdrawn = fx.send("ann", "gone", "never mind");
-        fx.d.store().cancel_message(withdrawn, "ann", now_ns()).expect("cancel");
+        fx.d.store()
+            .cancel_message(withdrawn, Some("ann"), now_ns())
+            .expect("cancel");
         fx.send("ann", "gone", "kept");
         fx.archive("gone", true);
         let row = fx.row(withdrawn);
