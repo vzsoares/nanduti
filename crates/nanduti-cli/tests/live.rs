@@ -873,6 +873,81 @@ fn a_caller_with_no_session_takes_back_any_queued_message() {
     assert_eq!(times_typed(&e, "taken-body") + times_typed(&e, "user-body"), 0);
 }
 
+/// The three callers that count as sessions: the desk cockpit takes back any
+/// queued message; another terminal running the same command and an agent do not.
+#[test]
+fn only_the_verified_cockpit_takes_back_from_inside_a_session() {
+    let e = Env::new();
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    std::os::unix::fs::symlink("/bin/bash", bin.join("zen-inbox")).expect("link bash");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!(
+        "{}:{}:{}",
+        bin.display(),
+        fixtures.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let e = e.with("PATH", &path);
+    let (sender, agent) = (e.spawn("sender", ""), e.spawn("agent", ""));
+    let (target, _) = spawn_with_draft(&e, "target");
+    let id = send_as(&e, &sender, &target, "taken-body")["message_id"]
+        .as_i64()
+        .expect("id")
+        .to_string();
+
+    let o = e.run_as(&agent, &["cancel-message", &id]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("was not sent by this session"), "{err}");
+
+    let out = e.dir.path().join("cancel");
+    let mut terminals = Vec::new();
+    for name in ["helper", "cockpit"] {
+        let dir = e.work().join(name);
+        std::fs::create_dir_all(&dir).expect("terminal dir");
+        std::fs::write(
+            dir.join("watch"),
+            format!(
+                "export NANDUTI_HOME='{home}' NANDUTI_TMUX_SOCKET=ntest TMUX_TMPDIR='{tmux}'\n\
+                 '{exe}' cancel-message {id} --json > '{out}.{name}' 2>&1\n\
+                 echo $? > '{out}.{name}.code'\n",
+                home = e.home().display(),
+                tmux = e.dir.path().join("tmux").display(),
+                exe = env!("CARGO_BIN_EXE_nanduti"),
+                out = out.display(),
+            ),
+        )
+        .expect("watch script");
+        terminals.push(json!({ "name": name, "group": "chief", "directory": dir, "command": "zen-inbox watch" }));
+        let config = json!({
+            "version": 1,
+            "groups": [{ "name": "chief", "path": e.work() }],
+            "terminals": terminals,
+        });
+        for flags in [&[][..], &["--terminals"]] {
+            let o = import_json(&e, flags, &config);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        let read = |ext: &str| std::fs::read_to_string(format!("{}.{name}{ext}", out.display())).unwrap_or_default();
+        assert!(
+            e.until(Duration::from_secs(30), || !read(".code").is_empty()),
+            "{name} never ran"
+        );
+        let state = e.status_of(&sender, id.parse().expect("number"))["state"].clone();
+        if name == "helper" {
+            assert!(read("").contains("was not sent by this session"), "{}", read(""));
+            assert_ne!(state, "cancelled");
+        } else {
+            assert_eq!(read(".code").trim(), "0", "{}", read(""));
+            let v: Value = serde_json::from_str(&read("")).expect("json");
+            assert_eq!(v["taken_back"], true);
+            assert_eq!(state, "cancelled");
+        }
+    }
+    assert_eq!(times_typed(&e, "taken-body"), 0);
+}
+
 /// Where a lost message was taken back and sent on, the original must not follow.
 #[test]
 fn a_restored_session_does_not_get_what_was_taken_back() {

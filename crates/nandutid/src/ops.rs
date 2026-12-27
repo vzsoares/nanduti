@@ -1104,10 +1104,14 @@ fn own_message(d: &Daemon, id: i64, me: Option<&str>, from: Option<&str>) -> Rpc
 
 fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
-    let me = ctx.optional(d)?.map(|s| s.id);
+    // 1431.8: the desk cockpit is the user, though it runs in a terminal session.
+    let me = ctx
+        .optional(d)?
+        .filter(|s| !(s.is_terminal() && verify_cockpit(d, ctx.peer).is_ok()))
+        .map(|s| s.id);
     let find = || match &me {
         Some(me) => own_message(d, id, Some(me), None),
-        // The user, outside every session, takes back anyone's.
+        // The user takes back anyone's.
         None => d
             .store()
             .message(id)?

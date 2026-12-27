@@ -273,7 +273,8 @@ relaunched.
   `send --from <name>` to a caller with no session.
 - `cancel-message` (`cancel_message`) withdraws your own message while it is
   still queued or held; `message-status` then reads `cancelled`. A caller with
-  no session, which is the user, takes back anyone's; the row then has
+  no session and the verified desk cockpit (`user-terminal`), which are the
+  user, take back anyone's; the row then has
   `taken_back` set and `message-status` says the user did it.
 - `send --replaces <id>` (`send_session` `replaces`) corrects your earlier
   message to the same session: one still waiting is withdrawn, and if it was
