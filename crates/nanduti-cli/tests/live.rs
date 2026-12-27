@@ -893,17 +893,16 @@ fn only_the_verified_cockpit_takes_back_from_inside_a_session() {
     let (target, _) = spawn_with_draft(&e, "target");
     let id = send_as(&e, &sender, &target, "taken-body")["message_id"]
         .as_i64()
-        .expect("id")
-        .to_string();
-
-    let o = e.run_as(&agent, &["cancel-message", &id]);
+        .expect("id");
+    let o = e.run_as(&agent, &["cancel-message", &id.to_string()]);
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("was not sent by this session"), "{err}");
 
     let out = e.dir.path().join("cancel");
-    let mut terminals = Vec::new();
-    for name in ["helper", "cockpit"] {
+    let read = |name: &str| std::fs::read_to_string(format!("{}.{name}", out.display())).unwrap_or_default();
+    let ran = |name: &str| e.until(Duration::from_secs(30), || !read(&format!("{name}.code")).is_empty());
+    let watch = |name: &str, id: i64| {
         let dir = e.work().join(name);
         std::fs::create_dir_all(&dir).expect("terminal dir");
         std::fs::write(
@@ -919,6 +918,25 @@ fn only_the_verified_cockpit_takes_back_from_inside_a_session() {
             ),
         )
         .expect("watch script");
+        dir
+    };
+
+    // A process that outlives its shell has no pane among its parents.
+    let orphan = watch("orphan", id).join("watch");
+    e.shell_as(
+        &agent,
+        &format!("(sleep 1; /bin/sh '{}') >/dev/null 2>&1 &", orphan.display()),
+    );
+    assert!(ran("orphan"), "the orphan never ran");
+    assert!(
+        read("orphan").contains("was not sent by this session"),
+        "{}",
+        read("orphan")
+    );
+
+    let mut terminals = Vec::new();
+    for name in ["helper", "cockpit"] {
+        let dir = watch(name, id);
         terminals.push(json!({ "name": name, "group": "chief", "directory": dir, "command": "zen-inbox watch" }));
         let config = json!({
             "version": 1,
@@ -929,22 +947,48 @@ fn only_the_verified_cockpit_takes_back_from_inside_a_session() {
             let o = import_json(&e, flags, &config);
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         }
-        let read = |ext: &str| std::fs::read_to_string(format!("{}.{name}{ext}", out.display())).unwrap_or_default();
-        assert!(
-            e.until(Duration::from_secs(30), || !read(".code").is_empty()),
-            "{name} never ran"
-        );
-        let state = e.status_of(&sender, id.parse().expect("number"))["state"].clone();
+        assert!(ran(name), "{name} never ran");
         if name == "helper" {
-            assert!(read("").contains("was not sent by this session"), "{}", read(""));
-            assert_ne!(state, "cancelled");
+            assert!(read(name).contains("was not sent by this session"), "{}", read(name));
+            assert_ne!(e.status_of(&sender, id)["state"], "cancelled");
         } else {
-            assert_eq!(read(".code").trim(), "0", "{}", read(""));
-            let v: Value = serde_json::from_str(&read("")).expect("json");
+            assert_eq!(read("cockpit.code").trim(), "0", "{}", read(name));
+            let v: Value = serde_json::from_str(&read(name)).expect("json");
             assert_eq!(v["taken_back"], true);
-            assert_eq!(state, "cancelled");
+            assert_eq!(e.status_of(&sender, id)["state"], "cancelled");
         }
     }
+
+    // The user's own entry vouches for a second terminal of that name.
+    let id = send_as(&e, &sender, &target, "agent-made")["message_id"]
+        .as_i64()
+        .expect("id");
+    let dir = watch("fake", id);
+    let made = e.run_as(
+        &agent,
+        &[
+            "terminal",
+            "create",
+            "--name",
+            "cockpit",
+            "--group",
+            "chief",
+            "--nest=false",
+            "--directory",
+            &dir.display().to_string(),
+            "--json",
+        ],
+    );
+    let made: Value = serde_json::from_slice(&made.stdout).expect("terminal");
+    let pane = format!("am_{}:^.0", made["id"].as_str().expect("terminal id"));
+    e.tmux(&["send-keys", "-t", &pane, "zen-inbox watch", "Enter"]);
+    assert!(ran("fake"), "the agent's cockpit never ran");
+    assert!(
+        read("fake").contains("was not sent by this session"),
+        "{}",
+        read("fake")
+    );
+    assert_ne!(e.status_of(&sender, id)["state"], "cancelled");
     assert_eq!(times_typed(&e, "taken-body"), 0);
 }
 

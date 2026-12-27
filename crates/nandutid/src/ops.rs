@@ -434,14 +434,18 @@ fn require_user(d: &Daemon, peer: Option<i32>) -> RpcResult<()> {
         )
     };
     let peer = peer.ok_or_else(refused)?;
+    if outside_panes(d, peer) {
+        return Ok(());
+    }
+    verify_cockpit(d, Some(peer)).map_err(|_| refused())
+}
+
+fn outside_panes(d: &Daemon, peer: i32) -> bool {
     let panes = d.panes();
     let managed = |pid: i32| pid > 1 && panes.values().any(|p| p.pid == pid);
     // SAFETY: getsid only reads the process table.
     let sid = unsafe { libc::getsid(peer) };
-    if !managed(sid) && !sysstat::ancestry(peer).into_iter().any(managed) {
-        return Ok(());
-    }
-    verify_cockpit(d, Some(peer)).map_err(|_| refused())
+    !managed(sid) && !sysstat::ancestry(peer).into_iter().any(managed)
 }
 
 /// Held across a relaunch so switch and revive never both start a pane.
@@ -1104,11 +1108,19 @@ fn own_message(d: &Daemon, id: i64, me: Option<&str>, from: Option<&str>) -> Rpc
 
 fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
+    let caller = ctx.optional(d)?;
     // 1431.8: the desk cockpit is the user, though it runs in a terminal session.
-    let me = ctx
-        .optional(d)?
-        .filter(|s| !(s.is_terminal() && verify_cockpit(d, ctx.peer).is_ok()))
-        .map(|s| s.id);
+    let user = match &caller {
+        // verify_cockpit also passes a terminal an agent opened under that name.
+        Some(s) => s.is_terminal() && s.created_by.is_empty() && verify_cockpit(d, ctx.peer).is_ok(),
+        None => ctx.peer.is_some_and(|peer| outside_panes(d, peer)),
+    };
+    if caller.is_none() && !user {
+        return Err(RpcError::new(format!(
+            "message {id} was not sent by this session: this process was started from an Agent Manager pane, so it is not the user"
+        )));
+    }
+    let me = caller.filter(|_| !user).map(|s| s.id);
     let find = || match &me {
         Some(me) => own_message(d, id, Some(me), None),
         // The user takes back anyone's.
