@@ -1729,6 +1729,9 @@ fn cli_contract_texts_and_exit_codes() {
     let o = e.run(&["create-group", "nope/x"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("parent group \"nope\" does not exist; create it first"));
     let id = e.spawn("w", "");
+    // The panel rewords this refusal by these words.
+    let o = e.run(&["move", &id, "nope"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("group \"nope\" does not exist; call "));
     let o = e
         .cmd(&["send", &id, "hi"])
         .env("AGENT_MANAGER_SESSION_ID", &id)
