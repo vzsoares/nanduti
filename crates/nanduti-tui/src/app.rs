@@ -1424,12 +1424,14 @@ impl App {
         let script = format!(
             "command -v nvim >/dev/null || {{ echo 'nanduti: nvim is not on PATH'; read _; exit 1; }}\n\
              if nvim --headless -c 'if exists(\":DiffviewOpen\") | qa! | else | cq! | endif' >/dev/null 2>&1; then\n\
-             exec nvim {f} -c \"DiffviewOpen \"{r}\n\
+             exec nvim {f} {no_leader} -c \"DiffviewOpen \"{r}\n\
              else\n\
              git -c difftool.prompt=false difftool -t nvimdiff {range_args}\n\
-             exec nvim {f}\n\
+             exec nvim {f} {no_leader}\n\
              fi\n",
             range_args = if range.is_empty() { String::new() } else { r.clone() },
+            // nvim takes the file for `conf`: o and Enter would start a comment with `# `.
+            no_leader = "-c 'setlocal formatoptions-=o formatoptions-=r'",
         );
         let subject = if range.is_empty() {
             format!("the uncommitted changes in `{repo}`")
