@@ -386,8 +386,31 @@ impl Env {
             "-c",
             self.work().to_str().expect("utf8"),
             &cmd,
+            // In one call, so that no output comes before the pipe.
+            ";",
+            "pipe-pane",
+            "-t",
+            "tui",
+            &format!("cat >> '{}'", self.tui_output().display()),
         ]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// All that the TUI's pane was sent.
+    fn tui_output(&self) -> PathBuf {
+        self.dir.path().join("tui.out")
+    }
+
+    /// Whether the TUI's pane brackets pastes, and its cursor style. Read from
+    /// its output: tmux 3.4 has no format for either.
+    fn tui_modes(&self) -> (bool, String) {
+        let sent = String::from_utf8_lossy(&std::fs::read(self.tui_output()).unwrap_or_default()).into_owned();
+        let brackets = sent.rfind("\x1b[?2004h") > sent.rfind("\x1b[?2004l");
+        let style = sent.rmatch_indices(" q").find_map(|(at, _)| {
+            let (_, n) = sent[..at].rsplit_once("\x1b[")?;
+            n.parse::<u8>().is_ok().then(|| n.to_string())
+        });
+        (brackets, style.unwrap_or_else(|| "0".into()))
     }
 }
 
@@ -4504,13 +4527,7 @@ fn tui_takes_a_paste_as_text_and_never_as_keys() {
             screen()
         );
     };
-    let bracketed = || {
-        e.until(Duration::from_secs(10), || {
-            e.tmux(&["display-message", "-p", "-t", "tui", "#{bracket_paste_flag}"])
-                .stdout
-                .starts_with(b"1")
-        })
-    };
+    let bracketed = || e.until(Duration::from_secs(10), || e.tui_modes().0);
     let log = || std::fs::read_to_string(e.log()).unwrap_or_default();
     // Unbracketed, this is `x` then `y`: kill. The `?` proves the list was reading.
     paste("x\ny\n");
@@ -4628,18 +4645,9 @@ exit 0
             screen()
         );
     };
-    let state = || {
-        let o = e.tmux(&[
-            "display-message",
-            "-p",
-            "-t",
-            "tui",
-            "#{bracket_paste_flag} #{cursor_shape}",
-        ]);
-        String::from_utf8_lossy(&o.stdout).trim().to_owned()
-    };
     shows("beta");
-    let before = state();
+    assert!(e.until(Duration::from_secs(10), || e.tui_modes().0), "{}", screen());
+    let before = e.tui_modes();
     keys(&["Space"]);
     shows("-- INSERT --");
     keys(&["-l", "my words"]);
@@ -4653,6 +4661,8 @@ exit 0
             "{}",
             screen()
         );
+        let as_left = (false, "5".to_string());
+        assert!(e.until(Duration::from_secs(5), || e.tui_modes() == as_left));
         // Commands of the list, an enter that would send, and ctrl+c.
         keys(&["Escape", "q", "x", "y", "Enter", "C-c", "C-c"]);
         std::fs::write(dir.join("go"), end).expect("go");
@@ -4662,9 +4672,9 @@ exit 0
             shows("text unchanged; your save is in");
         }
         assert!(
-            e.until(Duration::from_secs(5), || state() == before),
-            "{} {before}",
-            state()
+            e.until(Duration::from_secs(5), || e.tui_modes() == before),
+            "{:?} {before:?}",
+            e.tui_modes()
         );
         // The keys typed into the editor are gone, not waiting.
         keys(&["-l", "!"]);
