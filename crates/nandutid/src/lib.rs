@@ -93,6 +93,9 @@ pub struct Daemon {
     waking: Mutex<HashSet<String>>,
     /// Claude sessions relaunched out of sleep that have taken no prompt yet.
     woken: Mutex<HashSet<String>>,
+    /// The launch of each session that ended by itself, set as its mail goes
+    /// back: nothing returns what is queued for that launch later.
+    ended: Mutex<HashMap<String, i64>>,
     /// When the user last looked at or opened each session in the TUI.
     looked: Mutex<HashMap<String, Instant>>,
     /// Some Claude session is `waiting`, so its pane is polled.
@@ -137,6 +140,7 @@ impl Daemon {
             typed: Mutex::new(HashMap::new()),
             waking: Mutex::new(HashSet::new()),
             woken: Mutex::new(HashSet::new()),
+            ended: Mutex::new(HashMap::new()),
             looked: Mutex::new(HashMap::new()),
             prompting: AtomicBool::new(false),
             prompts: Mutex::default(),
@@ -334,6 +338,11 @@ impl Daemon {
             self.emit(json!({ "event": "status", "id": id, "status": "dead" }));
         }
         changed
+    }
+
+    /// `s` ended by itself in its current launch, and its mail went back.
+    pub(crate) fn mail_returned(&self, s: &Session) -> bool {
+        lock(&self.ended).get(&s.id) == Some(&s.agent_launched_at)
     }
 
     /// A relaunch that wakes `s` is under way; its pane may not be there yet.
@@ -719,7 +728,12 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
         sleep::settle(&d, &s);
         d.reconcile(&s);
     }
+    delivery::settle_cut_off(&d);
     delivery::finish_returns(&d);
+    // Without a pane list every session looks gone.
+    if d.refresh_panes().is_ok() {
+        ops::finish_ends(&d);
+    }
     d.heartbeat();
 
     let mut watcher = hook_watcher(tx.clone())?;

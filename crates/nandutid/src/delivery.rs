@@ -41,6 +41,8 @@ const FENCE_PREFIX: &str = "----CROSS-SESSION-MESSAGE-";
 /// Opens the fingerprint of a notice that returns a sender's messages.
 const BOUNCE: &str = "bounce ";
 const CUT: &str = "\n[cut]";
+/// How a session that killed itself is `gone`: see [`Daemon::mail_returned`].
+pub const KILLED: &str = "killed";
 
 static PASTE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -187,6 +189,9 @@ pub fn bounce_queued(d: &Daemon, s: &Session, gone: &str) {
         // Held from the read to the close: typing claims under this lock too,
         // so a row is typed or returned, never both.
         let st = d.store();
+        if gone == KILLED {
+            lock(&d.ended).insert(s.id.clone(), s.agent_launched_at);
+        }
         let waiting = returnable(&st, &s.id).unwrap_or_else(|e| {
             eprintln!("reading the messages to return from {} failed: {e}", s.id);
             BTreeMap::new()
@@ -223,6 +228,15 @@ pub fn finish_returns(d: &Daemon) {
     let rows = d.store().sessions(true).unwrap_or_default();
     for s in rows.iter().filter(|s| s.archived && s.after_turn == RETURNING_MAIL) {
         bounce_ended(d, s, "archived");
+    }
+}
+
+/// Settles the typing a daemon stop cut off. It may be in the prompt, so it is
+/// never typed again.
+pub fn settle_cut_off(d: &Daemon) {
+    let n = d.store().settle_claims(now_ns()).unwrap_or(0);
+    if n > 0 {
+        eprintln!("gave up on {n} message(s) whose typing was cut off to avoid delivering them twice");
     }
 }
 
@@ -541,8 +555,7 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     }
     let claim = now_ns();
     // Built from the claimed rows alone, so what was cancelled is not in it.
-    let claimed = d.store().claim_waiting(id, claim, DEFAULT_INBOX_LIMITS);
-    let batch = match claimed {
+    let batch = match claim_for_typing(d, id, claim) {
         // Cancelled since the head was read; more may have come in since.
         Ok(batch) if batch.is_empty() => return true,
         Ok(batch) => batch,
@@ -579,7 +592,7 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
         }
         Err(failed) => {
             drop(st);
-            paste_failed(d, id, claim, failed);
+            paste_failed(d, &s, claim, failed);
         }
     }
     d.changed(id);
@@ -592,17 +605,38 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     typed
 }
 
-/// Settles the claim of a typing that failed. What never reached the pane of
-/// an ending session stays unsent, so that it can go back to its senders.
-fn paste_failed(d: &Daemon, id: &str, claim: i64, failed: Paste) {
-    let Paste { pasted, blocked, err } = failed;
+/// Claims what waits for `id`, unless the session is ending: that returns its
+/// mail to the senders, and would cut off a typing.
+fn claim_for_typing(d: &Daemon, id: &str, at: i64) -> RpcResult<Vec<InboxMessage>> {
     let st = d.store();
-    let ending = st
-        .session(id)
-        .ok()
-        .flatten()
-        .filter(|s| s.archived || !s.after_turn.is_empty());
-    if blocked || (!pasted && ending.is_some()) {
+    let s = st.require_session(id)?;
+    if s.archived || !s.pending_end().is_empty() || d.mail_returned(&s) {
+        return Err(RpcError::new(format!("session {id} is ending")));
+    }
+    Ok(st.claim_waiting(id, at, DEFAULT_INBOX_LIMITS)?)
+}
+
+/// Settles the claim of a typing that failed. What never reached the pane of
+/// an ending session stays unsent, so that it can go back to its senders, and
+/// so does what found no pane: a revive types it in.
+fn paste_failed(d: &Daemon, s: &Session, claim: i64, failed: Paste) {
+    let Paste {
+        pasted,
+        blocked,
+        no_pane,
+        err,
+    } = failed;
+    let id = s.id.as_str();
+    let st = d.store();
+    let row = st.session(id).ok().flatten();
+    // Its return has run already and passed the claim over.
+    let gone = match &row {
+        None => Some("deleted"),
+        Some(r) if r.archived => Some("archived"),
+        Some(r) => d.mail_returned(r).then_some(KILLED),
+    };
+    let ending = gone.is_some() || row.is_some_and(|r| !r.after_turn.is_empty());
+    if blocked || (!pasted && (ending || no_pane)) {
         let _ = st.release_claim(id, claim);
     } else if pasted {
         let _ = st.mark_unsubmitted(id, claim, now_ns());
@@ -614,9 +648,8 @@ fn paste_failed(d: &Daemon, id: &str, claim: i64, failed: Paste) {
     if !blocked {
         eprintln!("delivery to {id} failed: {}", err.message);
     }
-    // Archived already, so its return has run and passed the claim over.
-    if let Some(s) = ending.filter(|s| s.archived) {
-        bounce_queued(d, &s, "archived");
+    if let Some(gone) = gone {
+        bounce_queued(d, s, gone);
     }
 }
 
@@ -901,9 +934,11 @@ pub fn paste_and_enter(d: &Daemon, id: &str, text: &str) -> RpcResult<()> {
 
 /// A failed paste; `pasted` when the text may already be in the pane.
 /// `blocked`: a permission dialog stopped it before anything was typed.
+/// `no_pane`: tmux had no pane left to paste into.
 struct Paste {
     pasted: bool,
     blocked: bool,
+    no_pane: bool,
     err: RpcError,
 }
 
@@ -912,6 +947,7 @@ impl From<RpcError> for Paste {
         Paste {
             pasted: false,
             blocked: false,
+            no_pane: false,
             err,
         }
     }
@@ -921,6 +957,7 @@ fn blocked(err: RpcError) -> Paste {
     Paste {
         pasted: false,
         blocked: true,
+        no_pane: false,
         err,
     }
 }
@@ -954,7 +991,11 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     }
     if let Err(e) = d.tmux(&["paste-buffer", "-p", "-r", "-d", "-b", &buf, "-t", &target]) {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
-        return Err(e.into());
+        let name = nanduti_core::tmux::session_name(id);
+        return Err(Paste {
+            no_pane: d.tmux(&["has-session", "-t", &format!("={name}")]).is_err(),
+            ..e.into()
+        });
     }
     match baseline {
         Some(base) if !opening.is_empty() => {
@@ -979,12 +1020,14 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
         return Err(Paste {
             pasted: true,
             blocked: false,
+            no_pane: false,
             err,
         });
     }
     d.tmux(&["send-keys", "-t", &target, "Enter"]).map_err(|err| Paste {
         pasted: true,
         blocked: false,
+        no_pane: false,
         err,
     })?;
     Ok(())
@@ -1890,35 +1933,76 @@ mod bounce_tests {
         assert!(ids.iter().all(|&id| !fx.waits(id)));
     }
 
+    // A caller id has to look like one.
+    const GONE: &str = "aaaa1111";
+    const ANN: &str = "bbbb2222";
+
+    /// The recipient sleeps: that takes mail with no pane, so nothing here
+    /// reaches tmux.
+    fn sender_and_sleeper() -> Fx {
+        let fx = Fx::new(&[GONE, ANN]);
+        let asleep = "UPDATE sessions SET sleeping = 1 WHERE id = ?1";
+        fx.d.store().conn.execute(asleep, [GONE]).expect("sleep");
+        fx
+    }
+
+    fn send_op(d: &Arc<Daemon>, body: &str) -> RpcResult {
+        let ctx = Ctx {
+            caller: Some(ANN.into()),
+            peer: None,
+            cwd: None,
+            vocab: ops::Vocab::Cli,
+        };
+        ops::cli(d, &ctx, "send", &json!({ "session_id": GONE, "message": body }))
+    }
+
+    #[test]
+    fn a_send_checked_before_an_end_is_refused_after_it() {
+        for end in ["archive", "archive-self", "kill-self", "delete"] {
+            let fx = sender_and_sleeper();
+            let d = Arc::clone(&fx.d);
+            ops::BEFORE_QUEUING.set(Some(Box::new(move || {
+                let gone = d.store().require_session(GONE).expect("session");
+                match end {
+                    "archive" => ops::set_archived(&d, &gone, true).expect("archive"),
+                    "delete" => drop(ops::delete_session(&d, &gone).expect("delete")),
+                    _ => {
+                        let action = end.trim_end_matches("-self");
+                        let request = "UPDATE sessions SET after_turn = ?2, after_turn_at = 1 WHERE id = ?1";
+                        d.store().conn.execute(request, [GONE, action]).expect("request");
+                        ops::run_after_turn(&d, GONE);
+                    }
+                }
+            })));
+            let sent = send_op(&fx.d, "hold");
+            let waiting = fx.d.store().queued_count(GONE).expect("count");
+            assert_eq!(waiting, 0, "{end} stranded it: {sent:?}");
+            let why = sent.expect_err(end).message;
+            assert!(why.contains("just now, so nothing was sent"), "{end}: {why}");
+        }
+    }
+
     #[test]
     fn a_send_racing_an_archive_is_never_stranded() {
-        // A caller id has to look like one.
-        const GONE: &str = "aaaa1111";
-        const ANN: &str = "bbbb2222";
+        // Its hash is what keeps the send between its check and its insert.
+        let body = "hold ".repeat(3_000);
+        let fx = sender_and_sleeper();
+        let start = Instant::now();
+        send_op(&fx.d, &body).expect("send");
+        let alone = start.elapsed();
         let mut accepted = 0;
-        // Each round starts the archive a little later into the send.
+        // From an archive that starts with the send to one that starts well after it.
         for round in 0..100 {
-            let fx = Fx::new(&[GONE, ANN]);
-            // Asleep takes mail with no pane, so nothing here reaches tmux.
-            let asleep = "UPDATE sessions SET sleeping = 1 WHERE id = ?1";
-            fx.d.store().conn.execute(asleep, [GONE]).expect("sleep");
+            let fx = sender_and_sleeper();
             let gone = fx.session(GONE);
-            let ctx = Ctx {
-                caller: Some(ANN.into()),
-                peer: None,
-                cwd: None,
-                vocab: ops::Vocab::Cli,
-            };
-            // Its hash is what keeps the send between its check and its insert.
-            let params = json!({ "session_id": GONE, "message": "hold ".repeat(12_000) });
             let start = std::sync::Barrier::new(2);
             let sent = thread::scope(|s| {
                 let send = s.spawn(|| {
                     start.wait();
-                    ops::cli(&fx.d, &ctx, "send", &params)
+                    send_op(&fx.d, &body)
                 });
                 start.wait();
-                thread::sleep(Duration::from_micros(round % 100 * 30));
+                thread::sleep(alone * round / 50);
                 ops::set_archived(&fx.d, &gone, true).expect("archive");
                 send.join().expect("join")
             });
@@ -1939,8 +2023,12 @@ mod bounce_tests {
     }
 
     fn failure(pasted: bool, blocked: bool) -> Paste {
-        let err = RpcError::new("made up");
-        Paste { pasted, blocked, err }
+        Paste {
+            pasted,
+            blocked,
+            no_pane: false,
+            err: RpcError::new("made up"),
+        }
     }
 
     #[test]
@@ -1949,7 +2037,7 @@ mod bounce_tests {
         let (id, at) = claim(&fx, "held by a dialog");
         fx.archive("gone", true);
         assert!(fx.notices("ann").is_empty());
-        paste_failed(&fx.d, "gone", at, failure(false, true));
+        paste_failed(&fx.d, &fx.session("gone"), at, failure(false, true));
         assert!(!fx.waits(id));
         assert_eq!(fx.notices("ann").len(), 1);
     }
@@ -1961,12 +2049,12 @@ mod bounce_tests {
             let (id, at) = claim(&fx, "cut off");
             if archived_first {
                 fx.archive("gone", true);
-                paste_failed(&fx.d, "gone", at, failure(pasted, false));
+                paste_failed(&fx.d, &fx.session("gone"), at, failure(pasted, false));
             } else {
                 // The pane is gone and the archive flag is not set yet.
                 let request = "UPDATE sessions SET after_turn = 'archive' WHERE id = 'gone'";
                 fx.d.store().conn.execute(request, []).expect("request");
-                paste_failed(&fx.d, "gone", at, failure(pasted, false));
+                paste_failed(&fx.d, &fx.session("gone"), at, failure(pasted, false));
                 fx.archive("gone", true);
             }
             let status = fx.row(id).status();
@@ -1974,6 +2062,95 @@ mod bounce_tests {
             let want = if pasted { ("unsubmitted", 0) } else { ("cancelled", 1) };
             assert_eq!((status, returned), want, "{pasted} {archived_first}");
         }
+    }
+
+    #[test]
+    fn a_paste_cut_off_by_a_kill_or_delete_goes_back() {
+        for end in ["kill", "delete"] {
+            let fx = Fx::new(&["gone", "ann"]);
+            let (id, at) = claim(&fx, "cut off");
+            let gone = fx.session("gone");
+            if end == "kill" {
+                fx.end_turn("gone", end);
+            } else {
+                ops::delete_session(&fx.d, &gone).expect("delete");
+            }
+            assert!(fx.waits(id) && fx.notices("ann").is_empty(), "{end}");
+            paste_failed(&fx.d, &gone, at, failure(false, false));
+            assert_eq!(
+                (fx.row(id).status(), fx.notices("ann").len()),
+                ("cancelled", 1),
+                "{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_kill_before_the_paste_leaves_the_message_for_a_revive() {
+        for (no_pane, status) in [(true, "queued"), (false, "dropped")] {
+            let fx = Fx::new(&["gone", "ann"]);
+            let (id, at) = claim(&fx, "cut off");
+            let failed = Paste {
+                no_pane,
+                ..failure(false, false)
+            };
+            paste_failed(&fx.d, &fx.session("gone"), at, failed);
+            assert_eq!(fx.row(id).status(), status);
+            let again = claim_for_typing(&fx.d, "gone", now_ns()).expect("claim");
+            assert_eq!(again.len(), usize::from(no_pane));
+        }
+    }
+
+    #[test]
+    fn nothing_is_typed_into_an_ending_session() {
+        for (column, value) in [("after_turn", "kill"), ("after_turn", "archive"), ("archived", "1")] {
+            let fx = Fx::new(&["gone", "ann"]);
+            let id = fx.send("ann", "gone", "late");
+            let ending = format!("UPDATE sessions SET {column} = ?1 WHERE id = 'gone'");
+            fx.d.store().conn.execute(&ending, [value]).expect("end");
+            assert!(claim_for_typing(&fx.d, "gone", now_ns()).is_err(), "{column} {value}");
+            assert!(fx.waits(id));
+        }
+    }
+
+    #[test]
+    fn a_revive_after_a_kill_takes_mail_again() {
+        let fx = Fx::new(&["gone", "ann"]);
+        fx.end_turn("gone", "kill");
+        assert!(claim_for_typing(&fx.d, "gone", now_ns()).is_err());
+        let revived = "UPDATE sessions SET agent_launched_at = 5, status = 'idle' WHERE id = 'gone'";
+        fx.d.store().conn.execute(revived, []).expect("revive");
+        fx.send("ann", "gone", "welcome back");
+        assert_eq!(claim_for_typing(&fx.d, "gone", now_ns()).expect("claim").len(), 1);
+    }
+
+    #[test]
+    fn a_start_finishes_an_end_it_cut_off() {
+        for (action, asked, returned) in [("kill", 7, 1), ("archive", 7, 1), ("kill", 3, 0)] {
+            let fx = Fx::new(&["gone", "ann"]);
+            let id = fx.send("ann", "gone", "one");
+            let cut = "UPDATE sessions SET status = 'dead', agent_launched_at = 5, after_turn = ?1, after_turn_at = ?2 WHERE id = 'gone'";
+            fx.d.store()
+                .conn
+                .execute(cut, rusqlite::params![action, asked])
+                .expect("cut off");
+            ops::finish_ends(&fx.d);
+            assert_eq!(fx.notices("ann").len(), returned, "{action} {asked}");
+            assert_eq!(fx.waits(id), returned == 0);
+            let s = fx.session("gone");
+            assert_eq!((s.archived, s.after_turn.as_str()), (action == "archive", ""));
+        }
+    }
+
+    #[test]
+    fn a_start_settles_a_typing_it_cut_off() {
+        let fx = Fx::new(&["gone", "ann"]);
+        let (typed, _) = claim(&fx, "maybe in the prompt");
+        let waiting = fx.send("ann", "gone", "not typed");
+        fx.archive("gone", true);
+        settle_cut_off(&fx.d);
+        assert_eq!(fx.row(typed).status(), "unsubmitted");
+        assert_eq!(fx.row(waiting).status(), "cancelled");
     }
 
     /// Lets a notice in only while its session still carries the mark that a

@@ -596,6 +596,12 @@ pub fn with_instructions(instructions: &str, task: &str) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once in this thread's next `send`, between its check and its insert.
+    pub(crate) static BEFORE_QUEUING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let a: SendArgs = params(p)?;
     let body = expand_saved(d, &a.saved, &a.message)?;
@@ -646,12 +652,20 @@ fn send(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         sent_at: now,
         ..Default::default()
     };
+    #[cfg(test)]
+    if let Some(f) = BEFORE_QUEUING.take() {
+        f();
+    }
     let (id, was, pos) = {
         let st = d.store();
-        // An archive since the check above has already returned what waited.
-        if st.session(&target.id)?.is_none_or(|s| s.archived) {
+        // An end since the check above has already returned what waited.
+        let ended = match st.session(&target.id)? {
+            Some(s) if !s.archived => d.mail_returned(&s).then_some("killed"),
+            _ => Some("archived or deleted"),
+        };
+        if let Some(ended) = ended {
             return Err(RpcError::new(format!(
-                "session {} was archived or deleted just now, so nothing was sent",
+                "session {} was {ended} just now, so nothing was sent",
                 target.id
             )));
         }
@@ -2573,6 +2587,17 @@ pub fn retry_after_turn(d: &Daemon) {
     }
 }
 
+/// Ends sessions that asked to and lost their pane before a daemon stop let
+/// it finish. Only for the start: later, a relaunch may be between panes.
+pub fn finish_ends(d: &Daemon) {
+    let rows = d.store().sessions(false).unwrap_or_default();
+    for s in rows {
+        if s.status == "dead" && !s.pending_end().is_empty() && !d.running(&s.id) {
+            run_after_turn(d, &s.id);
+        }
+    }
+}
+
 /// The turn that asked to end has ended: archive or kill it and its terminals.
 pub fn run_after_turn(d: &Daemon, id: &str) {
     let Ok(Some(s)) = d.store().session(id) else { return };
@@ -2607,15 +2632,22 @@ pub fn run_after_turn(d: &Daemon, id: &str) {
         let _ = kill_session(d, c);
         if s.after_turn == "archive" {
             let st = d.store();
-            let _ = st.set_field(&c.id, SessionColumn::AfterTurn, RETURNING_MAIL);
-            let _ = st.set_archived(&c.id, true);
+            let mark = || -> rusqlite::Result<()> {
+                let tx = st.conn.unchecked_transaction()?;
+                st.set_field(&c.id, SessionColumn::AfterTurn, RETURNING_MAIL)?;
+                st.set_archived(&c.id, true)?;
+                tx.commit()
+            };
+            if let Err(e) = mark() {
+                eprintln!("archiving {} failed: {e}", c.id);
+            }
         }
     }
     // After the sweep, so a sender it archived is passed over.
     let gone = if s.after_turn == "archive" {
         "archived"
     } else {
-        "killed"
+        delivery::KILLED
     };
     for c in children.iter().chain(std::iter::once(&s)) {
         delivery::bounce_ended(d, c, gone);

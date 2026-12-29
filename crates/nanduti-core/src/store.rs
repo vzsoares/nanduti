@@ -1143,6 +1143,15 @@ impl Store {
         )
     }
 
+    /// Settles every claim as unsubmitted: for a daemon start, when no typing
+    /// is under way.
+    pub fn settle_claims(&self, at: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE session_inbox SET delivered_at = ?1, dropped_at = ?1, unsubmitted_at = ?1 WHERE claimed_at != 0 AND delivered_at = 0",
+            [at],
+        )
+    }
+
     /// Messages still in the recipient's queue, this one included.
     pub fn queued_count(&self, session_id: &str) -> rusqlite::Result<i64> {
         self.conn.query_row(
