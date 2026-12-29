@@ -2717,11 +2717,19 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                     params![s.id, fresh],
                 )?;
             }
+            let (conversation, retired) = (s.agent_session_id.clone(), s.retired_agent_session_id.clone());
             let row = Session {
                 agent_session_id: String::new(),
                 ..s
             };
-            ops::revive_locked(d, &row)?;
+            if let Err(e) = ops::revive_locked(d, &row) {
+                // Nothing started, so the next revive resumes what there was.
+                d.store().conn.execute(
+                    "UPDATE sessions SET agent_session_id = ?2, retired_agent_session_id = ?3 WHERE id = ?1 AND agent_session_id = ?4",
+                    params![row.id, conversation, retired, fresh],
+                )?;
+                return Err(e);
+            }
             d.store().set_field(&row.id, SessionColumn::Name, &row.name)?;
             out(Value::Null, "")
         }
@@ -2853,7 +2861,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         "archive" | "restore" => {
             let s = d.store().require_session(&a.id)?;
             let archiving = op == "archive";
-            if archiving && d.running(&s.id) {
+            if archiving && !matches!(d.pane_now(&s.id), Ok(None)) {
                 ops::kill_session(d, &s)?;
             }
             ops::set_archived(d, &s, archiving)?;

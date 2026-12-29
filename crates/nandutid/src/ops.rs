@@ -1829,7 +1829,10 @@ pub fn start_pane_with_setup(
             )));
         }
         if !matches!(open, Ok(Some(_))) {
-            let _ = fs::remove_file(&path);
+            // A pane that did open still has to read the script.
+            if open.is_ok() {
+                let _ = fs::remove_file(&path);
+            }
             return Err(e);
         }
         crate::log(format_args!("{} started, though tmux said: {}", s.id, e.message));
@@ -1956,8 +1959,9 @@ pub fn stop_setup(d: &Daemon, id: &str) {
 }
 
 pub fn kill_session(d: &Daemon, s: &Session) -> RpcResult<()> {
+    let gone = matches!(d.pane_now(&s.id), Ok(None));
     stop_setup(d, &s.id);
-    if d.running(&s.id) {
+    if !gone {
         capture_snapshot(d, &s.id);
         let _ = d.tmux(&["kill-session", "-t", &nanduti_core::tmux::session_name(&s.id)]);
     }
@@ -2116,11 +2120,10 @@ fn relaunch_pane(
     if let Err(e) = mark().and_then(|()| start_pane_with_setup(d, s, plan, &profile, in_existing, setup)) {
         crate::log(format_args!("a relaunch of {} failed: {}", s.id, e.message));
         lock(&d.launches).remove(&s.id);
-        let _ = d.refresh_panes();
-        if d.running(&s.id) || s.status == "dead" {
-            d.store().undo_starting(s)?;
-        } else {
+        if s.status != "dead" && matches!(d.pane_now(&s.id), Ok(None)) {
             d.set_status(&s.id, "dead");
+        } else {
+            d.store().undo_starting(s)?;
         }
         replaced.put_back(d, &s.id);
         d.changed(&s.id);
@@ -2524,8 +2527,9 @@ pub fn delete_session(d: &Daemon, s: &Session) -> RpcResult<String> {
         .filter(|c| c.parent_id == s.id)
         .collect();
     for c in children.iter().chain(std::iter::once(s)) {
+        let gone = matches!(d.pane_now(&c.id), Ok(None));
         stop_setup(d, &c.id);
-        if d.running(&c.id) {
+        if !gone {
             let _ = d.tmux(&["kill-session", "-t", &nanduti_core::tmux::session_name(&c.id)]);
         }
         for f in d.files().session_files(&c.id) {

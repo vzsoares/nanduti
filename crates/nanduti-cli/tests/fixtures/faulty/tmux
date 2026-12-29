@@ -8,6 +8,7 @@ session it is about:
   hide ID      a question about its panes says that there is no such session
   refuse ID    new-session fails and starts nothing
   lost ID      new-session starts it and fails all the same
+  dark ID      as lost, and from then on as mute
   slow -       a question about panes takes a second"""
 import collections, os, subprocess, sys, threading, time
 
@@ -25,6 +26,9 @@ def faults():
         return []
 
 
+started = set()
+
+
 def answer(command, ok, lines):
     for kind, id in faults():
         name = "am_" + id
@@ -38,9 +42,11 @@ def answer(command, ok, lines):
                     lines = [l for l in lines if not l.startswith(name + "\t")]
                 elif kind == "cut":
                     lines = [name + "\t0\t" if l.startswith(name + "\t") else l for l in lines]
-            elif name in command and kind in ("mute", "hide"):
-                ok, lines = False, ["server is busy" if kind == "mute" else "can't find session: " + name]
-        elif "new-session" in command and name in command and kind == "lost":
+            elif name in command and (kind in ("mute", "hide") or name in started):
+                ok, lines = False, ["can't find session: " + name if kind == "hide" else "server is busy"]
+        elif "new-session" in command and name in command and kind in ("lost", "dark"):
+            if kind == "dark":
+                started.add(name)
             ok, lines = False, ["server is busy"]
     return ok, lines
 

@@ -51,6 +51,7 @@ pub const ADOPTED_HOOKS_KEY: &str = "nanduti_adopted_hooks_dir";
 /// One row of [`Listed`]. tmux stops in the middle of a row when it is held up
 /// for some 50 ms there, so only a row that ends in `end` is whole.
 const PANE_ROW: &str = "#{session_name}\t#{pane_index}\t#{window_index}\t#{pane_pid}\t#{pane_current_path}\tend";
+const PANE_ROW_NO_PATH: &str = "#{session_name}\t#{pane_index}\t#{window_index}\t#{pane_pid}\t\tend";
 /// Readings of the pane list before a doubtful one is used for what it does say.
 const PANE_READS: u32 = 3;
 
@@ -116,6 +117,11 @@ impl Listed {
         (self.panes.is_empty() && had > 0 && read == 1)
             .then(|| format!("it is empty, and there were {had} sessions a moment ago"))
     }
+}
+
+/// tmux took its whole time and said nothing; asking again would take it again.
+fn silent(e: &RpcError) -> bool {
+    e.message.contains("tmux did not answer")
 }
 
 /// What the agent record says of the agent in a session's pane.
@@ -327,8 +333,15 @@ impl Daemon {
             .cloned()
             .collect();
         let mut gone = Vec::new();
+        let mut answers = true;
         for id in unclear {
-            match self.ask_pane(&id) {
+            let asked = if answers {
+                self.ask_pane(&id)
+            } else {
+                Err(RpcError::new("tmux did not answer about another one"))
+            };
+            answers = !asked.as_ref().is_err_and(silent);
+            match asked {
                 Ok(Some(pane)) => {
                     if !map.contains_key(&id) {
                         log(format_args!("the pane list left out {id}, whose pane is open: kept"));
@@ -384,14 +397,20 @@ impl Daemon {
         let name = tmux::session_name(id);
         let absent = format!("can't find session: {name}");
         let mut why = RpcError::new(format!("tmux gives no clear answer about the pane of session {id}"));
-        for _ in 0..PANE_READS {
-            match self.tmux(&["list-panes", "-s", "-t", &format!("={name}:"), "-F", PANE_ROW]) {
+        for read in 1..=PANE_READS {
+            // Without the path at last: one that holds a newline always looks cut.
+            let row = if read < PANE_READS { PANE_ROW } else { PANE_ROW_NO_PATH };
+            match self.tmux(&["list-panes", "-s", "-t", &format!("={name}:"), "-F", row]) {
                 Ok(lines) => {
-                    if let Some(pane) = Listed::parse(&lines).panes.remove(id).filter(|p| p.pid > 0) {
+                    let mut listed = Listed::parse(&lines);
+                    if listed.cut_rows == 0
+                        && let Some(pane) = listed.panes.remove(id).filter(|p| p.pid > 0)
+                    {
                         return Ok(Some(pane));
                     }
                 }
                 Err(e) if e.message.contains(&absent) => return Ok(None),
+                Err(e) if silent(&e) => return Err(e),
                 Err(e) => why = e,
             }
         }
@@ -548,7 +567,7 @@ impl Daemon {
             return;
         }
         if !self.running(&s.id) {
-            if s.status != "dead" {
+            if s.status != "dead" && matches!(self.pane_now(&s.id), Ok(None)) {
                 self.set_gone(&s.id);
             }
             return;
@@ -905,11 +924,7 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     let rows = d.store().sessions(false).unwrap_or_default();
     for s in rows {
         sleep::settle(&d, &s);
-        // Without a clear answer from tmux, the last status stands.
-        let at_rest = s.sleeping || s.status == "dead";
-        if at_rest || d.running(&s.id) || d.pane_now(&s.id).is_ok() {
-            d.reconcile(&s);
-        }
+        d.reconcile(&s);
     }
     delivery::settle_cut_off(&d);
     delivery::finish_returns(&d);

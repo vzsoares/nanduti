@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::ops::{self, Ctx, MAX_MESSAGE_BYTES, go_quote, rand_hex};
 use crate::transcript::{self, Transcript};
-use crate::{Daemon, Kick, lock, permission, prompt, sleep};
+use crate::{AgentState, Daemon, Kick, lock, permission, prompt, sleep};
 
 const CLAIM_GRACE: Duration = Duration::from_secs(30);
 const ECHO_WAIT: Duration = Duration::from_secs(1);
@@ -704,19 +704,35 @@ pub fn wake(d: &Daemon, id: &str) -> RpcResult<()> {
             s.name
         )));
     }
+    // Asleep it stays while tmux does not say; its messages wake it again.
+    if d.pane_now(id)?.is_some() && d.agent_state(&s) == AgentState::Alive {
+        return already_awake(d, id);
+    }
     lock(&d.waking).insert(id.to_string());
     // The stopped agent's last word would read as the new one's.
     let _ = fs::remove_file(d.files().status_file(id));
     if let Err(e) = ops::revive_locked(d, &s) {
-        // Left asleep while tmux does not say: its messages wake it again.
-        if d.pane_now(id).is_ok() {
-            d.set_status(id, "dead");
+        match d.pane_now(id) {
+            Err(_) => {}
+            Ok(Some(_)) if d.agent_state(&s) == AgentState::Alive => return already_awake(d, id),
+            Ok(_) => {
+                d.set_status(id, "dead");
+            }
         }
         d.changed(id);
         return Err(e);
     }
     // It may have ended before `waking` could tell the hook reader why.
     d.reconcile_wake(id);
+    Ok(())
+}
+
+/// A wake started the agent of `id`, but tmux's answer was lost.
+fn already_awake(d: &Daemon, id: &str) -> RpcResult<()> {
+    // `starting` ends the sleep.
+    d.set_status(id, "starting");
+    d.set_status(id, "idle");
+    d.changed(id);
     Ok(())
 }
 

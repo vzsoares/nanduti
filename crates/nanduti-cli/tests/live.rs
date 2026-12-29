@@ -2363,7 +2363,11 @@ fn sleepy() -> Env {
 
 /// As `sleepy`, with agents that take `secs` to start.
 fn sleepy_booting(secs: &str) -> Env {
-    let e = Env::new()
+    sleepy_on(Env::new(), secs)
+}
+
+fn sleepy_on(e: Env, secs: &str) -> Env {
+    let e = e
         .own_home()
         .with("NANDUTI_SLEEP_SECS", "2")
         .with("FAKE_CLAUDE_BOOT", secs);
@@ -5126,6 +5130,77 @@ fn two_revives_on_a_slow_tmux_start_one_agent() {
         assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
         assert_eq!(agents_started(&e), n);
     }
+}
+
+/// A message for a sleeping session, while tmux does not say whether it has a pane.
+#[test]
+fn a_wake_without_an_answer_from_tmux_is_made_again() {
+    let e = sleepy_on(faulty(), "0");
+    let (id, conv) = resumable(&e, "sleeper");
+    assert_sleeps(&e, &id);
+    let sender = idle_agent(&e, "sender");
+    let send = |text: &str| {
+        let o = e.run_as(&sender, &["send", &id, text]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    faults(&e, &format!("mute {id}"));
+    send("plum-1");
+    logs(&e, &format!("waking {id} for its messages failed"));
+    assert!(sleeps(&e, &id), "{}", e.session(&id));
+    // The agent starts, and tmux says neither that nor whether it is there.
+    faults(&e, &format!("dark {id}"));
+    send("plum-2");
+    logs(&e, &format!("a relaunch of {id} failed"));
+    assert!(e.until(Duration::from_secs(20), || launches(&e, &conv).len() == 2));
+    faults(&e, "");
+    send("plum-3");
+    let all = || e.envelopes().join("\n");
+    let texts = ["plum-1", "plum-2", "plum-3"];
+    assert!(
+        e.until(Duration::from_secs(40), || texts.iter().all(|t| all().contains(t))),
+        "{}\n{}",
+        all(),
+        daemon_log(&e)
+    );
+    for t in texts {
+        assert_eq!(all().matches(t).count(), 1, "{t}: {}", all());
+    }
+    assert_eq!(launches(&e, &conv).len(), 2, "woken once");
+}
+
+#[test]
+fn a_restart_that_starts_nothing_keeps_the_conversation() {
+    let e = faulty();
+    let id = idle_agent(&e, "again");
+    let conversation = kept(&e, &id).3;
+    faults(&e, &format!("refuse {id}"));
+    let paths = nanduti_core::paths::Paths {
+        home: e.home(),
+        socket_name: "ntest".into(),
+    };
+    let mut client = nanduti_core::rpc::Client::connect(&paths, nanduti_core::rpc::Caller::default()).expect("connect");
+    assert!(client.call("tui.restart", json!({ "id": id })).is_err());
+    assert_eq!(kept(&e, &id).3, conversation);
+    faults(&e, "");
+    e.ok(&["revive", &id]);
+    assert!(e.until(Duration::from_secs(15), || {
+        launches(&e, &conversation)
+            .iter()
+            .any(|l| has_pair(l, "--resume", &conversation))
+    }));
+}
+
+#[test]
+fn a_kill_ends_an_agent_the_pane_map_does_not_have() {
+    let e = faulty();
+    let id = idle_agent(&e, "unseen");
+    stop_daemon(&e);
+    faults(&e, &format!("drop {id}\nmute {id}"));
+    assert_eq!(e.session(&id)["status"], "idle");
+    faults(&e, "");
+    e.ok(&["kill", &id]);
+    assert!(!has_pane(&e, &id));
+    assert_eq!(e.session(&id)["status"], "dead");
 }
 
 /// Replies are paired with commands by their order, so one more or one less
