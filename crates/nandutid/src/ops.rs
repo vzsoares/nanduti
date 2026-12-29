@@ -776,7 +776,7 @@ fn sender_names_are_checked() {
 }
 
 /// Something can take a message: a pane with a live or still-launching agent.
-fn reachable(running: bool, alive: bool, starting: bool) -> bool {
+pub(crate) fn reachable(running: bool, alive: bool, starting: bool) -> bool {
     running && (alive || starting)
 }
 
@@ -1166,6 +1166,12 @@ fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     )
 }
 
+/// No turn of the recipient's will be reported any more.
+fn ended_since(d: &Daemon, m: &InboxMessage) -> RpcResult<bool> {
+    let s = d.store().session(&m.session_id)?;
+    Ok(s.is_none_or(|s| s.archived || s.status == "dead"))
+}
+
 fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
     let from = params::<StatusArgs>(p)?.from;
@@ -1184,6 +1190,7 @@ fn message_status(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         "cancelled" => "it was withdrawn before it was typed in, so that session never saw it".to_string(),
         "unsubmitted" => "Agent Manager pasted it into the prompt and either last saw it still there unsent, saw the session come to rest without reporting a turn on it, as when a hook there turns a prompt away, or could not press Enter or finish typing it. It never types a message twice, and an Enter pressed in that session may still send it, so read that session's screen before sending it again".to_string(),
         "dropped" => "Agent Manager could not type it into the pane, and never retries a message; send it again".to_string(),
+        "submitted" if ended_since(d, &m)? => "Agent Manager typed it into the prompt and pressed Enter, and that session ended, or was archived, before it reported a turn on it: it is not known whether it was read".to_string(),
         "submitted" => "Agent Manager typed it into the prompt and pressed Enter, and the session has not reported a turn on it yet. A hook there can still turn it away. It reads delivered once the session reports that turn, and unsubmitted if the session comes to rest without one".to_string(),
         _ => String::new(),
     };
@@ -2576,12 +2583,14 @@ fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
     out(v, text)
 }
 
-/// An end held back by a dialog gets no other rest event once it closes.
+/// An end held back by a dialog gets no other rest event once it closes, and
+/// an agent that exits in its last turn gets none at all.
 pub fn retry_after_turn(d: &Daemon) {
     let rows = d.store().sessions(false).unwrap_or_default();
     for s in rows {
         let rests = matches!(s.status.as_str(), "idle" | "finished" | "errored");
-        if rests && !s.after_turn.is_empty() && s.after_turn != RETURNING_MAIL && d.running(&s.id) {
+        let exited = s.status == "dead" && !d.agent_alive(&s);
+        if (rests || exited) && !s.pending_end().is_empty() && d.running(&s.id) {
             run_after_turn(d, &s.id);
         }
     }

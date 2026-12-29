@@ -402,7 +402,10 @@ fn quote(text: &str) -> String {
 /// Why nothing types the queue head in right now, or "".
 pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
     let Ok((s, up)) = d.up(id) else {
-        return String::new();
+        return match d.store().session(id) {
+            Ok(None) => format!("session {id} was deleted, so nothing will type this in"),
+            _ => String::new(),
+        };
     };
     if s.archived {
         return format!(
@@ -413,6 +416,12 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
     if !up {
         return format!(
             "session {id} is not running, so nothing will type this in; revive it with {}",
+            ctx.t("revive")
+        );
+    }
+    if !s.sleeping && !ops::reachable(true, d.agent_alive(&s), s.status == "starting") {
+        return format!(
+            "session {id} is not running (its agent has exited), so nothing will type this in; revive it with {}",
             ctx.t("revive")
         );
     }
@@ -993,7 +1002,10 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
         let name = nanduti_core::tmux::session_name(id);
         return Err(Paste {
-            no_pane: d.tmux(&["has-session", "-t", &format!("={name}")]).is_err(),
+            // Any other error leaves it open whether the text went in.
+            no_pane: d
+                .tmux(&["has-session", "-t", &format!("={name}")])
+                .is_err_and(|e| e.message.contains("can't find")),
             ..e.into()
         });
     }
@@ -2140,6 +2152,67 @@ mod bounce_tests {
             let s = fx.session("gone");
             assert_eq!((s.archived, s.after_turn.as_str()), (action == "archive", ""));
         }
+    }
+
+    #[test]
+    fn a_message_nothing_will_type_in_says_why() {
+        let fx = sender_and_sleeper();
+        let id = fx.send(ANN, GONE, "one");
+        let ctx = Ctx {
+            caller: Some(ANN.into()),
+            peer: None,
+            cwd: None,
+            vocab: ops::Vocab::Cli,
+        };
+        let status = || ops::cli(&fx.d, &ctx, "message-status", &json!({ "message_id": id })).expect("status");
+        assert_eq!(status()["json"]["state"], "queued");
+        // The pane outlives the agent: a shell is left in it.
+        fx.d.set_status(GONE, "dead");
+        lock(&fx.d.panes).insert(GONE.into(), crate::Pane::default());
+        fs::write(fx.d.files().agent_file(GONE), "1 0\nended\n").expect("record");
+        let said = status()["json"].clone();
+        assert_eq!(said["state"], "held");
+        assert!(
+            said["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("its agent has exited")),
+            "{said}"
+        );
+        fx.d.store().delete_session(GONE).expect("delete");
+        let said = status()["json"].clone();
+        assert_eq!(said["state"], "held");
+        assert!(
+            said["reason"].as_str().is_some_and(|r| r.contains("was deleted")),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_message_submitted_to_a_session_that_ended_says_so() {
+        let fx = sender_and_sleeper();
+        let id = fx.send(ANN, GONE, "last word");
+        let at = now_ns();
+        let st = fx.d.store();
+        assert_eq!(
+            st.claim_waiting(GONE, at, DEFAULT_INBOX_LIMITS).expect("claim").len(),
+            1
+        );
+        st.mark_submitted(GONE, at, now_ns()).expect("submit");
+        drop(st);
+        let ctx = Ctx {
+            caller: Some(ANN.into()),
+            peer: None,
+            cwd: None,
+            vocab: ops::Vocab::Cli,
+        };
+        let reason = || {
+            let said = ops::cli(&fx.d, &ctx, "message-status", &json!({ "message_id": id })).expect("status");
+            assert_eq!(said["json"]["state"], "submitted");
+            said["json"]["reason"].as_str().unwrap_or_default().to_string()
+        };
+        assert!(reason().contains("has not reported a turn on it yet"));
+        fx.archive(GONE, true);
+        assert!(reason().contains("not known whether it was read"), "{}", reason());
     }
 
     #[test]

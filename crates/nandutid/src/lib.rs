@@ -720,6 +720,11 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     *lock(&d.kick) = Some(tx.clone());
     d.reconnect().context("connect to tmux")?;
+    // Before the first read of the hook files, so that no write falls between.
+    let mut watcher = hook_watcher(tx.clone())?;
+    watcher.watch(&d.paths.hooks_dir(), RecursiveMode::NonRecursive)?;
+    *lock(&d.watcher) = Some(watcher);
+    d.watch_adopted()?;
     d.on_sessions_changed();
     // Bound first: a guard in the `for` head lives through the loop, and
     // reconcile locks the store again.
@@ -735,11 +740,6 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
         ops::finish_ends(&d);
     }
     d.heartbeat();
-
-    let mut watcher = hook_watcher(tx.clone())?;
-    watcher.watch(&d.paths.hooks_dir(), RecursiveMode::NonRecursive)?;
-    *lock(&d.watcher) = Some(watcher);
-    d.watch_adopted()?;
 
     let sock = d.paths.daemon_socket();
     let _ = fs::remove_file(&sock);

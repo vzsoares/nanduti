@@ -4481,6 +4481,50 @@ fn mail_to_a_session_that_ends_goes_back_to_its_sender() {
 }
 
 #[test]
+fn a_turn_that_ends_while_the_daemon_starts_is_seen() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "60");
+    let id = e.spawn("target", "long task");
+    assert_eq!(e.wait_status(&id, &["working"], Duration::from_secs(10)), "working");
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    db.busy_timeout(Duration::from_secs(10)).expect("timeout");
+    // The new daemon reads "working" and then waits for the store.
+    db.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    thread::scope(|s| {
+        let restart = s.spawn(|| e.run(&["restart"]));
+        thread::sleep(Duration::from_secs(3));
+        std::fs::write(e.home().join("hooks").join(format!("{id}.status")), "finished").expect("status");
+        db.execute_batch("COMMIT").expect("unlock");
+        assert!(restart.join().expect("join").status.success());
+    });
+    assert_eq!(e.wait_status(&id, &["finished"], Duration::from_secs(10)), "finished");
+}
+
+#[test]
+fn an_agent_that_exits_in_its_last_turn_is_still_archived() {
+    let e = Env::new();
+    let ann = e.spawn("ann", "");
+    let target = e.spawn("target", "");
+    assert!(e.run_as(&target, &["archive-self"]).status.success());
+    send_as(&e, &ann, &target, "too late");
+    let pid = std::fs::read_to_string(e.home().join("hooks").join(format!("{target}.agent"))).expect("record");
+    let pid = pid.split_whitespace().next().expect("pid").to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-9", &pid])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert!(e.until(Duration::from_secs(20), || e.session(&target)["archived"] == true));
+    assert!(e.until(Duration::from_secs(20), || {
+        e.typed()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|t| t.contains("Your messages came back") && t.contains("> too late"))
+    }));
+}
+
+#[test]
 fn a_restart_finishes_a_return_it_cut_off() {
     let e = Env::new();
     let ann = e.spawn("ann", "");
