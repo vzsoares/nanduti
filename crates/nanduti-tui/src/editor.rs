@@ -149,6 +149,13 @@ fn arguments(editor: &str, file: &Path) -> Vec<String> {
     args
 }
 
+/// Whether the shell can become the editor. One that stays, as dash does, writes
+/// "Killed" on the terminal when the editor is. Lists, redirections and
+/// variables set for the editor need a shell that stays.
+fn execs(editor: &str) -> bool {
+    !editor.contains(['|', '&', ';', '(', ')', '<', '>', '{', '}', '!', '=', '`', '\n'])
+}
+
 /// The terminal client showing this pane's tmux session; None outside tmux. A
 /// popup on a control-mode client exits 0 and draws nothing.
 pub fn popup_client() -> Option<String> {
@@ -191,8 +198,9 @@ pub fn edit(
         return done;
     }
     // As git does: the editor may carry arguments of its own.
+    let exec = if execs(editor) { "exec " } else { "" };
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", &format!("{editor} \"$@\""), "nanduti-edit"]);
+    cmd.args(["-c", &format!("{exec}{editor} \"$@\""), "nanduti-edit"]);
     cmd.args(&args);
     match terminal(&mut cmd) {
         Err(e) => Edited::Failed(format!("cannot run the editor ({e})")),
@@ -263,6 +271,16 @@ mod tests {
         }
         for other in ["nano", "code -w", "emacsclient -nw", ""] {
             assert_eq!(arguments(other, file), ["/tmp/a.md"], "{other}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_command_is_execed() {
+        for plain in ["nvim", "code -w", "'/opt/my editor' -n", "$HOME/bin/ed"] {
+            assert!(execs(plain), "{plain}");
+        }
+        for shell in ["TERM=xterm vi", "cd /tmp; vi", "true && vi", "{ vi", "vi 2>/dev/null"] {
+            assert!(!execs(shell), "{shell}");
         }
     }
 
