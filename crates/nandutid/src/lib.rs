@@ -31,7 +31,8 @@ use nanduti_core::paths::Paths;
 use nanduti_core::rpc::{Request, RpcError, RpcResult, reply_line};
 use nanduti_core::store::{self, Session, Store, now_ns};
 use nanduti_core::tmux::{self, Control, Server};
-use notify::{RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode};
+use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{Value, json};
 
 pub use ops::{go_duration, parse_duration};
@@ -721,14 +722,7 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     delivery::finish_returns(&d);
     d.heartbeat();
 
-    let watch_tx = tx.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res {
-            for p in ev.paths {
-                let _ = watch_tx.send(Kick::HookFile(p));
-            }
-        }
-    })?;
+    let mut watcher = hook_watcher(tx.clone())?;
     watcher.watch(&d.paths.hooks_dir(), RecursiveMode::NonRecursive)?;
     *lock(&d.watcher) = Some(watcher);
     d.watch_adopted()?;
@@ -759,6 +753,20 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     main_loop(&d, rx);
     lock(&d.watcher).take();
     Ok(())
+}
+
+/// Kicks for each hook file written. Linux also reports a file being opened,
+/// and the daemon opens each one it is told of.
+fn hook_watcher(tx: Sender<Kick>) -> notify::Result<notify::RecommendedWatcher> {
+    notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        if matches!(ev.kind, EventKind::Access(a) if a != AccessKind::Close(AccessMode::Write)) {
+            return;
+        }
+        for p in ev.paths {
+            let _ = tx.send(Kick::HookFile(p));
+        }
+    })
 }
 
 /// Off the main loop: typing a command waits for the shell to echo it.
@@ -944,5 +952,28 @@ fn dispatch(d: &Arc<Daemon>, req: &Request, peer: Option<i32>) -> RpcResult {
         "instructions" => Ok(json!({ "proactive": ops::proactive(d) })),
         "upstream_import" => upstream::import_rpc(d, p),
         m => ops::cli(d, &ctx, m, p),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod watcher_tests {
+    use super::*;
+
+    #[test]
+    fn reading_a_hook_file_is_not_reported() {
+        let dir = tempfile::tempdir().expect("dir");
+        let read = dir.path().join("read.status");
+        let written = dir.path().join("written.status");
+        fs::write(&read, "idle").expect("write");
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = hook_watcher(tx).expect("watcher");
+        watcher.watch(dir.path(), RecursiveMode::NonRecursive).expect("watch");
+        fs::read_to_string(&read).expect("read");
+        fs::write(&written, "idle").expect("write");
+        // Events keep their order, so one for the read would come first.
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Kick::HookFile(p)) => assert_eq!(p, written),
+            _ => panic!("the write was not reported"),
+        }
     }
 }
