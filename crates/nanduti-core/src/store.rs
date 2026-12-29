@@ -1121,6 +1121,16 @@ impl Store {
         )
     }
 
+    /// Sessions with a submitted message, and when the last one was submitted.
+    pub fn submitted(&self) -> rusqlite::Result<Vec<(String, i64)>> {
+        self.conn
+            .prepare(
+                "SELECT session_id, MAX(submitted_at) FROM session_inbox WHERE submitted_at != 0 GROUP BY session_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
     /// The recipient came to rest without a turn on a submitted message.
     pub fn retire_submitted(&self, session_id: &str, at: i64) -> rusqlite::Result<usize> {
         self.conn.execute(

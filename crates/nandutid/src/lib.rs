@@ -96,6 +96,8 @@ pub struct Daemon {
     /// The launch of each session that ended by itself, set as its mail goes
     /// back: nothing returns what is queued for that launch later.
     ended: Mutex<HashMap<String, i64>>,
+    /// See [`ops::relaunch_lock`].
+    relaunching: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// When the user last looked at or opened each session in the TUI.
     looked: Mutex<HashMap<String, Instant>>,
     /// Some Claude session is `waiting`, so its pane is polled.
@@ -141,6 +143,7 @@ impl Daemon {
             waking: Mutex::new(HashSet::new()),
             woken: Mutex::new(HashSet::new()),
             ended: Mutex::new(HashMap::new()),
+            relaunching: Mutex::new(HashMap::new()),
             looked: Mutex::new(HashMap::new()),
             prompting: AtomicBool::new(false),
             prompts: Mutex::default(),
@@ -371,9 +374,13 @@ impl Daemon {
 
     /// The agent record is of the current launch and says it ended.
     fn launch_ended(&self, s: &Session) -> bool {
-        let text = fs::read_to_string(self.agent_file_for(s)).unwrap_or_default();
-        let launch = text.split_whitespace().nth(1).and_then(|l| l.parse().ok());
-        launch == Some(s.agent_launched_at) && text.lines().any(|l| l.trim() == "ended")
+        says_ended(&self.agent_file_for(s), s)
+    }
+
+    /// The same by the session's own record alone. Without one it is not known:
+    /// what an adopted record says can be about an older run.
+    pub(crate) fn agent_exited(&self, s: &Session) -> bool {
+        says_ended(&self.files().agent_file(&s.id), s)
     }
 
     /// Re-derive a session's status from its pane, agent record and hook file.
@@ -726,6 +733,8 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     *lock(&d.watcher) = Some(watcher);
     d.watch_adopted()?;
     d.on_sessions_changed();
+    // Before the statuses: a session at rest would give up on what was submitted.
+    delivery::settle_submitted(&d);
     // Bound first: a guard in the `for` head lives through the loop, and
     // reconcile locks the store again.
     let rows = d.store().sessions(false).unwrap_or_default();
@@ -767,6 +776,12 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     main_loop(&d, rx);
     lock(&d.watcher).take();
     Ok(())
+}
+
+fn says_ended(record: &Path, s: &Session) -> bool {
+    let text = fs::read_to_string(record).unwrap_or_default();
+    let launch = text.split_whitespace().nth(1).and_then(|l| l.parse().ok());
+    launch == Some(s.agent_launched_at) && text.lines().any(|l| l.trim() == "ended")
 }
 
 /// Kicks for each hook file written. Linux also reports a file being opened,

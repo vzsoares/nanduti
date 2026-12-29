@@ -4525,6 +4525,48 @@ fn an_agent_that_exits_in_its_last_turn_is_still_archived() {
 }
 
 #[test]
+fn an_end_waits_while_the_user_runs_something_in_the_left_pane() {
+    let e = Env::new();
+    let target = e.spawn("target", "");
+    let record = e.home().join("hooks").join(format!("{target}.agent"));
+    assert_eq!(e.wait_status(&target, &["idle"], Duration::from_secs(20)), "idle");
+    let text = std::fs::read_to_string(&record).expect("record");
+    let pid = text.split_whitespace().next().expect("pid").to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-9", &pid])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(e.wait_status(&target, &["dead"], Duration::from_secs(20)), "dead");
+    let pane = format!("am_{target}:^.0");
+    assert!(
+        e.tmux(&["send-keys", "-t", &pane, "sleep 300", "Enter"])
+            .status
+            .success()
+    );
+    let runs = || {
+        let out = e.tmux(&["display-message", "-p", "-t", &pane, "#{pane_current_command}"]);
+        String::from_utf8_lossy(&out.stdout).trim() == "sleep"
+    };
+    assert!(e.until(Duration::from_secs(20), runs));
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    db.busy_timeout(Duration::from_secs(10)).expect("timeout");
+    db.execute(
+        "UPDATE sessions SET after_turn = 'archive', after_turn_at = agent_launched_at + 1 WHERE id = ?1",
+        [&target],
+    )
+    .expect("as its last turn asked");
+    // Longer than a heartbeat.
+    thread::sleep(Duration::from_secs(12));
+    assert_eq!(e.session(&target)["archived"], false);
+    assert!(runs());
+    e.tmux(&["send-keys", "-t", &pane, "C-c"]);
+    assert!(e.until(Duration::from_secs(25), || e.session(&target)["archived"] == true));
+}
+
+#[test]
 fn a_restart_finishes_a_return_it_cut_off() {
     let e = Env::new();
     let ann = e.spawn("ann", "");

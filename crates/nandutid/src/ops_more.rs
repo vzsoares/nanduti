@@ -2694,7 +2694,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             out(Value::Null, "")
         }
         "restart" => {
-            let gate = ops::relaunch_lock(&a.id);
+            let gate = ops::relaunch_lock(d, &a.id);
             let _gate = lock(&gate);
             let s = d.store().require_session(&a.id)?;
             if s.archived {

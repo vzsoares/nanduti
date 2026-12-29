@@ -614,6 +614,26 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     typed
 }
 
+/// For a daemon start: what a turn began on while no daemon ran is delivered.
+/// The rest stays submitted, and is watched like what this daemon typed.
+pub fn settle_submitted(d: &Daemon) {
+    let left = d.store().submitted().unwrap_or_default();
+    for (id, at) in left {
+        let Ok(Some(s)) = d.store().session(&id) else { continue };
+        let prompted = fs::metadata(d.status_file_for(&s).with_extension("prompt"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|t| i64::try_from(t.as_nanos()).is_ok_and(|t| t > at));
+        if prompted {
+            let _ = d.store().confirm_submitted(&id);
+        } else if !s.archived && !s.sleeping && d.running(&id) {
+            let now = (prompt_count(d, &s), status_mark(d, &s));
+            lock(&d.typed).insert(id, now);
+        }
+    }
+}
+
 /// Claims what waits for `id`, unless the session is ending: that returns its
 /// mail to the senders, and would cut off a typing.
 fn claim_for_typing(d: &Daemon, id: &str, at: i64) -> RpcResult<Vec<InboxMessage>> {
@@ -665,7 +685,7 @@ fn paste_failed(d: &Daemon, s: &Session, claim: i64, failed: Paste) {
 /// Resume a sleeping session's conversation; one that is not asleep is left
 /// as it is. After a failure the session is dead and keeps its messages.
 pub fn wake(d: &Daemon, id: &str) -> RpcResult<()> {
-    let gate = ops::relaunch_lock(id);
+    let gate = ops::relaunch_lock(d, id);
     let _gate = lock(&gate);
     let s = d.store().require_session(id)?;
     if !s.sleeping {
@@ -971,6 +991,18 @@ fn blocked(err: RpcError) -> Paste {
     }
 }
 
+/// Only a target that tmux did not find is sure to hold none of the text: a
+/// client that dies can take the answer of a paste that went in with it.
+fn paste_refused(err: RpcError) -> Paste {
+    let no_pane = err.message.contains("can't find");
+    Paste {
+        pasted: !no_pane,
+        blocked: false,
+        no_pane,
+        err,
+    }
+}
+
 fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     let s = d.store().require_session(id)?;
     permission::ensure_clear(d, &s).map_err(blocked)?;
@@ -1000,14 +1032,7 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     }
     if let Err(e) = d.tmux(&["paste-buffer", "-p", "-r", "-d", "-b", &buf, "-t", &target]) {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
-        let name = nanduti_core::tmux::session_name(id);
-        return Err(Paste {
-            // Any other error leaves it open whether the text went in.
-            no_pane: d
-                .tmux(&["has-session", "-t", &format!("={name}")])
-                .is_err_and(|e| e.message.contains("can't find")),
-            ..e.into()
-        });
+        return Err(paste_refused(e));
     }
     match baseline {
         Some(base) if !opening.is_empty() => {
@@ -2213,6 +2238,102 @@ mod bounce_tests {
         assert!(reason().contains("has not reported a turn on it yet"));
         fx.archive(GONE, true);
         assert!(reason().contains("not known whether it was read"), "{}", reason());
+    }
+
+    #[test]
+    fn a_paste_error_that_may_have_typed_is_never_dropped() {
+        for (error, status) in [
+            ("can't find session: am-gone", "queued"),
+            ("can't find pane: 0", "queued"),
+            ("tmux control client exited", "unsubmitted"),
+            ("no buffer am_paste_1_1", "unsubmitted"),
+        ] {
+            let fx = Fx::new(&["gone", "ann"]);
+            let (id, at) = claim(&fx, "maybe typed");
+            paste_failed(&fx.d, &fx.session("gone"), at, paste_refused(RpcError::new(error)));
+            assert_eq!(fx.row(id).status(), status, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_start_reads_from_the_prompt_file_if_a_turn_began() {
+        let hour = std::time::Duration::from_secs(3600);
+        for (prompted, status) in [(true, "delivered"), (false, "submitted")] {
+            let fx = Fx::new(&["gone", "ann"]);
+            let (id, at) = claim(&fx, "typed before the stop");
+            fx.d.store().mark_submitted("gone", at, at).expect("submit");
+            lock(&fx.d.panes).insert("gone".into(), crate::Pane::default());
+            let file = fx.d.files().status_file("gone");
+            fs::write(&file, "finished").expect("status");
+            let prompts = fs::File::create(file.with_extension("prompt")).expect("prompt");
+            let now = std::time::SystemTime::now();
+            let when = if prompted { now + hour } else { now - hour };
+            prompts.set_modified(when).expect("mtime");
+            settle_submitted(&fx.d);
+            // What a start does next, with the session at rest.
+            fx.d.reconcile(&fx.session("gone"));
+            assert_eq!(fx.row(id).status(), status, "{prompted}");
+        }
+    }
+
+    #[test]
+    fn an_end_leaves_a_revive_under_way_alone() {
+        let fx = Fx::new(&["gone", "ann"]);
+        let id = fx.send("ann", "gone", "one");
+        let gate = ops::relaunch_lock(&fx.d, "gone");
+        let reviving = lock(&gate);
+        fx.end_turn("gone", "archive");
+        let s = fx.session("gone");
+        assert_eq!((s.archived, s.status.as_str()), (false, "idle"));
+        let revived = "UPDATE sessions SET agent_launched_at = ?1 WHERE id = 'gone'";
+        fx.d.store().conn.execute(revived, [now_ns()]).expect("revive");
+        drop(reviving);
+        ops::run_after_turn(&fx.d, "gone");
+        let s = fx.session("gone");
+        assert_eq!((s.archived, s.after_turn.as_str()), (false, ""));
+        assert!(fx.waits(id));
+    }
+
+    #[test]
+    fn a_revive_during_an_end_finds_the_session_archived() {
+        let fx = Fx::new(&["gone"]);
+        let before = fx.session("gone");
+        let gate = ops::relaunch_lock(&fx.d, "gone");
+        let asked = "UPDATE sessions SET after_turn = 'archive', after_turn_at = 1 WHERE id = 'gone'";
+        let st = fx.d.store();
+        st.conn.execute(asked, []).expect("request");
+        thread::scope(|s| {
+            // Both wait here: the end for the store, the revive for the end.
+            s.spawn(|| ops::run_after_turn(&fx.d, "gone"));
+            // The end holds its own handle; trying the lock here could fail it.
+            while Arc::strong_count(&gate) < 3 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let revive = s.spawn(|| ops::revive_session(&fx.d, &before));
+            thread::sleep(Duration::from_millis(50));
+            drop(st);
+            let why = revive.join().expect("join").expect_err("archived").message;
+            assert!(why.contains("is archived"), "{why}");
+        });
+        assert!(fx.session("gone").archived);
+    }
+
+    #[test]
+    fn a_missing_agent_record_never_reads_as_an_exit() {
+        let fx = Fx::new(&["gone"]);
+        let old = fx.d.paths.home.join("adopted");
+        fs::create_dir_all(&old).expect("dir");
+        let dir = old.to_string_lossy().into_owned();
+        fx.d.store()
+            .set_setting(crate::ADOPTED_HOOKS_KEY, &dir)
+            .expect("setting");
+        fs::write(old.join("gone.agent"), "999999999 0\nended\n").expect("old record");
+        let s = fx.session("gone");
+        assert!(!fx.d.agent_alive(&s) && !fx.d.agent_exited(&s));
+        fs::write(fx.d.files().agent_file("gone"), "999999999 0\nended\n").expect("own record");
+        assert!(fx.d.agent_exited(&s));
+        fs::write(fx.d.files().agent_file("gone"), "999999999 7\nended\n").expect("another launch");
+        assert!(!fx.d.agent_exited(&s));
     }
 
     #[test]

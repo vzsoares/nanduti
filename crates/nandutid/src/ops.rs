@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use nanduti_core::git;
@@ -449,13 +449,8 @@ fn outside_panes(d: &Daemon, peer: i32) -> bool {
 }
 
 /// Held across a relaunch so switch and revive never both start a pane.
-pub(crate) fn relaunch_lock(id: &str) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    Arc::clone(
-        lock(LOCKS.get_or_init(Default::default))
-            .entry(id.to_string())
-            .or_default(),
-    )
+pub(crate) fn relaunch_lock(d: &Daemon, id: &str) -> Arc<Mutex<()>> {
+    Arc::clone(lock(&d.relaunching).entry(id.to_string()).or_default())
 }
 
 #[test]
@@ -1969,15 +1964,17 @@ fn interrupt(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
 }
 
 pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {
-    let gate = relaunch_lock(&s.id);
+    let gate = relaunch_lock(d, &s.id);
     let _gate = lock(&gate);
-    if d.store().require_session(&s.id)?.agent_launched_at != s.agent_launched_at {
+    // It may have been archived while this waited.
+    let now = d.store().require_session(&s.id)?;
+    if now.agent_launched_at != s.agent_launched_at {
         return Err(RpcError::new(format!(
             "session {} was relaunched while this revive waited; read it again",
             s.name
         )));
     }
-    revive_locked(d, s)
+    revive_locked(d, &now)
 }
 
 /// A session whose agent never started because its setup did not pass.
@@ -2150,7 +2147,7 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     if a.yolo.is_some() {
         require_user(d, ctx.peer)?;
     }
-    let gate = relaunch_lock(&target.id);
+    let gate = relaunch_lock(d, &target.id);
     let _gate = lock(&gate);
     let mut row = d.store().require_session(&target.id)?;
     if row.archived {
@@ -2588,12 +2585,25 @@ fn after_turn(d: &Daemon, ctx: &Ctx, p: &Value, action: &str) -> RpcResult {
 pub fn retry_after_turn(d: &Daemon) {
     let rows = d.store().sessions(false).unwrap_or_default();
     for s in rows {
-        let rests = matches!(s.status.as_str(), "idle" | "finished" | "errored");
-        let exited = s.status == "dead" && !d.agent_alive(&s);
-        if (rests || exited) && !s.pending_end().is_empty() && d.running(&s.id) {
-            run_after_turn(d, &s.id);
+        if !s.pending_end().is_empty() && d.running(&s.id) {
+            end_if(d, &s.id, |s| match s.status.as_str() {
+                "idle" | "finished" | "errored" => true,
+                "dead" => d.agent_exited(s) && only_idle_shells(d, s),
+                _ => false,
+            });
         }
     }
+}
+
+/// Nothing runs in the pane the agent left or in the terminals that end with
+/// it: the user may have started something there since.
+fn only_idle_shells(d: &Daemon, s: &Session) -> bool {
+    let Ok(rows) = d.store().sessions(false) else {
+        return false;
+    };
+    rows.iter()
+        .filter(|c| c.id == s.id || c.parent_id == s.id)
+        .all(|c| !d.running(&c.id) || crate::sleep::idle_shell(d, &c.id))
 }
 
 /// Ends sessions that asked to and lost their pane before a daemon stop let
@@ -2609,8 +2619,20 @@ pub fn finish_ends(d: &Daemon) {
 
 /// The turn that asked to end has ended: archive or kill it and its terminals.
 pub fn run_after_turn(d: &Daemon, id: &str) {
+    end_if(d, id, |_| true);
+}
+
+/// [`run_after_turn`] if `ready` still holds once no relaunch can start.
+fn end_if(d: &Daemon, id: &str, ready: impl Fn(&Session) -> bool) {
+    let gate = relaunch_lock(d, id);
+    let _gate = match gate.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        // A relaunch is under way: the next heartbeat looks again.
+        Err(TryLockError::WouldBlock) => return,
+    };
     let Ok(Some(s)) = d.store().session(id) else { return };
-    if s.after_turn.is_empty() {
+    if s.after_turn.is_empty() || !ready(&s) {
         return;
     }
     // Restored before its mail was returned: nothing was asked for.

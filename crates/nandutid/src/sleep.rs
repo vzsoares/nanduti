@@ -150,7 +150,7 @@ fn put_to_sleep(d: &Daemon, id: &str, window: Duration, reads: &mut Reads) -> Rp
     if let Err(why) = check(d, id, window, reads)? {
         return Ok(Some(why));
     }
-    let gate = ops::relaunch_lock(id);
+    let gate = ops::relaunch_lock(d, id);
     let _gate = lock(&gate);
     let pane = delivery::pane_lock(id);
     let _pane = lock(&pane);
@@ -299,6 +299,21 @@ fn pane_state(d: &Daemon, id: &str) -> RpcResult<Pane> {
     line.first()
         .and_then(|l| Pane::parse(l))
         .ok_or_else(|| RpcError::new("tmux says nothing about its pane"))
+}
+
+/// The session's one pane is a shell that runs nothing, not even a job in the
+/// background. False when that cannot be read.
+pub(crate) fn idle_shell(d: &Daemon, id: &str) -> bool {
+    let (Ok(pane), Ok(all)) = (pane_state(d, id), processes()) else {
+        return false;
+    };
+    !pane.split && is_idle_shell(&all, pane.pid)
+}
+
+fn is_idle_shell(all: &[Process], pid: i32) -> bool {
+    // With an argument it can be a script.
+    let bare = |p: &Process| p.is_shell() && p.args.split_whitespace().count() == 1;
+    all.iter().any(|p| p.pid == pid && bare(p)) && all.iter().all(|p| p.parent != pid)
 }
 
 /// Whether the agent's screen shows a prompt with nothing in it.
@@ -685,6 +700,21 @@ mod tests {
         let mut pids: Vec<i32> = agent_tree(&all, 10, "claude")?.iter().map(|p| p.pid).collect();
         pids.sort_unstable();
         Ok(pids)
+    }
+
+    #[test]
+    fn only_a_bare_shell_with_no_child_is_idle() {
+        for (lines, idle) in [
+            (&["10 1 05:00 /bin/zsh"][..], true),
+            (&["10 1 05:00 -bash", "20 1 05:00 make"], true),
+            (&["10 1 05:00 /bin/zsh", "20 10 00:01 make"], false),
+            (&["10 1 05:00 bash build.sh"], false),
+            (&["10 1 05:00 claude"], false),
+            (&["20 1 05:00 /bin/zsh"], false),
+        ] {
+            let all: Vec<Process> = lines.iter().map(|l| process(l).expect("a line of ps")).collect();
+            assert_eq!(is_idle_shell(&all, 10), idle, "{lines:?}");
+        }
     }
 
     #[test]
