@@ -452,7 +452,8 @@ fn outside_panes(d: &Daemon, peer: i32) -> bool {
 /// How long the shell can take to follow an agent that has just exited.
 const SHELL_WAIT: Duration = Duration::from_secs(3);
 
-/// Held across a relaunch so switch and revive never both start a pane.
+/// Held across a relaunch so switch and revive never both start a pane, and
+/// across an end so that neither starts one behind it.
 pub(crate) fn relaunch_lock(d: &Daemon, id: &str) -> Arc<Mutex<()>> {
     Arc::clone(lock(&d.relaunching).entry(id.to_string()).or_default())
 }
@@ -1958,6 +1959,14 @@ pub fn stop_setup(d: &Daemon, id: &str) {
     launch::stop_recorded_setup(&d.files().setup_file(id), d.running(id), Duration::from_secs(3));
 }
 
+/// [`kill_session`] once a relaunch under way is through.
+pub fn kill_after_relaunch(d: &Daemon, s: &Session) -> RpcResult<()> {
+    let gate = relaunch_lock(d, &s.id);
+    let _gate = lock(&gate);
+    kill_session(d, s)
+}
+
+/// The caller holds the relaunch lock.
 pub fn kill_session(d: &Daemon, s: &Session) -> RpcResult<()> {
     let gone = matches!(d.pane_now(&s.id), Ok(None));
     stop_setup(d, &s.id);
@@ -1982,7 +1991,7 @@ fn kill_cmd(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
             ctx.t("kill_self")
         )));
     }
-    kill_session(d, &target)?;
+    kill_after_relaunch(d, &target)?;
     let row = d.store().require_session(&target.id)?;
     let mut v = view(d, &row, false);
     v["running"] = json!(false);
@@ -2527,6 +2536,9 @@ pub fn delete_session(d: &Daemon, s: &Session) -> RpcResult<String> {
         .filter(|c| c.parent_id == s.id)
         .collect();
     for c in children.iter().chain(std::iter::once(s)) {
+        // A relaunch that waits for this finds no row.
+        let gate = relaunch_lock(d, &c.id);
+        let _gate = lock(&gate);
         let gone = matches!(d.pane_now(&c.id), Ok(None));
         stop_setup(d, &c.id);
         if !gone {

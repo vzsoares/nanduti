@@ -5132,6 +5132,36 @@ fn two_revives_on_a_slow_tmux_start_one_agent() {
     }
 }
 
+#[test]
+fn an_end_during_a_revive_leaves_no_agent_behind() {
+    let e = faulty();
+    for end in ["kill", "delete"] {
+        for wait in [0, 1300] {
+            faults(&e, "");
+            let id = idle_agent(&e, &format!("{end}{wait}"));
+            e.ok(&["kill", &id]);
+            faults(&e, "slow");
+            let (began, ended) = thread::scope(|s| {
+                let revive = s.spawn(|| e.run(&["revive", &id]));
+                thread::sleep(Duration::from_millis(wait));
+                let began = nanduti_core::store::now_ns();
+                let ended = e.run(&[end, &id]).status.success();
+                revive.join().expect("join");
+                (began, ended)
+            });
+            assert!(ended, "{end} after {wait} ms");
+            let row = e.session(&id);
+            if end == "delete" {
+                assert!(row.is_null() && !has_pane(&e, &id), "{wait} ms: {row}");
+            } else if has_pane(&e, &id) {
+                assert!(kept(&e, &id).2 > began, "{wait} ms: revived before the kill, and alive");
+            } else {
+                assert_eq!(row["status"], "dead", "{wait} ms");
+            }
+        }
+    }
+}
+
 /// A message for a sleeping session, while tmux does not say whether it has a pane.
 #[test]
 fn a_wake_without_an_answer_from_tmux_is_made_again() {

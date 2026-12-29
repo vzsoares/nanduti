@@ -2859,6 +2859,8 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
             out(json!({ "name": name }), "")
         }
         "archive" | "restore" => {
+            let gate = ops::relaunch_lock(d, &a.id);
+            let _gate = lock(&gate);
             let s = d.store().require_session(&a.id)?;
             let archiving = op == "archive";
             if archiving && !matches!(d.pane_now(&s.id), Ok(None)) {
@@ -2870,7 +2872,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         }
         "kill" => {
             let s = d.store().require_session(&a.id)?;
-            ops::kill_session(d, &s)?;
+            ops::kill_after_relaunch(d, &s)?;
             out(Value::Null, "")
         }
         "delete" => {
