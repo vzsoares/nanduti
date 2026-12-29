@@ -233,7 +233,7 @@ pub(crate) fn poll(d: &Daemon) {
         }
         match fs::write(d.status_file_for(s), word) {
             Ok(()) => d.reconcile(s),
-            Err(e) => eprintln!("status file of {}: {e}", s.id),
+            Err(e) => crate::log(format_args!("status file of {}: {e}", s.id)),
         }
     }
 }

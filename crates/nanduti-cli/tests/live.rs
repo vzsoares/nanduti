@@ -4780,3 +4780,411 @@ exit 0
     keys(&["q"]);
     shows("111\n112\nback");
 }
+
+/// An `Env` whose tmux damages its answers as [`faults`] says.
+fn faulty() -> Env {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!(
+        "{0}/faulty:{0}:{1}",
+        fixtures.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let e = Env::new();
+    let file = e.dir.path().join("faults").display().to_string();
+    e.with("PATH", &path).with("TMUX_FAULTS", &file)
+}
+
+fn faults(e: &Env, lines: &str) {
+    std::fs::write(e.dir.path().join("faults"), lines).expect("faults");
+}
+
+fn daemon_log(e: &Env) -> String {
+    std::fs::read_to_string(e.home().join("daemon.log")).unwrap_or_default()
+}
+
+fn logs(e: &Env, text: &str) {
+    let seen = e.until(Duration::from_secs(15), || daemon_log(e).contains(text));
+    assert!(seen, "no {text:?} in {}", daemon_log(e));
+}
+
+/// A session came or went, so the daemon lists the panes again.
+fn relist(e: &Env) {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("other{}", N.fetch_add(1, Ordering::Relaxed));
+    assert!(e.tmux(&["new-session", "-d", "-s", &name, "cat"]).status.success());
+}
+
+fn stop_daemon(e: &Env) {
+    let pid = std::fs::read_to_string(e.home().join("daemon.lock")).expect("daemon.lock");
+    let kill = |args: &[&str]| Command::new("kill").args(args).stderr(Stdio::null()).status();
+    assert!(kill(&[pid.trim()]).expect("kill").success());
+    assert!(e.until(Duration::from_secs(10), || {
+        !kill(&["-0", pid.trim()]).expect("kill").success()
+    }));
+}
+
+fn record_of(e: &Env, id: &str) -> PathBuf {
+    e.home().join("hooks").join(format!("{id}.agent"))
+}
+
+/// What a revive that starts nothing leaves alone.
+fn kept(e: &Env, id: &str) -> (String, String, i64, String) {
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    let (status, launch, conversation) = db
+        .query_row(
+            "SELECT status, agent_launched_at, agent_session_id FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("row");
+    let record = std::fs::read_to_string(record_of(e, id)).unwrap_or_default();
+    (record, status, launch, conversation)
+}
+
+fn idle_agent(e: &Env, name: &str) -> String {
+    let id = e.spawn(name, "");
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+    id
+}
+
+/// The agent's process ends and leaves its pane to the shell.
+fn end_agent(e: &Env, id: &str) {
+    let record = std::fs::read_to_string(record_of(e, id)).expect("record");
+    let pid = record.split_whitespace().next().expect("pid");
+    assert!(Command::new("kill").arg(pid).status().expect("kill").success());
+    assert_eq!(e.wait_status(id, &["dead"], Duration::from_secs(20)), "dead");
+}
+
+fn refused(e: &Env, args: &[&str]) -> String {
+    let o = e.run(args);
+    let text = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success(), "{args:?} went through");
+    text
+}
+
+fn send_refused(e: &Env, sender: &str, to: &str) -> String {
+    let o = e.run_as(sender, &["send", to, "hello"]);
+    assert!(!o.status.success(), "a send went through");
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn agents_started(e: &Env) -> usize {
+    e.typed().iter().filter(|v| v["argv"].is_array()).count()
+}
+
+fn shown_in(e: &Env, id: &str) -> String {
+    let o = e.tmux(&["capture-pane", "-p", "-J", "-t", &format!("am_{id}:^.0")]);
+    assert!(o.status.success(), "no pane for {id}");
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// `/clear` in the agent gives it a new conversation, which its row follows.
+fn follows_clear(e: &Env, id: &str) -> bool {
+    let before = kept(e, id).3;
+    let pane = format!("am_{id}:^.0");
+    assert!(e.tmux(&["send-keys", "-t", &pane, "-l", "/clear"]).status.success());
+    assert!(e.tmux(&["send-keys", "-t", &pane, "Enter"]).status.success());
+    e.until(Duration::from_secs(15), || {
+        let now = kept(e, id).3;
+        !now.is_empty() && now != before
+    })
+}
+
+#[test]
+fn a_damaged_pane_list_loses_no_session() {
+    let e = faulty();
+    let id = idle_agent(&e, "kept");
+    let sender = idle_agent(&e, "sender");
+    let before = kept(&e, &id);
+    for (n, (fault, says)) in [
+        (
+            "empty".to_string(),
+            "is not believed: it is not a list of all panes".to_string(),
+        ),
+        (
+            format!("cut {id}"),
+            "is not believed: 1 of its rows were cut short".into(),
+        ),
+        (format!("drop {id}"), format!("the pane list left out {id}")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        faults(&e, &fault);
+        relist(&e);
+        logs(&e, &says);
+        let said = refused(&e, &["revive", &id]);
+        assert!(said.contains("is still running"), "{fault}: {said}");
+        assert_eq!(kept(&e, &id), before, "{fault}");
+        let o = e.run_as(&sender, &["send", &id, &format!("note {n}"), "--json"]);
+        assert!(o.status.success(), "{fault}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            e.until(Duration::from_secs(20), || e.envelopes().len() == n + 1),
+            "{fault}"
+        );
+        assert_eq!(e.wait_status(&id, &["finished"], Duration::from_secs(20)), "finished");
+        e.ok(&["read", &id]);
+        let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+        db.execute("UPDATE sessions SET status = 'idle' WHERE id = ?1", [&id])
+            .expect("idle");
+    }
+    assert_eq!(agents_started(&e), 2);
+    assert!(!shown_in(&e, &id).contains("exec sh"));
+    faults(&e, "");
+    assert!(
+        e.tmux(&["kill-session", "-t", &format!("=am_{sender}")])
+            .status
+            .success()
+    );
+    logs(&e, &format!("panes closed: {sender} (2 before, 1 now)"));
+    for line in daemon_log(&e).lines() {
+        assert!(
+            line.starts_with("20") && line.as_bytes().get(10) == Some(&b'T'),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn revive_asks_tmux_before_it_trusts_an_empty_pane_map() {
+    let e = faulty();
+    let id = idle_agent(&e, "live");
+    let sender = idle_agent(&e, "sender");
+    let before = kept(&e, &id);
+    stop_daemon(&e);
+    // A daemon that starts while tmux says nothing of the session.
+    faults(&e, &format!("drop {id}\nmute {id}"));
+    assert_eq!(e.session(&id)["status"], "idle", "not known is not dead");
+    let said = refused(&e, &["revive", &id]);
+    assert!(said.contains("whether it is running is not known"), "{said}");
+    let said = send_refused(&e, &sender, &id);
+    assert!(said.contains("nothing was sent"), "{said}");
+    assert_eq!(kept(&e, &id), before);
+    faults(&e, "");
+    let said = refused(&e, &["revive", &id]);
+    assert!(said.contains("is still running"), "{said}");
+    logs(&e, &format!("the pane of {id} is open; the pane list had it otherwise"));
+    assert_eq!(kept(&e, &id), before);
+    assert_eq!(agents_started(&e), 2);
+    assert!(!shown_in(&e, &id).contains("exec sh"));
+    assert!(follows_clear(&e, &id));
+}
+
+#[test]
+fn a_revive_that_meets_the_open_session_changes_nothing() {
+    let e = faulty();
+    let id = idle_agent(&e, "twin");
+    let before = kept(&e, &id);
+    faults(&e, &format!("drop {id}\nhide {id}"));
+    relist(&e);
+    logs(&e, &format!("panes closed: {id} (1 before, 0 now)"));
+    let before = (before.0, "dead".to_string(), before.2, before.3);
+    assert_eq!(e.wait_status(&id, &["dead"], Duration::from_secs(10)), "dead");
+    let said = refused(&e, &["revive", &id]);
+    assert!(said.contains("is still running"), "{said}");
+    logs(
+        &e,
+        &format!("nothing was started for {id}: tmux already has its session"),
+    );
+    assert_eq!(kept(&e, &id), before);
+    assert_eq!(agents_started(&e), 1);
+    faults(&e, "");
+    let said = refused(&e, &["revive", &id]);
+    assert!(said.contains("is still running"), "{said}");
+    assert!(follows_clear(&e, &id), "the failed revive must not outdate the agent");
+}
+
+#[test]
+fn a_relaunch_that_fails_keeps_the_record() {
+    let e = faulty();
+    let id = idle_agent(&e, "fails");
+    e.ok(&["kill", &id]);
+    let before = kept(&e, &id);
+    assert!(!before.0.is_empty() && before.2 > 0);
+    faults(&e, &format!("refuse {id}"));
+    refused(&e, &["revive", &id]);
+    logs(&e, &format!("a relaunch of {id} failed"));
+    assert_eq!(kept(&e, &id), before);
+    // One that ended by itself has its last status on file.
+    let ended = idle_agent(&e, "ended");
+    end_agent(&e, &ended);
+    assert!(
+        e.tmux(&["kill-session", "-t", &format!("=am_{ended}")])
+            .status
+            .success()
+    );
+    logs(&e, &format!("panes closed: {ended}"));
+    let was = kept(&e, &ended);
+    faults(&e, &format!("refuse {ended}"));
+    refused(&e, &["revive", &ended]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(kept(&e, &ended), was);
+    // Started, but the answer says otherwise.
+    faults(&e, &format!("lost {id}"));
+    e.ok(&["revive", &id]);
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+    let after = kept(&e, &id);
+    assert!(
+        after.2 > before.2 && after.0.contains(&after.2.to_string()),
+        "{after:?}"
+    );
+    assert_eq!(agents_started(&e), 3);
+}
+
+#[test]
+fn a_stale_adopted_record_does_not_end_a_working_agent() {
+    let e = faulty().with("FAKE_CLAUDE_TURN", "6");
+    let id = idle_agent(&e, "adopted");
+    let sender = idle_agent(&e, "sender");
+    let old = e.dir.path().join("old-hooks");
+    std::fs::create_dir(&old).expect("mkdir");
+    std::fs::write(old.join(format!("{id}.agent")), "1999999 5 /dev/ttys003\n").expect("write");
+    let dir = old.display().to_string();
+    let db = rusqlite::Connection::open(e.home().join("state.db")).expect("open");
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES ('nanduti_adopted_hooks_dir', ?1)",
+        [&dir],
+    )
+    .expect("setting");
+    let pane = format!("am_{id}:^.0");
+    assert!(
+        e.tmux(&["send-keys", "-t", &pane, "-l", "a long turn"])
+            .status
+            .success()
+    );
+    assert!(e.tmux(&["send-keys", "-t", &pane, "Enter"]).status.success());
+    assert_eq!(e.wait_status(&id, &["working"], Duration::from_secs(20)), "working");
+    std::fs::remove_file(record_of(&e, &id)).expect("remove");
+    let o = e.run_as(&sender, &["send", &id, "one more", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sent: Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(sent["queue_position"], 1, "{sent}");
+    assert_eq!(e.session(&id)["status"], "working");
+    let said = refused(&e, &["revive", &id]);
+    assert!(said.contains("is still running"), "{said}");
+    assert!(e.until(Duration::from_secs(20), || e.envelopes().len() == 1));
+}
+
+#[test]
+fn a_revive_types_only_into_a_free_shell() {
+    let e = faulty();
+    let id = idle_agent(&e, "ended");
+    let sender = idle_agent(&e, "sender");
+    end_agent(&e, &id);
+    let said = send_refused(&e, &sender, &id);
+    assert!(
+        said.contains("is not running (its agent has exited); revive it with"),
+        "{said}"
+    );
+    let pane = format!("am_{id}:^.0");
+    let runs = |line: &str| {
+        assert!(e.tmux(&["send-keys", "-t", &pane, "-l", line]).status.success());
+        assert!(e.tmux(&["send-keys", "-t", &pane, "Enter"]).status.success());
+    };
+    let before = kept(&e, &id);
+    runs("cat");
+    let in_front = |name: &str| {
+        let o = e.tmux(&["display-message", "-p", "-t", &pane, "#{pane_current_command}"]);
+        String::from_utf8_lossy(&o.stdout).trim() == name
+    };
+    assert!(e.until(Duration::from_secs(10), || in_front("cat")));
+    let said = send_refused(&e, &sender, &id);
+    assert!(
+        said.contains("its agent has exited") && !said.contains("revive"),
+        "{said}"
+    );
+    let said = refused(&e, &["revive", &id]);
+    assert!(said.contains("another program runs in its pane"), "{said}");
+    assert_eq!(kept(&e, &id), before);
+    assert!(!shown_in(&e, &id).contains("exec sh"));
+    assert!(e.tmux(&["send-keys", "-t", &pane, "C-c"]).status.success());
+    assert!(e.until(Duration::from_secs(10), || !in_front("cat")));
+    e.ok(&["revive", &id]);
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+    assert_eq!(agents_started(&e), 3);
+}
+
+#[test]
+fn two_revives_on_a_slow_tmux_start_one_agent() {
+    let e = faulty();
+    let id = idle_agent(&e, "raced");
+    for (n, closed) in [(2, false), (3, true)] {
+        if closed {
+            e.ok(&["kill", &id]);
+        } else {
+            end_agent(&e, &id);
+        }
+        faults(&e, "slow");
+        let went: Vec<bool> = thread::scope(|s| {
+            let both: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| e.run(&["revive", &id]).status.success()))
+                .collect();
+            both.into_iter().map(|t| t.join().expect("join")).collect()
+        });
+        faults(&e, "");
+        assert_eq!(went.iter().filter(|ok| **ok).count(), 1, "{went:?}\n{}", daemon_log(&e));
+        assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+        assert_eq!(agents_started(&e), n);
+    }
+}
+
+/// Replies are paired with commands by their order, so one more or one less
+/// would hand a command the answer to another.
+#[test]
+fn tmux_answers_each_command_line_once() {
+    let e = Env::new();
+    let cwd = e.work().display().to_string();
+    let lines = [
+        "display-message -p ready".to_string(),
+        "set-option -t _ctl status off".into(),
+        "set-hook -g after-list-panes 'display-message -p hooked'".into(),
+        "set-hook -g after-new-session 'list-panes -a'".into(),
+        format!("new-session -d -s am_1 -x 80 -y 24 -c '{cwd}' 'exec cat'"),
+        "new-session -d -s am_1 'exec cat'".into(),
+        "list-panes -a -F '#{session_name}'".into(),
+        "list-panes -s -t '=am_1:'".into(),
+        "list-panes -s -t '=am_2:'".into(),
+        "set-buffer -b b 'two\nlines'".replace('\n', " "),
+        "paste-buffer -p -d -b b -t '=am_1:^.0'".into(),
+        "paste-buffer -b none -t '=am_1:^.0'".into(),
+        "send-keys -t '=am_1:^.0' -l 'a ; b'".into(),
+        "send-keys -t '=am_1:^.0' Enter".into(),
+        "copy-mode -t '=am_1:^.0'".into(),
+        "send-keys -t '=am_1:^.0' -X cancel".into(),
+        "capture-pane -p -t '=am_1:^.0'".into(),
+        "resize-window -t am_1 -x 90 -y 20".into(),
+        "no-such-command".into(),
+        "kill-session -t am_1".into(),
+        "kill-session -t am_1".into(),
+        "display-message -p last".into(),
+    ];
+    let mut tmux = e.base("tmux");
+    tmux.args(["-L", "ntest", "-C", "new-session", "-A", "-s", "_ctl"]);
+    let mut tmux = tmux.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("tmux");
+    let mut keys = tmux.stdin.take().expect("stdin");
+    keys.write_all((lines.join("\n") + "\n").as_bytes()).expect("write");
+    let (tx, rx) = mpsc::channel();
+    let mut out = tmux.stdout.take().expect("stdout");
+    let reader = thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = out.read(&mut buf) {
+            all.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&all).contains("\nlast\n") {
+                let _ = tx.send(());
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    rx.recv_timeout(Duration::from_secs(20)).expect("the last answer");
+    // Time for an answer too many.
+    thread::sleep(Duration::from_millis(500));
+    drop(keys);
+    let _ = tmux.wait();
+    let all = reader.join().expect("reader");
+    let answers = all
+        .lines()
+        .filter(|l| l.starts_with("%begin ") && l.ends_with(" 1"))
+        .count();
+    assert_eq!(answers, lines.len(), "{all}");
+}

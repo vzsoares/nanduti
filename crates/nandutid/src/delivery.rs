@@ -193,7 +193,7 @@ pub fn bounce_queued(d: &Daemon, s: &Session, gone: &str) {
             lock(&d.ended).insert(s.id.clone(), s.agent_launched_at);
         }
         let waiting = returnable(&st, &s.id).unwrap_or_else(|e| {
-            eprintln!("reading the messages to return from {} failed: {e}", s.id);
+            crate::log(format_args!("reading the messages to return from {} failed: {e}", s.id));
             BTreeMap::new()
         });
         waiting
@@ -201,7 +201,10 @@ pub fn bounce_queued(d: &Daemon, s: &Session, gone: &str) {
             .filter_map(|(sender, rows)| match return_to(&st, s, gone, &sender, &rows) {
                 Ok(()) => Some(sender),
                 Err(e) => {
-                    eprintln!("returning messages from {} to {sender} failed: {}", s.id, e.message);
+                    crate::log(format_args!(
+                        "returning messages from {} to {sender} failed: {}",
+                        s.id, e.message
+                    ));
                     None
                 }
             })
@@ -236,7 +239,9 @@ pub fn finish_returns(d: &Daemon) {
 pub fn settle_cut_off(d: &Daemon) {
     let n = d.store().settle_claims(now_ns()).unwrap_or(0);
     if n > 0 {
-        eprintln!("gave up on {n} message(s) whose typing was cut off to avoid delivering them twice");
+        crate::log(format_args!(
+            "gave up on {n} message(s) whose typing was cut off to avoid delivering them twice"
+        ));
     }
 }
 
@@ -421,8 +426,8 @@ pub fn held_reason(d: &Daemon, id: &str, ctx: &Ctx) -> String {
     }
     if !s.sleeping && !ops::reachable(true, d.agent_alive(&s), s.status == "starting") {
         return format!(
-            "session {id} is not running (its agent has exited), so nothing will type this in; revive it with {}",
-            ctx.t("revive")
+            "session {id} is not running (its agent has exited), so nothing will type this in; {}",
+            ops::after_exit(d, ctx, id)
         );
     }
     if launch::tool(&s.tool).is_none() {
@@ -531,14 +536,16 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
         if now - head.claimed_at > ns(CLAIM_GRACE) {
             let n = d.store().mark_unsubmitted(id, head.claimed_at, now).unwrap_or(0);
             d.changed(id);
-            eprintln!("gave up on {n} unconfirmed message(s) to {id} to avoid delivering them twice");
+            crate::log(format_args!(
+                "gave up on {n} unconfirmed message(s) to {id} to avoid delivering them twice"
+            ));
         }
         return false;
     }
     if s.sleeping {
         // It is typed in when the agent comes to rest.
         if let Err(e) = wake(d, id) {
-            eprintln!("waking {id} for its messages failed: {}", e.message);
+            crate::log(format_args!("waking {id} for its messages failed: {}", e.message));
         }
         return false;
     }
@@ -675,7 +682,7 @@ fn paste_failed(d: &Daemon, s: &Session, claim: i64, failed: Paste) {
     drop(st);
     lock(&d.typed).remove(id);
     if !blocked {
-        eprintln!("delivery to {id} failed: {}", err.message);
+        crate::log(format_args!("delivery to {id} failed: {}", err.message));
     }
     if let Some(gone) = gone {
         bounce_queued(d, s, gone);
@@ -701,7 +708,10 @@ pub fn wake(d: &Daemon, id: &str) -> RpcResult<()> {
     // The stopped agent's last word would read as the new one's.
     let _ = fs::remove_file(d.files().status_file(id));
     if let Err(e) = ops::revive_locked(d, &s) {
-        d.set_status(id, "dead");
+        // Left asleep while tmux does not say: its messages wake it again.
+        if d.pane_now(id).is_ok() {
+            d.set_status(id, "dead");
+        }
         d.changed(id);
         return Err(e);
     }

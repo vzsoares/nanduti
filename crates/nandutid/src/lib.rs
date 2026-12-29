@@ -35,7 +35,7 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{Value, json};
 
-pub use ops::{go_duration, parse_duration};
+pub use ops::{go_duration, parse_duration, rfc3339};
 pub use upstream::import_upstream;
 
 const HEARTBEAT_KEY: &str = "poller_heartbeat";
@@ -48,10 +48,88 @@ const BLANK_START_LIMIT: Duration = Duration::from_secs(30);
 /// Setting naming agent-manager's hooks dir, watched for adopted sessions.
 pub const ADOPTED_HOOKS_KEY: &str = "nanduti_adopted_hooks_dir";
 
+/// One row of [`Listed`]. tmux stops in the middle of a row when it is held up
+/// for some 50 ms there, so only a row that ends in `end` is whole.
+const PANE_ROW: &str = "#{session_name}\t#{pane_index}\t#{window_index}\t#{pane_pid}\t#{pane_current_path}\tend";
+/// Readings of the pane list before a doubtful one is used for what it does say.
+const PANE_READS: u32 = 3;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pane {
     pub pid: i32,
     pub path: String,
+}
+
+/// The first pane of each session in a pane list, and what is wrong with the list.
+#[derive(Debug, Default, PartialEq)]
+struct Listed {
+    panes: HashMap<String, Pane>,
+    cut_rows: usize,
+    /// The control client's own session is in every true list of all panes.
+    own: bool,
+}
+
+impl Listed {
+    fn parse(lines: &[String]) -> Listed {
+        let mut out = Listed::default();
+        let mut windows: HashMap<String, i64> = HashMap::new();
+        for line in lines {
+            let whole = line.strip_suffix("\tend");
+            out.cut_rows += usize::from(whole.is_none());
+            let mut f = whole.unwrap_or(line).splitn(5, '\t');
+            let name = f.next().unwrap_or_default();
+            out.own |= name == tmux::CONTROL_SESSION;
+            let Some(id) = name.strip_prefix(tmux::SESSION_PREFIX) else {
+                continue;
+            };
+            // A cut row still says that its session is there.
+            if !matches!(f.next(), None | Some("" | "0")) {
+                continue;
+            }
+            let window = f.next().and_then(|w| w.parse().ok()).unwrap_or(i64::MAX);
+            let pane = Pane {
+                pid: f
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .filter(|_| whole.is_some())
+                    .unwrap_or(0),
+                path: f.next().unwrap_or_default().to_string(),
+            };
+            if windows.get(id).is_none_or(|w| window < *w) {
+                windows.insert(id.to_string(), window);
+                out.panes.insert(id.to_string(), pane);
+            }
+        }
+        out
+    }
+
+    /// Why this list, the `read`th in a row, has to be read again.
+    fn doubt(&self, read: u32, had: usize) -> Option<String> {
+        if self.cut_rows > 0 {
+            return Some(format!("{} of its rows were cut short", self.cut_rows));
+        }
+        // The last reading is a tmux command of its own, which no other
+        // command's answer can stand in for.
+        if !self.own && read < PANE_READS {
+            return Some("it is not a list of all panes".into());
+        }
+        (self.panes.is_empty() && had > 0 && read == 1)
+            .then(|| format!("it is empty, and there were {had} sessions a moment ago"))
+    }
+}
+
+/// What the agent record says of the agent in a session's pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentState {
+    Alive,
+    Exited,
+    /// No record of the current launch.
+    Unknown,
+}
+
+/// A line in `daemon.log`.
+pub(crate) fn log(text: impl std::fmt::Display) {
+    eprintln!("{} {text}", ops::rfc3339(now_ns()));
 }
 
 pub(crate) enum Kick {
@@ -80,6 +158,12 @@ pub struct Daemon {
     server: Server,
     ctl: RwLock<Option<Arc<Control>>>,
     panes: Mutex<HashMap<String, Pane>>,
+    /// Held from a question to tmux about panes until `panes` has the answer,
+    /// so that an older answer never replaces a newer one.
+    reading_panes: Mutex<()>,
+    /// The launch under way or last made per session. It is saved only once it
+    /// has started, and until then the last agent's files must read as old.
+    launches: Mutex<HashMap<String, i64>>,
     subs: Mutex<Vec<Sender<Value>>>,
     delivering: Mutex<HashSet<String>>,
     spawn_lock: Mutex<()>,
@@ -133,6 +217,8 @@ impl Daemon {
             server,
             ctl: RwLock::new(None),
             panes: Mutex::new(HashMap::new()),
+            reading_panes: Mutex::new(()),
+            launches: Mutex::new(HashMap::new()),
             subs: Mutex::new(Vec::new()),
             delivering: Mutex::new(HashSet::new()),
             spawn_lock: Mutex::new(()),
@@ -209,38 +295,107 @@ impl Daemon {
         self.ctl()?.run(words).map_err(RpcError::from)
     }
 
-    /// Refresh the pane map from tmux; returns it.
+    /// Refresh the pane map from tmux; returns it. A session leaves it only
+    /// when tmux says by name that it is gone.
     pub(crate) fn refresh_panes(&self) -> RpcResult<HashMap<String, Pane>> {
-        let lines = self.tmux(&[
-            "list-panes",
-            "-a",
-            "-F",
-            "#{session_name}\t#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{window_index}",
-        ])?;
-        let mut first_window: HashMap<String, (i64, Pane)> = HashMap::new();
-        for l in lines {
-            let f: Vec<&str> = l.split('\t').collect();
-            if f.len() < 5 || f[1] != "0" {
-                continue;
+        let _reading = lock(&self.reading_panes);
+        let had = self.panes();
+        let ask = ["list-panes", "-a", "-F", PANE_ROW];
+        let mut read = 1;
+        let listed = loop {
+            let lines = if read < PANE_READS {
+                self.tmux(&ask)?
+            } else {
+                let out = self.server.run(&ask).map_err(RpcError::from)?;
+                out.lines().map(str::to_string).collect()
+            };
+            let listed = Listed::parse(&lines);
+            let Some(why) = listed.doubt(read, had.len()) else {
+                break listed;
+            };
+            log(format_args!("pane list {read} of {PANE_READS} is not believed: {why}"));
+            if read == PANE_READS {
+                break listed;
             }
-            let Some(id) = f[0].strip_prefix(tmux::SESSION_PREFIX) else {
-                continue;
-            };
-            let win: i64 = f[4].parse().unwrap_or(i64::MAX);
-            let pane = Pane {
-                pid: f[2].parse().unwrap_or(0),
-                path: f[3].to_string(),
-            };
-            match first_window.get(id) {
-                Some((w, _)) if *w <= win => {}
-                _ => {
-                    first_window.insert(id.to_string(), (win, pane));
+            read += 1;
+        };
+        let mut map = listed.panes;
+        let unclear: Vec<String> = had
+            .keys()
+            .filter(|id| !map.contains_key(*id))
+            .chain(map.iter().filter(|(_, p)| p.pid == 0).map(|(id, _)| id))
+            .cloned()
+            .collect();
+        let mut gone = Vec::new();
+        for id in unclear {
+            match self.ask_pane(&id) {
+                Ok(Some(pane)) => {
+                    if !map.contains_key(&id) {
+                        log(format_args!("the pane list left out {id}, whose pane is open: kept"));
+                    }
+                    map.insert(id, pane);
+                }
+                Ok(None) => {
+                    map.remove(&id);
+                    if had.contains_key(&id) {
+                        gone.push(id);
+                    }
+                }
+                Err(e) => {
+                    log(format_args!("whether {id} has a pane is not known: {}", e.message));
+                    if let Some(pane) = had.get(&id) {
+                        map.insert(id, pane.clone());
+                    }
                 }
             }
         }
-        let map: HashMap<String, Pane> = first_window.into_iter().map(|(k, (_, p))| (k, p)).collect();
+        if !gone.is_empty() {
+            gone.sort();
+            log(format_args!(
+                "panes closed: {} ({} before, {} now)",
+                gone.join(" "),
+                had.len(),
+                map.len()
+            ));
+        }
         *lock(&self.panes) = map.clone();
         Ok(map)
+    }
+
+    /// Ask tmux about one session's pane. `None` when tmux says that there is
+    /// no such session; an error when it says neither.
+    pub(crate) fn pane_now(&self, id: &str) -> RpcResult<Option<Pane>> {
+        let _reading = lock(&self.reading_panes);
+        let pane = self.ask_pane(id)?;
+        let mut panes = lock(&self.panes);
+        let had = match &pane {
+            Some(p) => panes.insert(id.to_string(), p.clone()),
+            None => panes.remove(id),
+        };
+        drop(panes);
+        if had.is_some() != pane.is_some() {
+            let now = if pane.is_some() { "is open" } else { "is gone" };
+            log(format_args!("the pane of {id} {now}; the pane list had it otherwise"));
+        }
+        Ok(pane)
+    }
+
+    fn ask_pane(&self, id: &str) -> RpcResult<Option<Pane>> {
+        let name = tmux::session_name(id);
+        let absent = format!("can't find session: {name}");
+        let mut why = RpcError::new(format!("tmux gives no clear answer about the pane of session {id}"));
+        for _ in 0..PANE_READS {
+            match self.tmux(&["list-panes", "-s", "-t", &format!("={name}:"), "-F", PANE_ROW]) {
+                Ok(lines) => {
+                    if let Some(pane) = Listed::parse(&lines).panes.remove(id).filter(|p| p.pid > 0) {
+                        return Ok(Some(pane));
+                    }
+                }
+                Err(e) if e.message.contains(&absent) => return Ok(None),
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
     }
 
     pub(crate) fn panes(&self) -> HashMap<String, Pane> {
@@ -270,31 +425,39 @@ impl Daemon {
         }
     }
 
-    /// Whether the agent process in the pane is alive, per `<id>.agent`.
+    /// Whether the agent process in the pane is alive. Without a record of its
+    /// launch, an open pane counts as one.
     pub(crate) fn agent_alive(&self, s: &Session) -> bool {
-        let file = self.agent_file_for(s);
-        let Ok(text) = fs::read_to_string(file) else {
-            // No record (an adopted or old session): trust the pane.
-            return self.running(&s.id);
-        };
-        let mut lines = text.lines();
-        let pid: i32 = lines
-            .next()
-            .and_then(|l| l.split_whitespace().next())
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(0);
-        let ended = lines.any(|l| l.trim() == "ended");
-        !ended && nanduti_core::sysstat::alive(pid)
+        match self.agent_state(s) {
+            AgentState::Alive => true,
+            AgentState::Exited => false,
+            AgentState::Unknown => self.running(&s.id),
+        }
     }
 
-    fn agent_file_for(&self, s: &Session) -> PathBuf {
-        let own = self.files().agent_file(&s.id);
-        if own.exists() {
-            return own;
-        }
-        match self.adopted_hooks_dir() {
-            Some(dir) => dir.join(format!("{}.agent", s.id)),
-            None => own,
+    /// The newest launch of `s`, also one that is still under way.
+    pub(crate) fn launch_of(&self, s: &Session) -> i64 {
+        let known = lock(&self.launches).get(&s.id).copied().unwrap_or(0);
+        known.max(s.agent_launched_at)
+    }
+
+    /// The session's own record counts from the saved launch on: the agent
+    /// writes it just before its launch is saved. An adopted one counts only
+    /// for the very launch it names, so never once nanduti has launched `s`.
+    pub(crate) fn agent_state(&self, s: &Session) -> AgentState {
+        let text = match fs::read_to_string(self.files().agent_file(&s.id)) {
+            Ok(own) => Some(own).filter(|t| record_launch(t) >= self.launch_of(s)),
+            Err(_) => self
+                .adopted_hooks_dir()
+                .and_then(|dir| fs::read_to_string(dir.join(format!("{}.agent", s.id))).ok())
+                .filter(|t| record_launch(t) == self.launch_of(s)),
+        };
+        let Some(text) = text else { return AgentState::Unknown };
+        let pid = text.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if !has_ended(&text) && nanduti_core::sysstat::alive(pid) {
+            AgentState::Alive
+        } else {
+            AgentState::Exited
         }
     }
 
@@ -345,7 +508,7 @@ impl Daemon {
 
     /// `s` ended by itself in its current launch, and its mail went back.
     pub(crate) fn mail_returned(&self, s: &Session) -> bool {
-        lock(&self.ended).get(&s.id) == Some(&s.agent_launched_at)
+        lock(&self.ended).get(&s.id) == Some(&self.launch_of(s))
     }
 
     /// A relaunch that wakes `s` is under way; its pane may not be there yet.
@@ -366,21 +529,17 @@ impl Daemon {
     /// A wake whose agent has already ended failed.
     pub(crate) fn reconcile_wake(&self, id: &str) {
         let Ok(Some(s)) = self.store().session(id) else { return };
-        if self.waking(&s) && self.launch_ended(&s) {
+        if self.waking(&s) && self.agent_exited(&s) {
             self.set_gone(id);
             self.changed(id);
         }
     }
 
-    /// The agent record is of the current launch and says it ended.
-    fn launch_ended(&self, s: &Session) -> bool {
-        says_ended(&self.agent_file_for(s), s)
-    }
-
-    /// The same by the session's own record alone. Without one it is not known:
-    /// what an adopted record says can be about an older run.
+    /// The session's own record is of the current launch and says that it ended.
+    /// Without one it is not known: an adopted one can be about an older run.
     pub(crate) fn agent_exited(&self, s: &Session) -> bool {
-        says_ended(&self.files().agent_file(&s.id), s)
+        fs::read_to_string(self.files().agent_file(&s.id))
+            .is_ok_and(|t| record_launch(&t) == self.launch_of(s) && has_ended(&t))
     }
 
     /// Re-derive a session's status from its pane, agent record and hook file.
@@ -471,7 +630,10 @@ impl Daemon {
                 _ => {
                     let n = self.store().retire_submitted(&s.id, now).unwrap_or(0);
                     if n > 0 {
-                        eprintln!("{} came to rest ({raw}) without taking {n} typed message(s)", s.id);
+                        log(format_args!(
+                            "{} came to rest ({raw}) without taking {n} typed message(s)",
+                            s.id
+                        ));
                     }
                 }
             }
@@ -549,8 +711,11 @@ impl Daemon {
         }
         let rows = self.store().sessions(false).unwrap_or_default();
         for s in rows {
-            let running = self.running(&s.id);
-            if !running && s.status != "dead" && self.set_gone(&s.id) {
+            if self.running(&s.id) || s.status == "dead" || s.sleeping {
+                continue;
+            }
+            // A session the pane list never had: it may have been left out.
+            if matches!(self.pane_now(&s.id), Ok(None)) && self.set_gone(&s.id) {
                 self.changed(&s.id);
             }
         }
@@ -740,7 +905,11 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
     let rows = d.store().sessions(false).unwrap_or_default();
     for s in rows {
         sleep::settle(&d, &s);
-        d.reconcile(&s);
+        // Without a clear answer from tmux, the last status stands.
+        let at_rest = s.sleeping || s.status == "dead";
+        if at_rest || d.running(&s.id) || d.pane_now(&s.id).is_ok() {
+            d.reconcile(&s);
+        }
     }
     delivery::settle_cut_off(&d);
     delivery::finish_returns(&d);
@@ -768,20 +937,27 @@ pub fn run(paths: Paths, exe: PathBuf) -> Result<()> {
         d.kick(Kick::Deliver(id));
     }
     spawn_startup_terminals(&d);
-    eprintln!(
+    log(format_args!(
         "nanduti daemon ready on {} (tmux -L {})",
         sock.display(),
         d.socket_name()
-    );
+    ));
     main_loop(&d, rx);
     lock(&d.watcher).take();
     Ok(())
 }
 
-fn says_ended(record: &Path, s: &Session) -> bool {
-    let text = fs::read_to_string(record).unwrap_or_default();
-    let launch = text.split_whitespace().nth(1).and_then(|l| l.parse().ok());
-    launch == Some(s.agent_launched_at) && text.lines().any(|l| l.trim() == "ended")
+/// The launch an agent record is of; 0 in agent-manager's older ones.
+fn record_launch(record: &str) -> i64 {
+    record
+        .split_whitespace()
+        .nth(1)
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(0)
+}
+
+fn has_ended(record: &str) -> bool {
+    record.lines().any(|l| l.trim() == "ended")
 }
 
 /// Kicks for each hook file written. Linux also reports a file being opened,
@@ -828,7 +1004,7 @@ fn main_loop(d: &Arc<Daemon>, rx: Receiver<Kick>) {
                         spawn_startup_terminals(d);
                     }
                     Err(e) => {
-                        eprintln!("tmux reconnect failed, retrying: {e:#}");
+                        log(format_args!("tmux reconnect failed, retrying: {e:#}"));
                         d.kick(Kick::Tmux(tmux::Event::Exited));
                     }
                 }
@@ -1004,5 +1180,62 @@ mod watcher_tests {
             Ok(Kick::HookFile(p)) => assert_eq!(p, written),
             _ => panic!("the write was not reported"),
         }
+    }
+}
+
+#[cfg(test)]
+mod pane_list_tests {
+    use super::*;
+
+    fn listed(rows: &[&str]) -> Listed {
+        Listed::parse(&rows.iter().map(|r| r.to_string()).collect::<Vec<_>>())
+    }
+
+    const OWN: &str = "_nanduti_ctl\t0\t0\t9\t/\tend";
+
+    #[test]
+    fn a_whole_list_is_believed_at_once() {
+        let l = listed(&[
+            OWN,
+            "am_a\t0\t1\t12\t/late\tend",
+            "am_a\t0\t0\t11\t/a b\tend",
+            "am_a\t1\t0\t13\t/x\tend",
+            "other\t0\t0\t14\t/\tend",
+        ]);
+        assert_eq!(l.doubt(1, 5), None);
+        let first = Pane {
+            pid: 11,
+            path: "/a b".into(),
+        };
+        assert_eq!(l.panes, HashMap::from([("a".to_string(), first)]));
+    }
+
+    #[test]
+    fn a_cut_row_makes_the_list_doubtful_and_still_names_its_session() {
+        for cut in [
+            "am_a",
+            "am_a\t",
+            "am_a\t0\t",
+            "am_a\t0\t0\t11\t",
+            "am_a\t0\t0\t11\t/tmp",
+        ] {
+            let l = listed(&[OWN, cut, "am_b\t0\t0\t12\t/\tend"]);
+            assert!((1..=PANE_READS).all(|read| l.doubt(read, 2).is_some()), "{cut:?}");
+            assert_eq!(l.panes["a"].pid, 0, "{cut:?}: its numbers may be cut too");
+        }
+        assert!(listed(&[OWN, ""]).doubt(1, 0).is_some());
+    }
+
+    #[test]
+    fn an_empty_or_foreign_answer_is_read_again() {
+        for rows in [&[][..], &["am_b\t0\t0\t12\t/\tend"]] {
+            let l = listed(rows);
+            assert!(l.doubt(1, 2).is_some() && l.doubt(2, 2).is_some(), "{rows:?}");
+            assert_eq!(l.doubt(PANE_READS, 2), None, "{rows:?}");
+        }
+        assert!(listed(&["200 50"]).doubt(1, 2).is_some());
+        let none = listed(&[OWN]);
+        assert!(none.doubt(1, 2).is_some());
+        assert_eq!((none.doubt(2, 2), none.doubt(1, 0)), (None, None));
     }
 }

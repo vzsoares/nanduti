@@ -497,6 +497,10 @@ fn main() -> ExitCode {
     match dispatch(&paths, &args) {
         Ok(()) | Err(Fail::Help) => ExitCode::SUCCESS,
         Err(Fail::Msg(m)) => {
+            // The daemon's own words go to its log.
+            if args.first().is_some_and(|a| a == "daemon") {
+                eprint!("{} ", nandutid::rfc3339(nanduti_core::store::now_ns()));
+            }
             eprintln!("agent-manager: {m}");
             ExitCode::FAILURE
         }

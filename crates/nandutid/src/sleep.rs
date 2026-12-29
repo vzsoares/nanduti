@@ -74,7 +74,7 @@ pub fn pass(d: &Arc<Daemon>) {
             }
             let why = match put_to_sleep(&d, id, window, &mut checked.1) {
                 Ok(None) => {
-                    eprintln!("{id} sleeps after {} at rest", ops::go_duration(window));
+                    crate::log(format_args!("{id} sleeps after {} at rest", ops::go_duration(window)));
                     checked.0.remove(id);
                     continue;
                 }
@@ -83,7 +83,7 @@ pub fn pass(d: &Arc<Daemon>) {
             };
             let news = checked.0.get(id).is_none_or(|(_, last)| *last != why);
             if news {
-                eprintln!("{id} stays awake: {why}");
+                crate::log(format_args!("{id} stays awake: {why}"));
             }
             checked.0.insert(id.clone(), (Instant::now(), why));
         }
@@ -311,9 +311,52 @@ pub(crate) fn idle_shell(d: &Daemon, id: &str) -> bool {
 }
 
 fn is_idle_shell(all: &[Process], pid: i32) -> bool {
-    // With an argument it can be a script.
-    let bare = |p: &Process| p.is_shell() && p.args.split_whitespace().count() == 1;
-    all.iter().any(|p| p.pid == pid && bare(p)) && all.iter().all(|p| p.parent != pid)
+    all.iter().any(|p| p.pid == pid && p.is_bare_shell()) && all.iter().all(|p| p.parent != pid)
+}
+
+/// What a pane is used for once the agent launched in it is thought to be gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneUse {
+    /// Its shell waits for a command.
+    Free,
+    /// The launch script has yet to hand over to the agent or to the shell.
+    Launching,
+    /// Some agent runs in it, also a stopped one or one the user started.
+    Agent,
+    Other,
+}
+
+/// What runs in the pane whose first process is `pid`.
+pub(crate) fn pane_use(pid: i32) -> RpcResult<PaneUse> {
+    let all = processes()?;
+    let out = nanduti_core::command("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| RpcError::new(format!("ps: {e}")))?;
+    // `+` marks the terminal's foreground: there, the shell itself reads the keys.
+    let foreground = String::from_utf8_lossy(&out.stdout).contains('+');
+    Ok(use_of(&all, pid, foreground))
+}
+
+fn use_of(all: &[Process], pid: i32, foreground: bool) -> PaneUse {
+    let Some(first) = all.iter().find(|p| p.pid == pid) else {
+        return PaneUse::Other;
+    };
+    let mut next = vec![first];
+    while let Some(p) = next.pop() {
+        if p.names().any(|n| ops::AGENT_TOOLS.contains(&n)) {
+            return PaneUse::Agent;
+        }
+        next.extend(all.iter().filter(|c| c.parent == p.pid));
+    }
+    let script = |a: &str| a.contains("/am-launch-") || a.contains("/am-relaunch-");
+    if first.is_shell() && first.args.split_whitespace().any(script) {
+        PaneUse::Launching
+    } else if foreground && first.is_bare_shell() {
+        PaneUse::Free
+    } else {
+        PaneUse::Other
+    }
 }
 
 /// Whether the agent's screen shows a prompt with nothing in it.
@@ -436,6 +479,11 @@ impl Process {
             .split_whitespace()
             .take(2)
             .map(|w| w.rsplit('/').next().unwrap_or(w).trim_start_matches('-'))
+    }
+
+    /// With an argument it can be a script.
+    fn is_bare_shell(&self) -> bool {
+        self.is_shell() && self.args.split_whitespace().count() == 1
     }
 
     fn is_shell(&self) -> bool {
@@ -714,6 +762,42 @@ mod tests {
         ] {
             let all: Vec<Process> = lines.iter().map(|l| process(l).expect("a line of ps")).collect();
             assert_eq!(is_idle_shell(&all, 10), idle, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_pane_is_free_only_with_its_shell_in_front_and_no_agent_in_it() {
+        for (lines, foreground, want) in [
+            (&["10 1 05:00 /bin/zsh"][..], true, PaneUse::Free),
+            (&["10 1 05:00 -zsh", "20 10 05:00 gitstatusd"], true, PaneUse::Free),
+            (&["10 1 05:00 /bin/zsh", "20 10 00:01 vim notes"], false, PaneUse::Other),
+            (
+                &["10 1 05:00 zsh", "20 10 00:01 claude --resume c"],
+                false,
+                PaneUse::Agent,
+            ),
+            // Stopped with ctrl+z, or behind a wrapper.
+            (&["10 1 05:00 zsh", "20 10 00:01 claude"], true, PaneUse::Agent),
+            (
+                &[
+                    "10 1 05:00 sh /t/am-launch-a.sh",
+                    "20 10 00:01 sh -c x",
+                    "21 20 00:01 python3 /b/claude",
+                ],
+                false,
+                PaneUse::Agent,
+            ),
+            (&["10 1 05:00 sh /t/tmp/am-launch-a.sh"], true, PaneUse::Launching),
+            (
+                &["10 1 05:00 sh /t/tmp/am-relaunch-a-1.sh", "20 10 00:01 make"],
+                false,
+                PaneUse::Launching,
+            ),
+            (&["10 1 05:00 bash build.sh"], true, PaneUse::Other),
+            (&["20 1 05:00 /bin/zsh"], true, PaneUse::Other),
+        ] {
+            let all: Vec<Process> = lines.iter().map(|l| process(l).expect("a line of ps")).collect();
+            assert_eq!(use_of(&all, 10, foreground), want, "{lines:?}");
         }
     }
 

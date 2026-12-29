@@ -17,7 +17,8 @@ use nanduti_core::sysstat;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Daemon, Kick, Pane, delivery, lock, ops_more, permission};
+use crate::sleep::{self, PaneUse};
+use crate::{AgentState, Daemon, Kick, Pane, delivery, lock, ops_more, permission};
 
 pub const NO_CALLER: &str = "not inside an Agent Manager session or terminal (this process does not run in a pane Agent Manager runs, and AGENT_MANAGER_SESSION_ID is unset or was inherited by a process outside one, such as a daemon)";
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -448,6 +449,9 @@ fn outside_panes(d: &Daemon, peer: i32) -> bool {
     !managed(sid) && !sysstat::ancestry(peer).into_iter().any(managed)
 }
 
+/// How long the shell can take to follow an agent that has just exited.
+const SHELL_WAIT: Duration = Duration::from_secs(3);
+
 /// Held across a relaunch so switch and revive never both start a pane.
 pub(crate) fn relaunch_lock(d: &Daemon, id: &str) -> Arc<Mutex<()>> {
     Arc::clone(lock(&d.relaunching).entry(id.to_string()).or_default())
@@ -784,8 +788,29 @@ fn a_pane_whose_agent_exited_takes_no_mail() {
     assert!(reachable(true, false, true));
 }
 
+/// How to bring back a session whose agent has exited. A revive types into
+/// the pane, so it is no advice while anything runs there.
+pub(crate) fn after_exit(d: &Daemon, ctx: &Ctx, id: &str) -> String {
+    let pid = d.panes().get(id).map_or(0, |p| p.pid);
+    match sleep::pane_use(pid) {
+        Ok(PaneUse::Free | PaneUse::Launching) => format!("revive it with {}", ctx.t("revive")),
+        _ => "another program may be running in its pane, so open it and look".to_string(),
+    }
+}
+
 fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
-    let (now, up) = d.up(&s.id)?;
+    let (now, mut up) = d.up(&s.id)?;
+    if !up {
+        up = d
+            .pane_now(&s.id)
+            .map_err(|e| {
+                RpcError::new(format!(
+                    "nothing was sent: whether session {} is running is not known ({}); try again",
+                    s.id, e.message
+                ))
+            })?
+            .is_some();
+    }
     if !up {
         return Err(RpcError::new(format!(
             "session {} is not running; revive it with {} first",
@@ -802,9 +827,9 @@ fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
     }
     if !now.sleeping && !reachable(true, d.agent_alive(&now), now.status == "starting") {
         return Err(RpcError::new(format!(
-            "session {} is not running (its agent has exited); revive it with {} first",
+            "session {} is not running (its agent has exited); {} first",
             s.id,
-            ctx.t("revive")
+            after_exit(d, ctx, &s.id)
         )));
     }
     if launch::tool(&s.tool).is_none() {
@@ -1762,7 +1787,8 @@ pub fn start_pane_with_setup(
         let priority = d.store().setting("agent_priority")?.unwrap_or_default();
         launch::wrap_agent(&files, &s.id, plan.launch, &priority, &command)
     };
-    let _ = fs::remove_file(files.agent_file(&s.id));
+    // The last run's agent record stays: the new agent writes over it, and until
+    // then its launch says that it is an old one.
     let env = launch_env(d, s, plan.launch, &profile);
     let status_file = files.status_file(&s.id);
     let run = setup.map(|command| launch::SetupRun {
@@ -1789,8 +1815,24 @@ pub fn start_pane_with_setup(
     }
     words.push(&cmd);
     if let Err(e) = d.tmux(&words) {
-        let _ = fs::remove_file(&path);
-        return Err(e);
+        // An answer that was lost or late: the pane may have opened all the same.
+        let open = d.pane_now(&s.id);
+        if e.message.contains("duplicate session") {
+            let _ = fs::remove_file(&path);
+            crate::log(format_args!(
+                "nothing was started for {}: tmux already has its session, which the pane list had lost",
+                s.id
+            ));
+            return Err(RpcError::new(format!(
+                "session {} is still running: its pane was open all along, so nothing was started",
+                s.id
+            )));
+        }
+        if !matches!(open, Ok(Some(_))) {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        crate::log(format_args!("{} started, though tmux said: {}", s.id, e.message));
     }
     let label = if s.group.is_empty() {
         s.name.clone()
@@ -2012,8 +2054,37 @@ fn original_prompt(s: &Session) -> String {
     launch::compose_prompt(named, &s.launch_prompt)
 }
 
+/// Files that a launch replaces before it is known to start, as they were.
+struct Replaced(Vec<(PathBuf, Vec<u8>)>);
+
+impl Replaced {
+    fn by_launch(d: &Daemon, id: &str) -> Replaced {
+        let f = d.files();
+        let read = |p: PathBuf| fs::read(&p).ok().map(|text| (p, text));
+        Replaced(
+            [f.status_file(id), f.settings_file(id), f.setup_file(id)]
+                .into_iter()
+                .filter_map(read)
+                .collect(),
+        )
+    }
+
+    fn put_back(&self, d: &Daemon, id: &str) {
+        let status = d.files().status_file(id);
+        // The hook reader would take a dead session's last status for a new one.
+        let dead = !matches!(d.store().session(id), Ok(Some(s)) if s.status != "dead");
+        for (path, text) in &self.0 {
+            // A hook of the agent that still runs may have written a newer status.
+            if *path != status || !(dead || path.exists()) {
+                let _ = fs::write(path, text);
+            }
+        }
+    }
+}
+
 /// Mark the session starting and open its pane. The spawn lock keeps the main
-/// loop from reading it as dead in between.
+/// loop from reading it as dead in between. What starts nothing leaves the
+/// session as it was.
 fn relaunch_pane(
     d: &Daemon,
     s: &Session,
@@ -2034,19 +2105,74 @@ fn relaunch_pane(
             profile.entry(limit.into()).or_insert_with(|| "999999999".into());
         }
     }
+    let replaced = Replaced::by_launch(d, &s.id);
+    lock(&d.launches).insert(s.id.clone(), plan.launch);
+    let mark = || -> RpcResult<()> {
+        let st = d.store();
+        st.set_status(&s.id, "starting")?;
+        st.set_int(&s.id, SessionIntColumn::Acked, 0)?;
+        Ok(())
+    };
+    if let Err(e) = mark().and_then(|()| start_pane_with_setup(d, s, plan, &profile, in_existing, setup)) {
+        crate::log(format_args!("a relaunch of {} failed: {}", s.id, e.message));
+        lock(&d.launches).remove(&s.id);
+        let _ = d.refresh_panes();
+        if d.running(&s.id) || s.status == "dead" {
+            d.store().undo_starting(s)?;
+        } else {
+            d.set_status(&s.id, "dead");
+        }
+        replaced.put_back(d, &s.id);
+        d.changed(&s.id);
+        return Err(e);
+    }
     {
         let st = d.store();
         st.set_int(&s.id, SessionIntColumn::AgentLaunchedAt, plan.launch)?;
-        st.set_status(&s.id, "starting")?;
-        st.set_int(&s.id, SessionIntColumn::Acked, 0)?;
         st.set_field(&s.id, SessionColumn::TmuxSocket, d.socket_name())?;
     }
-    let started = start_pane_with_setup(d, s, plan, &profile, in_existing, setup);
-    if started.is_err() && !in_existing {
-        d.set_status(&s.id, "dead");
-    }
     let _ = d.refresh_panes();
-    started
+    Ok(())
+}
+
+/// Refuses to relaunch into an open pane unless its shell waits for a command:
+/// a relaunch types there. True when there is such a pane.
+fn free_pane(d: &Daemon, s: &Session) -> RpcResult<bool> {
+    let pane = d.pane_now(&s.id).map_err(|e| {
+        RpcError::new(format!(
+            "session {} was left as it is: whether it is running is not known ({}); try again",
+            s.id, e.message
+        ))
+    })?;
+    let Some(pane) = pane else { return Ok(false) };
+    let still = || {
+        Err(RpcError::new(format!(
+            "session {} is still running; revive brings back an agent that exited",
+            s.id
+        )))
+    };
+    let setup = launch::setup_state(&d.files().setup_file(&s.id));
+    let failed = setup == Some(launch::SetupState::Failed);
+    let state = d.agent_state(s);
+    if !failed && (state == AgentState::Alive || matches!(setup, Some(launch::SetupState::Running(_)))) {
+        return still();
+    }
+    let start = Instant::now();
+    loop {
+        match sleep::pane_use(pane.pid)? {
+            PaneUse::Free => return Ok(true),
+            PaneUse::Agent => return still(),
+            // The shell may still be on its way.
+            _ if start.elapsed() < SHELL_WAIT => std::thread::sleep(Duration::from_millis(50)),
+            _ if failed || state == AgentState::Exited => {
+                return Err(RpcError::new(format!(
+                    "session {} was left as it is: another program runs in its pane, and a revive would type into it; close that program first",
+                    s.id
+                )));
+            }
+            _ => return still(),
+        }
+    }
 }
 
 /// Revive with the session's relaunch lock already held.
@@ -2068,14 +2194,7 @@ pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
     if !Path::new(&s.cwd).is_dir() {
         return Err(RpcError::new(format!("working directory no longer exists: {}", s.cwd)));
     }
-    let running = d.running(&s.id);
-    let setup_state = launch::setup_state(&d.files().setup_file(&s.id));
-    if running && d.agent_alive(s) && setup_state != Some(launch::SetupState::Failed) {
-        return Err(RpcError::new(format!(
-            "session {} is still running; revive brings back an agent that exited",
-            s.id
-        )));
-    }
+    let running = free_pane(d, s)?;
     let profile = check_env(&d.store(), &s.environment)?;
     let now = now_ns();
     // The agent never started if its setup did not pass: run it again.
@@ -2237,7 +2356,7 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let unstarted = unstarted(d, &row)?;
     if a.expect_conversation.is_some() && !row.sleeping {
         delivery::when_resting(d, &row.id, || kill_session(d, &row))?;
-    } else if d.running(&row.id) {
+    } else if d.pane_now(&row.id)?.is_some() {
         kill_session(d, &row)?;
     }
     {
@@ -2603,7 +2722,7 @@ fn only_idle_shells(d: &Daemon, s: &Session) -> bool {
     };
     rows.iter()
         .filter(|c| c.id == s.id || c.parent_id == s.id)
-        .all(|c| !d.running(&c.id) || crate::sleep::idle_shell(d, &c.id))
+        .all(|c| !d.running(&c.id) || sleep::idle_shell(d, &c.id))
 }
 
 /// Ends sessions that asked to and lost their pane before a daemon stop let
@@ -2670,7 +2789,7 @@ fn end_if(d: &Daemon, id: &str, ready: impl Fn(&Session) -> bool) {
                 tx.commit()
             };
             if let Err(e) = mark() {
-                eprintln!("archiving {} failed: {e}", c.id);
+                crate::log(format_args!("archiving {} failed: {e}", c.id));
             }
         }
     }
@@ -2761,7 +2880,7 @@ fn track_conversation(d: &Daemon, p: &Value) -> RpcResult {
     }
     let st = d.store();
     if !(a.from_agent || a.source == "clear")
-        || (s.agent_launched_at != 0 && a.launch != 0 && a.launch < s.agent_launched_at)
+        || (s.agent_launched_at != 0 && a.launch != 0 && a.launch < d.launch_of(&s))
     {
         st.conn.execute(
             "INSERT OR IGNORE INTO conversation_owners (conversation_id, session_id) VALUES (?1, ?2)",

@@ -589,6 +589,15 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Undo a relaunch that started nothing, unless a hook has moved the status since.
+    pub fn undo_starting(&self, was: &Session) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET status = ?2, last_status_at = ?3, acked = ?4, sleeping = ?5 WHERE id = ?1 AND status = 'starting'",
+            params![was.id, was.status, was.last_status_at, i64::from(was.acked), i64::from(was.sleeping)],
+        )?;
+        Ok(n > 0)
+    }
+
     /// The session's pane is gone: dead, unless it sleeps.
     pub fn set_gone(&self, id: &str) -> rusqlite::Result<bool> {
         let n = self.conn.execute(

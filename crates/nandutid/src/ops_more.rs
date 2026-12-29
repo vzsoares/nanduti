@@ -1339,13 +1339,13 @@ pub fn open_startup_terminals(d: &Daemon) {
     let list = match startup_terminals(&d.store()) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("startup terminals: {}", e.message);
+            crate::log(format_args!("startup terminals: {}", e.message));
             return;
         }
     };
     for t in &list {
         if let Err(e) = open_startup_terminal(d, t) {
-            eprintln!("startup terminal {}: {}", t.name, e.message);
+            crate::log(format_args!("startup terminal {}: {}", t.name, e.message));
         }
     }
 }
@@ -2587,7 +2587,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 if sess.as_ref().is_some_and(is_cockpit)
                     && let Err(e) = fit_window(d, &a.id, &pane, (a.cols, a.rows))
                 {
-                    eprintln!("fit the cockpit {}: {}", a.id, e.message);
+                    crate::log(format_args!("fit the cockpit {}: {}", a.id, e.message));
                 }
                 let top = pane.alternate;
                 let start = format!("-{}", a.lines.max(1));
@@ -2703,8 +2703,9 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                     s.id
                 )));
             }
+            let open = d.pane_now(&s.id)?.is_some();
             ops::stop_setup(d, &s.id);
-            if d.running(&s.id) {
+            if open {
                 let _ = d.tmux(&["kill-session", "-t", &tmux::session_name(&s.id)]);
                 lock(&d.panes).remove(&s.id);
             }
