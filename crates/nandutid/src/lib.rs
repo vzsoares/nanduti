@@ -29,7 +29,7 @@ use anyhow::{Context, Result, anyhow};
 use nanduti_core::launch::{self, Files};
 use nanduti_core::paths::Paths;
 use nanduti_core::rpc::{Request, RpcError, RpcResult, reply_line};
-use nanduti_core::store::{self, Session, Store, now_ns};
+use nanduti_core::store::{self, Session, SessionIntColumn, Store, now_ns};
 use nanduti_core::tmux::{self, Control, Server};
 use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -188,6 +188,9 @@ pub struct Daemon {
     ended: Mutex<HashMap<String, i64>>,
     /// See [`ops::relaunch_lock`].
     relaunching: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// How often each session was asked to be killed: one that waits to be
+    /// relaunched meanwhile stays dead.
+    kills: Mutex<HashMap<String, u64>>,
     /// When the user last looked at or opened each session in the TUI.
     looked: Mutex<HashMap<String, Instant>>,
     /// Some Claude session is `waiting`, so its pane is polled.
@@ -236,6 +239,7 @@ impl Daemon {
             woken: Mutex::new(HashSet::new()),
             ended: Mutex::new(HashMap::new()),
             relaunching: Mutex::new(HashMap::new()),
+            kills: Mutex::new(HashMap::new()),
             looked: Mutex::new(HashMap::new()),
             prompting: AtomicBool::new(false),
             prompts: Mutex::default(),
@@ -445,12 +449,15 @@ impl Daemon {
     }
 
     /// Whether the agent process in the pane is alive. Without a record of its
-    /// launch, an open pane counts as one.
+    /// launch, a pane counts as one unless its shell waits for a command.
     pub(crate) fn agent_alive(&self, s: &Session) -> bool {
         match self.agent_state(s) {
             AgentState::Alive => true,
             AgentState::Exited => false,
-            AgentState::Unknown => self.running(&s.id),
+            AgentState::Unknown => self
+                .panes()
+                .get(&s.id)
+                .is_some_and(|p| !matches!(sleep::pane_use(p.pid), Ok(sleep::PaneUse::Free))),
         }
     }
 
@@ -461,11 +468,15 @@ impl Daemon {
     }
 
     /// The session's own record counts from the saved launch on: the agent
-    /// writes it just before its launch is saved. An adopted one counts only
-    /// for the very launch it names, so never once nanduti has launched `s`.
+    /// writes it just before its launch is saved. One that was removed while
+    /// the agent ran says only that it ended. An adopted one counts only for
+    /// the very launch it names, so never once nanduti has launched `s`.
     pub(crate) fn agent_state(&self, s: &Session) -> AgentState {
         let text = match fs::read_to_string(self.files().agent_file(&s.id)) {
-            Ok(own) => Some(own).filter(|t| record_launch(t) >= self.launch_of(s)),
+            Ok(own) => Some(own).filter(|t| {
+                let launch = record_launch(t);
+                launch >= self.launch_of(s) || (launch == 0 && has_ended(t))
+            }),
             Err(_) => self
                 .adopted_hooks_dir()
                 .and_then(|dir| fs::read_to_string(dir.join(format!("{}.agent", s.id))).ok())
@@ -477,6 +488,19 @@ impl Daemon {
             AgentState::Alive
         } else {
             AgentState::Exited
+        }
+    }
+
+    /// Saves the launch of an agent found alive whose start tmux did not
+    /// confirm. Until then the session reads as the run before it, which may
+    /// have ended itself and takes no mail.
+    pub(crate) fn save_launch(&self, s: &Session) {
+        let Ok(own) = fs::read_to_string(self.files().agent_file(&s.id)) else {
+            return;
+        };
+        let launch = record_launch(&own);
+        if launch > s.agent_launched_at && self.agent_state(s) == AgentState::Alive {
+            let _ = self.store().set_int(&s.id, SessionIntColumn::AgentLaunchedAt, launch);
         }
     }
 
@@ -589,6 +613,7 @@ impl Daemon {
             }
             _ => {}
         }
+        self.save_launch(s);
         if !self.agent_alive(s) {
             if s.status == "starting" {
                 self.reconcile_wake(&s.id);
@@ -689,6 +714,7 @@ impl Daemon {
         if s.archived || s.sleeping {
             return;
         }
+        self.save_launch(&s);
         // Relaunching: the last agent's files change before the new pane is
         // there, and on_sessions_changed settles a pane that never comes.
         let opening = s.status == "starting" && !self.running(&s.id);

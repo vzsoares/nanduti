@@ -17,6 +17,7 @@ use nanduti_core::store::{
 use serde_json::json;
 
 use crate::ops::{self, Ctx, MAX_MESSAGE_BYTES, go_quote, rand_hex};
+use crate::sleep::PaneUse;
 use crate::transcript::{self, Transcript};
 use crate::{AgentState, Daemon, Kick, lock, permission, prompt, sleep};
 
@@ -565,7 +566,10 @@ fn deliver_waiting(d: &Arc<Daemon>, id: &str) -> bool {
     if s.sleeping {
         return true;
     }
-    if !(s.status == "idle" || s.status == "finished") || permission::ensure_clear(d, &s).is_err() || !takes_text(d, id)
+    if !(s.status == "idle" || s.status == "finished")
+        || permission::ensure_clear(d, &s).is_err()
+        || !takes_text(d, id)
+        || !reaches_agent(d, &s)
     {
         return false;
     }
@@ -692,8 +696,11 @@ fn paste_failed(d: &Daemon, s: &Session, claim: i64, failed: Paste) {
 /// Resume a sleeping session's conversation; one that is not asleep is left
 /// as it is. After a failure the session is dead and keeps its messages.
 pub fn wake(d: &Daemon, id: &str) -> RpcResult<()> {
+    if !d.store().require_session(id)?.sleeping {
+        return Ok(());
+    }
     let gate = ops::relaunch_lock(d, id);
-    let _gate = lock(&gate);
+    let held = ops::Relaunch::begin(d, id, &gate)?;
     let s = d.store().require_session(id)?;
     if !s.sleeping {
         return Ok(());
@@ -711,7 +718,7 @@ pub fn wake(d: &Daemon, id: &str) -> RpcResult<()> {
     lock(&d.waking).insert(id.to_string());
     // The stopped agent's last word would read as the new one's.
     let _ = fs::remove_file(d.files().status_file(id));
-    if let Err(e) = ops::revive_locked(d, &s) {
+    if let Err(e) = ops::revive_locked(d, &s, &held) {
         match d.pane_now(id) {
             Err(_) => {}
             Ok(Some(_)) if d.agent_state(&s) == AgentState::Alive => return already_awake(d, id),
@@ -748,6 +755,19 @@ pub fn open(d: &Daemon, id: &str) -> RpcResult<()> {
 fn takes_text(d: &Daemon, id: &str) -> bool {
     let woken = lock(&d.woken).contains(id);
     !woken || sleep::empty_prompt(d, id).unwrap_or(false)
+}
+
+/// Whether what is typed into the pane goes to its agent. A shell there would
+/// run it.
+fn reaches_agent(d: &Daemon, s: &Session) -> bool {
+    if s.is_terminal() || s.tool == "terminal" {
+        return true;
+    }
+    match d.panes().get(&s.id).map(|p| sleep::pane_use(p.pid)) {
+        Some(Ok(PaneUse::Agent)) => true,
+        Some(Ok(PaneUse::Free | PaneUse::Behind)) => false,
+        _ => d.agent_state(s) == AgentState::Alive,
+    }
 }
 
 /// [`open`], and wait until a woken agent can take text.
@@ -795,7 +815,7 @@ fn unstick_paste(d: &Daemon, s: &Session, before: u64) {
         match paste_step(&mut streak, prompt_count(d, s) > before, stuck_paste(&lines)) {
             Step::Wait => {}
             Step::Press => {
-                if !prompt::dialog_open(&lines) {
+                if !prompt::dialog_open(&lines) && reaches_agent(d, s) {
                     let _ = d.tmux(&["send-keys", "-t", &target, "Enter"]);
                 }
                 return;
@@ -1052,7 +1072,15 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
     let loaded = d.tmux(&["load-buffer", "-b", &buf, &file_s]);
     let _ = fs::remove_file(&file);
     loaded?;
-    if let Err(err) = permission::ensure_clear(d, &s) {
+    let clear = permission::ensure_clear(d, &s).and_then(|()| {
+        if reaches_agent(d, &s) {
+            return Ok(());
+        }
+        Err(RpcError::new(format!(
+            "nothing was typed into session {id}: no agent reads its pane now"
+        )))
+    });
+    if let Err(err) = clear {
         let _ = d.tmux(&["delete-buffer", "-b", &buf]);
         return Err(blocked(err));
     }
@@ -1085,6 +1113,17 @@ fn paste_locked(d: &Daemon, id: &str, text: &str) -> Result<(), Paste> {
             blocked: false,
             no_pane: false,
             err,
+        });
+    }
+    if !reaches_agent(d, &s) {
+        let _ = d.tmux(&["send-keys", "-t", &target, "C-u"]);
+        return Err(Paste {
+            pasted: true,
+            blocked: false,
+            no_pane: false,
+            err: RpcError::new(format!(
+                "the agent of session {id} went away while the text was typed; it was not submitted"
+            )),
         });
     }
     d.tmux(&["send-keys", "-t", &target, "Enter"]).map_err(|err| Paste {

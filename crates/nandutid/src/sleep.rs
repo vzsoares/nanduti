@@ -321,8 +321,10 @@ pub(crate) enum PaneUse {
     Free,
     /// The launch script has yet to hand over to the agent or to the shell.
     Launching,
-    /// Some agent runs in it, also a stopped one or one the user started.
+    /// Some agent runs in it, also one the user started.
     Agent,
+    /// An agent is stopped or in the background: the shell reads the keys.
+    Behind,
     Other,
 }
 
@@ -345,7 +347,11 @@ fn use_of(all: &[Process], pid: i32, foreground: bool) -> PaneUse {
     let mut next = vec![first];
     while let Some(p) = next.pop() {
         if p.names().any(|n| ops::AGENT_TOOLS.contains(&n)) {
-            return PaneUse::Agent;
+            return if foreground && first.is_bare_shell() {
+                PaneUse::Behind
+            } else {
+                PaneUse::Agent
+            };
         }
         next.extend(all.iter().filter(|c| c.parent == p.pid));
     }
@@ -777,7 +783,7 @@ mod tests {
                 PaneUse::Agent,
             ),
             // Stopped with ctrl+z, or behind a wrapper.
-            (&["10 1 05:00 zsh", "20 10 00:01 claude"], true, PaneUse::Agent),
+            (&["10 1 05:00 zsh", "20 10 00:01 claude"], true, PaneUse::Behind),
             (
                 &[
                     "10 1 05:00 sh /t/am-launch-a.sh",

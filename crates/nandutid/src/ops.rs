@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use nanduti_core::git;
@@ -458,6 +458,33 @@ pub(crate) fn relaunch_lock(d: &Daemon, id: &str) -> Arc<Mutex<()>> {
     Arc::clone(lock(&d.relaunching).entry(id.to_string()).or_default())
 }
 
+/// What a relaunch holds from its first look at the session to its end.
+pub(crate) struct Relaunch<'a> {
+    /// Keeps the main loop from reading the session as dead between panes.
+    _spawning: MutexGuard<'a, ()>,
+    _gate: MutexGuard<'a, ()>,
+}
+
+impl<'a> Relaunch<'a> {
+    /// `gate` is the session's [`relaunch_lock`]. The spawn lock comes first:
+    /// a spawn can hold it through a git fetch, and a kill, which takes only
+    /// the gate, must not wait for that.
+    pub(crate) fn begin(d: &'a Daemon, id: &str, gate: &'a Mutex<()>) -> RpcResult<Self> {
+        let kills = || lock(&d.kills).get(id).copied();
+        let before = kills();
+        let held = Relaunch {
+            _spawning: lock(&d.spawn_lock),
+            _gate: lock(gate),
+        };
+        if kills() != before {
+            return Err(RpcError::new(format!(
+                "session {id} was killed while this waited to start it, so it was left dead"
+            )));
+        }
+        Ok(held)
+    }
+}
+
 #[test]
 fn cockpit_requires_unowned_root_terminal_and_watcher() {
     let mut s = Session {
@@ -819,6 +846,7 @@ fn deliverable(d: &Daemon, ctx: &Ctx, s: &Session) -> RpcResult<()> {
             ctx.t("revive")
         )));
     }
+    d.save_launch(&now);
     if s.archived {
         return Err(RpcError::new(format!(
             "session {} is archived, so Agent Manager no longer polls it; restore it with {} first",
@@ -1961,6 +1989,7 @@ pub fn stop_setup(d: &Daemon, id: &str) {
 
 /// [`kill_session`] once a relaunch under way is through.
 pub fn kill_after_relaunch(d: &Daemon, s: &Session) -> RpcResult<()> {
+    *lock(&d.kills).entry(s.id.clone()).or_default() += 1;
     let gate = relaunch_lock(d, &s.id);
     let _gate = lock(&gate);
     kill_session(d, s)
@@ -2019,8 +2048,12 @@ fn interrupt(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
 }
 
 pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {
+    // Refused at once, not after someone else's spawn.
+    if !s.archived {
+        free_pane(d, s)?;
+    }
     let gate = relaunch_lock(d, &s.id);
-    let _gate = lock(&gate);
+    let held = Relaunch::begin(d, &s.id, &gate)?;
     // It may have been archived while this waited.
     let now = d.store().require_session(&s.id)?;
     if now.agent_launched_at != s.agent_launched_at {
@@ -2029,7 +2062,7 @@ pub fn revive_session(d: &Daemon, s: &Session) -> RpcResult<()> {
             s.name
         )));
     }
-    revive_locked(d, &now)
+    revive_locked(d, &now, &held)
 }
 
 /// A session whose agent never started because its setup did not pass.
@@ -2095,8 +2128,7 @@ impl Replaced {
     }
 }
 
-/// Mark the session starting and open its pane. The spawn lock keeps the main
-/// loop from reading it as dead in between. What starts nothing leaves the
+/// Mark the session starting and open its pane. What starts nothing leaves the
 /// session as it was.
 fn relaunch_pane(
     d: &Daemon,
@@ -2105,8 +2137,8 @@ fn relaunch_pane(
     profile: &BTreeMap<String, String>,
     in_existing: bool,
     setup: Option<&str>,
+    _held: &Relaunch,
 ) -> RpcResult<()> {
-    let _spawning = lock(&d.spawn_lock);
     let mut profile = profile.clone();
     if s.sleeping && plan.tool.name == "claude" {
         lock(&d.woken).insert(s.id.clone());
@@ -2173,7 +2205,7 @@ fn free_pane(d: &Daemon, s: &Session) -> RpcResult<bool> {
     loop {
         match sleep::pane_use(pane.pid)? {
             PaneUse::Free => return Ok(true),
-            PaneUse::Agent => return still(),
+            PaneUse::Agent | PaneUse::Behind => return still(),
             // The shell may still be on its way.
             _ if start.elapsed() < SHELL_WAIT => std::thread::sleep(Duration::from_millis(50)),
             _ if failed || state == AgentState::Exited => {
@@ -2187,8 +2219,7 @@ fn free_pane(d: &Daemon, s: &Session) -> RpcResult<bool> {
     }
 }
 
-/// Revive with the session's relaunch lock already held.
-pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
+pub(crate) fn revive_locked(d: &Daemon, s: &Session, held: &Relaunch) -> RpcResult<()> {
     if s.archived {
         return Err(RpcError::new(format!(
             "session {} is archived; restore it before reviving",
@@ -2238,7 +2269,7 @@ pub(crate) fn revive_locked(d: &Daemon, s: &Session) -> RpcResult<()> {
     } else {
         plan
     };
-    relaunch_pane(d, s, &plan, &profile, running, setup.as_deref())?;
+    relaunch_pane(d, s, &plan, &profile, running, setup.as_deref(), held)?;
     d.changed(&s.id);
     Ok(())
 }
@@ -2279,7 +2310,7 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         require_user(d, ctx.peer)?;
     }
     let gate = relaunch_lock(d, &target.id);
-    let _gate = lock(&gate);
+    let held = Relaunch::begin(d, &target.id, &gate)?;
     let mut row = d.store().require_session(&target.id)?;
     if row.archived {
         return Err(RpcError::new("restore the session before switching it"));
@@ -2421,7 +2452,7 @@ fn switch(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
         launch: now,
     };
     let setup = unstarted.as_ref().and_then(|u| u.setup.as_deref());
-    relaunch_pane(d, &row, &plan, &profile, false, setup)?;
+    relaunch_pane(d, &row, &plan, &profile, false, setup, &held)?;
     d.changed(&row.id);
     let fresh = d.store().require_session(&row.id)?;
     let mut value = view(d, &fresh, false);

@@ -5293,3 +5293,145 @@ fn tmux_answers_each_command_line_once() {
         .count();
     assert_eq!(answers, lines.len(), "{all}");
 }
+
+fn tui(e: &Env, op: &str, params: Value) -> Result<Value, String> {
+    let paths = nanduti_core::paths::Paths {
+        home: e.home(),
+        socket_name: "ntest".into(),
+    };
+    let mut client = nanduti_core::rpc::Client::connect(&paths, nanduti_core::rpc::Caller::default()).expect("connect");
+    client.call(op, params).map_err(|e| e.to_string())
+}
+
+/// The record goes while the agent runs. When the agent exits, it says only
+/// "ended", or nothing if it goes again.
+#[test]
+fn no_message_runs_in_the_shell_of_an_agent_without_a_record() {
+    let e = Env::new().with("FAKE_CLAUDE_TURN", "4");
+    let sender = idle_agent(&e, "sender");
+    for left in ["ended", "nothing"] {
+        let id = idle_agent(&e, left);
+        let made = e.dir.path().join(format!("made-{left}"));
+        let line = format!("touch {}", made.display());
+        let record = record_of(&e, &id);
+        let pid = std::fs::read_to_string(&record).expect("record");
+        let pid = pid.split_whitespace().next().expect("pid");
+        std::fs::remove_file(&record).expect("remove");
+        assert!(e.run_as(&sender, &["send", &id, "a turn"]).status.success());
+        assert_eq!(e.wait_status(&id, &["working"], Duration::from_secs(20)), "working");
+        let o = e.run_as(&sender, &["send", &id, &line]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(Command::new("kill").arg(pid).status().expect("kill").success());
+        let ended = || std::fs::read_to_string(&record).is_ok_and(|t| t == "ended\n");
+        assert!(e.until(Duration::from_secs(10), ended));
+        if left == "nothing" {
+            std::fs::remove_file(&record).expect("remove");
+        }
+        // As if the agent had come to rest just before it went.
+        std::fs::write(e.home().join(format!("hooks/{id}.status")), "idle").expect("status");
+        let o = e.run_as(&sender, &["send", &id, &format!("{line} {}-2", made.display())]);
+        thread::sleep(HEARTBEAT);
+        assert!(!made.exists(), "{left}: the message ran\n{}", shown_in(&e, &id));
+        assert!(!o.status.success(), "{left}: sent into a shell");
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(said.contains("its agent has exited"), "{left}: {said}");
+        assert!(
+            tui(&e, "tui.type", json!({ "id": id, "text": line })).is_err(),
+            "{left}"
+        );
+        thread::sleep(HEARTBEAT);
+        assert!(!made.exists(), "{left}: the message ran\n{}", shown_in(&e, &id));
+        assert!(!shown_in(&e, &id).contains("touch"), "{left}: {}", shown_in(&e, &id));
+        e.ok(&["revive", &id]);
+        assert!(
+            e.until(Duration::from_secs(20), || e
+                .envelopes()
+                .iter()
+                .any(|m| m.contains(&format!("made-{left}")))),
+            "{left}: the first message arrives after a revive"
+        );
+        assert!(!made.exists());
+    }
+}
+
+#[test]
+fn an_end_does_not_wait_for_the_fetch_of_a_spawn() {
+    let e = Env::new();
+    let root = wt_repo(&e, "far");
+    let far = e.dir.path().join("fetching");
+    let ssh = format!("touch {}; sleep 4; false", far.display());
+    git_in(&e, &root, &["remote", "add", "origin", "ssh://127.0.0.1/none"]);
+    git_in(&e, &root, &["config", "core.sshCommand", &format!("sh -c '{ssh}' ssh")]);
+    let live = idle_agent(&e, "live");
+    let ids: Vec<(&str, String)> = ["kill", "archive", "delete"]
+        .map(|end| (end, idle_agent(&e, end)))
+        .into();
+    for (_, id) in &ids {
+        e.ok(&["kill", id]);
+    }
+    let quick = |what: &str, began: Instant| {
+        assert!(
+            began.elapsed() < Duration::from_secs(4),
+            "{what}: {:?}",
+            began.elapsed()
+        );
+    };
+    thread::scope(|s| {
+        let spawn = s.spawn(|| spawn_wt(&e, &root, "fetches", ""));
+        assert!(e.until(Duration::from_secs(10), || far.exists()));
+        let revives: Vec<_> = ids
+            .iter()
+            .map(|(end, id)| (*end, s.spawn(|| e.run(&["revive", id]))))
+            .collect();
+        thread::sleep(Duration::from_millis(700));
+        let began = Instant::now();
+        let said = refused(&e, &["revive", &live]);
+        assert!(said.contains("is still running"), "{said}");
+        quick("a refusal", began);
+        for (end, id) in &ids {
+            let began = Instant::now();
+            tui(&e, &format!("tui.{end}"), json!({ "id": id })).expect(end);
+            quick(end, began);
+        }
+        assert!(!spawn.is_finished(), "the fetch was over too soon to tell");
+        for (end, revive) in revives {
+            let o = revive.join().expect("join");
+            let said = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success(), "{end}: the revive went through");
+            assert!(end != "kill" || said.contains("was killed while this waited"), "{said}");
+        }
+        spawn.join().expect("join");
+    });
+    for (end, id) in &ids {
+        assert!(!has_pane(&e, id), "{end} left an agent");
+    }
+}
+
+#[test]
+fn a_session_that_ended_itself_takes_mail_after_an_unconfirmed_revive() {
+    let e = faulty();
+    let id = idle_agent(&e, "selfish");
+    let sender = idle_agent(&e, "sender");
+    assert!(e.run_as(&id, &["kill-self"]).status.success());
+    let pane = format!("am_{id}:^.0");
+    e.tmux(&["send-keys", "-t", &pane, "-l", "last turn"]);
+    e.tmux(&["send-keys", "-t", &pane, "Enter"]);
+    assert_eq!(e.wait_status(&id, &["dead"], Duration::from_secs(20)), "dead");
+    assert!(e.until(Duration::from_secs(10), || !has_pane(&e, &id)));
+    let before = kept(&e, &id).2;
+    faults(&e, &format!("dark {id}"));
+    refused(&e, &["revive", &id]);
+    assert!(e.until(Duration::from_secs(20), || agents_started(&e) == 3));
+    faults(&e, "");
+    assert_eq!(e.wait_status(&id, &["idle"], Duration::from_secs(20)), "idle");
+    let o = e.run_as(&sender, &["send", &id, "plum"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(e.until(Duration::from_secs(20), || {
+        e.envelopes().iter().any(|m| m.contains("plum"))
+    }));
+    let (record, _, launch, _) = kept(&e, &id);
+    assert!(
+        launch > before && record.contains(&launch.to_string()),
+        "{record} {launch}"
+    );
+}

@@ -2695,7 +2695,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
         }
         "restart" => {
             let gate = ops::relaunch_lock(d, &a.id);
-            let _gate = lock(&gate);
+            let held = ops::Relaunch::begin(d, &a.id, &gate)?;
             let s = d.store().require_session(&a.id)?;
             if s.archived {
                 return Err(RpcError::new(format!(
@@ -2722,7 +2722,7 @@ fn tui(d: &Arc<Daemon>, ctx: &Ctx, op: &str, p: &Value) -> RpcResult {
                 agent_session_id: String::new(),
                 ..s
             };
-            if let Err(e) = ops::revive_locked(d, &row) {
+            if let Err(e) = ops::revive_locked(d, &row, &held) {
                 // Nothing started, so the next revive resumes what there was.
                 d.store().conn.execute(
                     "UPDATE sessions SET agent_session_id = ?2, retired_agent_session_id = ?3 WHERE id = ?1 AND agent_session_id = ?4",
