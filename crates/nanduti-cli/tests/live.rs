@@ -4412,22 +4412,18 @@ fn delete_names_a_copied_file_that_was_edited() {
 
 #[test]
 fn a_one_command_setup_that_ignores_sighup_is_stopped_on_kill() {
-    use std::os::unix::fs::PermissionsExt;
     let e = Env::new();
     let root = wt_repo(&e, "repo");
     let pids = e.dir.path().join("pids");
     let script = e.dir.path().join("hupproof");
     std::fs::write(
         &script,
-        format!(
-            "#!/bin/sh\ntrap '' HUP\necho $$ >> {}\nsleep 60 & wait\n",
-            pids.display()
-        ),
+        format!("trap '' HUP\necho $$ >> {}\nsleep 60 & wait\n", pids.display()),
     )
     .expect("write");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    // The shell execs the script, so no shell is left to carry a marker word.
-    set_worktrees(&e, &root, json!({ "setup": script.display().to_string() }));
+    // The shell execs this one command, so no shell is left to carry a marker word.
+    // Run by sh: Linux can refuse to exec a file this process just wrote.
+    set_worktrees(&e, &root, json!({ "setup": format!("sh {}", script.display()) }));
     let id = spawn_wt(&e, &root, "one", "x")["id"].as_str().expect("id").to_string();
     let mut leader = String::new();
     e.until(Duration::from_secs(10), || {

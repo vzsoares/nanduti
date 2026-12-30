@@ -307,7 +307,15 @@ mod tests {
         let name = format!("nanduti-probe{suffix}");
         let named = dir.path().join(&name);
         // Not coreutils: uutils (Ubuntu 26.04) is multicall and exits under an unknown name.
-        std::fs::copy("/bin/bash", &named).expect("copy bash");
+        // Copied by a child: a write handle here could be inherited by another
+        // test's fork, and Linux will not run a file that is open for writing.
+        assert!(
+            std::process::Command::new("cp")
+                .arg("/bin/bash")
+                .arg(&named)
+                .status()
+                .is_ok_and(|s| s.success())
+        );
         // macOS kills a copied system binary that keeps its platform signature.
         #[cfg(target_os = "macos")]
         assert!(

@@ -1,6 +1,5 @@
 use super::*;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 /// A test's folders, removed as its thread ends.
 struct Scratch(PathBuf);
@@ -26,8 +25,14 @@ fn dir(name: &str) -> PathBuf {
 /// A fake clipboard program in `dir`.
 fn stub(dir: &Path, body: &str) -> PathBuf {
     let p = dir.join("fake");
-    assert!(fs::write(&p, format!("#!/bin/sh\n{body}\n")).is_ok());
-    assert!(fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).is_ok());
+    // Written by a child: another test's fork can inherit a write handle of
+    // this process, and Linux will not run a file that is open for writing.
+    let written = Command::new("/bin/sh")
+        .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod 755 "$0""#])
+        .arg(&p)
+        .arg(body)
+        .status();
+    assert!(written.is_ok_and(|s| s.success()));
     p
 }
 
