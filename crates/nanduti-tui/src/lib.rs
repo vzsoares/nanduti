@@ -56,8 +56,8 @@ fn inside_tmux() -> bool {
 }
 
 /// Runs work that needs the terminal: in a tmux popup when the TUI runs in
-/// tmux, else with the TUI suspended.
-fn external(ext: &External, paths: &Paths) -> Result<(), String> {
+/// tmux, else with the TUI suspended. False: the script ended with an error.
+fn external(ext: &External, paths: &Paths) -> Result<bool, String> {
     match ext {
         External::Attach { target, socket } => {
             let socket = if socket.is_empty() { &paths.socket_name } else { socket };
@@ -86,11 +86,11 @@ fn external(ext: &External, paths: &Paths) -> Result<(), String> {
             } else {
                 Command::new("sh").args(["-c", script]).current_dir(&dir).status()
             };
-            st.map_err(|e| format!("run the editor: {e}"))?;
+            return st.map(|st| st.success()).map_err(|e| format!("run the editor: {e}"));
         }
         External::Edit { .. } => {}
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Apply pushed events; false when there were none.
@@ -396,11 +396,10 @@ pub fn run(paths: &Paths) -> Result<(), String> {
                     } else {
                         suspended(&mut term, mouse_on, || external(&ext, paths))
                     };
-                    if let Err(e) = r {
-                        app.say(e);
-                    }
                     if let External::Script { after, .. } = ext {
-                        app.after(after);
+                        app.finished(after, r);
+                    } else if let Err(e) = r {
+                        app.say(e);
                     }
                 }
             }

@@ -1450,6 +1450,29 @@ impl App {
         });
     }
 
+    /// A script has ended: `ran` is false when it ended with an error, which
+    /// cancels a new session or a switch.
+    pub fn finished(&mut self, after: After, ran: Result<bool, String>) {
+        let dropped = match &after {
+            After::Spawn { file, .. } => Some(("new session", file)),
+            After::Switch { file, .. } => Some(("switch", file)),
+            After::Nothing | After::Review { .. } => None,
+        };
+        match (dropped, ran) {
+            (Some((what, file)), ran @ (Ok(false) | Err(_))) => {
+                let _ = std::fs::remove_file(file);
+                let why = ran.err().unwrap_or_else(|| "the editor ended with an error".into());
+                self.say(format!("{what} cancelled: {why}"));
+            }
+            (_, ran) => {
+                if let Err(e) = ran {
+                    self.say(e);
+                }
+                self.after(after);
+            }
+        }
+    }
+
     /// Runs what follows an external command once the terminal is back.
     pub fn after(&mut self, after: After) {
         match after {

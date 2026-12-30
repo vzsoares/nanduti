@@ -4592,6 +4592,49 @@ fn a_restart_finishes_a_return_it_cut_off() {
     }));
 }
 
+/// Runs `keys` in a TUI whose editor fails and waits for `want` on screen.
+fn after_a_failed_editor(e: &Env, keys: &[&[&str]], want: &str) {
+    e.start_tui_with("", "false");
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    let shows = |what: &str| {
+        assert!(
+            e.until(Duration::from_secs(5), || screen().contains(what)),
+            "no {what:?} on screen\n{}",
+            screen()
+        );
+    };
+    shows("beta");
+    for k in keys {
+        let mut a = vec!["send-keys", "-t", "tui"];
+        a.extend_from_slice(k);
+        e.tmux(&a);
+    }
+    shows(want);
+}
+
+#[test]
+fn tui_starts_no_session_when_the_editor_fails() {
+    let e = Env::new();
+    e.spawn("beta", "");
+    after_a_failed_editor(&e, &[&["n"], &["-l", "gamma"], &["Enter"]], "new session cancelled");
+    assert_eq!(e.json(&["sessions"]).as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn tui_switches_nothing_when_the_editor_fails() {
+    let e = Env::new();
+    e.spawn("beta", "");
+    let launches = || {
+        std::fs::read_to_string(e.log())
+            .unwrap_or_default()
+            .matches("\"argv\"")
+            .count()
+    };
+    assert!(e.until(Duration::from_secs(5), || launches() == 1));
+    after_a_failed_editor(&e, &[&["S"]], "switch cancelled");
+    assert_eq!(launches(), 1);
+}
+
 #[test]
 fn tui_takes_a_paste_as_text_and_never_as_keys() {
     let e = Env::new();
