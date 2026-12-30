@@ -60,6 +60,10 @@ nanduti send <id> "Add a test" --from me   # typed in once it is at rest
 nanduti kill <id>
 ```
 
+From your own shell, `send` needs `--from` with a name for you. The agent is told
+that a sender of that name, on another of your machines, sent the message, so it
+does not try to reply. Help and error messages call the tool `agent-manager`.
+
 The first command starts a background daemon. Its files are in
 `~/Library/Application Support/nanduti` on macOS and `~/.config/nanduti` on
 Linux.

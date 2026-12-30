@@ -29,10 +29,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("m", "move to group"),
     ("o", "open $EDITOR in the directory"),
     ("R", "restart with a fresh conversation"),
-    (
-        "S",
-        "switch CLI, account profile, model, or approval mode (editor lists options)",
-    ),
+    ("S", "switch CLI, env profile, model or approval mode"),
     ("x / X", "kill / kill all in group"),
     ("v / V", "revive / revive all in group"),
     ("a", "archive"),
