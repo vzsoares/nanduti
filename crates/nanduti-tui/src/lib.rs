@@ -77,13 +77,16 @@ fn external(ext: &External, paths: &Paths) -> Result<bool, String> {
             } else {
                 std::env::temp_dir()
             };
-            // A popup that never opens exits 0, so the script leaves a mark.
+            // tmux may exit 0 for a popup that never opened or whose command
+            // failed, so only the exit code the script leaves in the mark counts.
             let mark = (inside_tmux() && matches!(after, After::Spawn { .. } | After::Switch { .. }))
                 .then(|| paths.home.join(format!("popup-{}.ran", std::process::id())));
             let script = match &mark {
                 Some(m) => {
                     let _ = std::fs::remove_file(m);
-                    format!(": >{}\n{script}", sh_quote(&m.to_string_lossy()))
+                    let m = sh_quote(&m.to_string_lossy());
+                    // A subshell, as the script may `exec`.
+                    format!(": >{m}\n(\n{script}\n)\necho $? >{m}")
                 }
                 None => script.clone(),
             };
@@ -91,21 +94,34 @@ fn external(ext: &External, paths: &Paths) -> Result<bool, String> {
                 Command::new("tmux")
                     .args(["display-popup", "-E", "-w", "90%", "-h", "90%", "-d"])
                     .arg(&dir)
+                    .args(editor::popup_env(&["EDITOR"]))
                     .args(["sh", "-c", &script])
                     .status()
             } else {
                 Command::new("sh").args(["-c", &script]).current_dir(&dir).status()
             };
-            let ran = mark.is_none_or(|m| std::fs::remove_file(m).is_ok());
+            let left = mark.map(|m| {
+                let left = std::fs::read_to_string(&m).ok();
+                let _ = std::fs::remove_file(m);
+                left
+            });
             let st = st.map_err(|e| format!("run the editor: {e}"))?;
-            if st.success() && !ran {
-                return Err("the editor popup did not open".into());
-            }
-            return Ok(st.success());
+            return left.map_or(Ok(st.success()), popup_result);
         }
         External::Edit { .. } => {}
     }
     Ok(true)
+}
+
+/// What the popup's script left in its mark: only a written 0 is success.
+fn popup_result(mark: Option<String>) -> Result<bool, String> {
+    let Some(mark) = mark else {
+        return Err("the editor popup did not open".into());
+    };
+    match mark.trim().parse::<i32>() {
+        Ok(code) => Ok(code == 0),
+        Err(_) => Err(app::POPUP_CLOSED.into()),
+    }
 }
 
 /// Apply pushed events; false when there were none.
@@ -439,6 +455,14 @@ pub fn run(paths: &Paths) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_written_zero_is_a_popup_success() {
+        assert_eq!(popup_result(Some("0\n".into())), Ok(true));
+        assert_eq!(popup_result(Some("1\n".into())), Ok(false));
+        assert_eq!(popup_result(Some(String::new())), Err(app::POPUP_CLOSED.into()));
+        assert_eq!(popup_result(None), Err("the editor popup did not open".into()));
+    }
 
     #[test]
     fn a_csi_body_names_its_key() {

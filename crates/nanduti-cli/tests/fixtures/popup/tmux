@@ -1,0 +1,17 @@
+#!/bin/sh
+# A tmux whose popup runs the command with the server's EDITOR, not the caller's,
+# and exits 0 whatever the command answered. Everything else is the real tmux.
+if [ "$1" != display-popup ]; then
+    PATH=${PATH#*:}
+    exec tmux "$@"
+fi
+shift
+while [ $# -gt 0 ]; do
+    case $1 in
+    -E) shift ;;
+    -w | -h | -d) shift 2 ;;
+    *) break ;;
+    esac
+done
+EDITOR=true "$@" >/dev/null 2>&1
+exit 0

@@ -25,6 +25,8 @@ struct Env {
     _watchdog: mpsc::Sender<()>,
 }
 
+const POPUP_STAND_IN: &str = "popup:";
+
 /// A test still running after this long is hung.
 const WATCHDOG: Duration = Duration::from_secs(300);
 
@@ -357,10 +359,15 @@ impl Env {
         self.start_tui_in(before, editor, "");
     }
 
-    /// `keep` is further `env` words, taken from the pane's shell.
+    /// `keep` is further `env` words, taken from the pane's shell. An `editor`
+    /// after [`POPUP_STAND_IN`] gets the `fixtures/popup` tmux.
     fn start_tui_in(&self, before: &str, editor: &str, keep: &str) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
+        let mut path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
+        if editor.starts_with(POPUP_STAND_IN) {
+            path = format!("{}:{path}", fixtures.join("popup").display());
+        }
+        let editor = editor.strip_prefix(POPUP_STAND_IN).unwrap_or(editor);
         let vars = [
             ("PATH", path),
             ("HOME", std::env::var("HOME").unwrap_or_default()),
@@ -4600,6 +4607,17 @@ fn a_restart_finishes_a_return_it_cut_off() {
 /// Runs `keys` in a TUI whose editor fails and waits for `want` on screen.
 fn after_a_failed_editor(e: &Env, keys: &[&[&str]], want: &str) {
     e.start_tui_with("", "false");
+    fails_in_the_tui(e, keys, want);
+}
+
+/// The same in a popup that exits 0 although the editor failed.
+fn after_a_failed_popup(e: &Env, keys: &[&[&str]], want: &str) {
+    let editor = format!("{POPUP_STAND_IN}false");
+    e.start_tui_in("", &editor, " TMUX=\"$TMUX\" TMUX_PANE=\"$TMUX_PANE\"");
+    fails_in_the_tui(e, keys, want);
+}
+
+fn fails_in_the_tui(e: &Env, keys: &[&[&str]], want: &str) {
     let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
     let shows = |what: &str| {
         assert!(
@@ -4641,6 +4659,53 @@ fn tui_switches_nothing_when_the_editor_fails() {
 }
 
 #[test]
+fn tui_starts_no_session_when_the_editor_fails_in_a_popup() {
+    let e = Env::new();
+    e.spawn("beta", "");
+    after_a_failed_popup(
+        &e,
+        &[&["n"], &["-l", "gamma"], &["Enter"]],
+        "new session cancelled: editor failed",
+    );
+    assert_eq!(e.json(&["sessions"]).as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn tui_switches_nothing_when_the_editor_fails_in_a_popup() {
+    let e = Env::new();
+    e.spawn("beta", "");
+    let launches = || {
+        std::fs::read_to_string(e.log())
+            .unwrap_or_default()
+            .matches("\"argv\"")
+            .count()
+    };
+    assert!(e.until(Duration::from_secs(5), || launches() == 1));
+    after_a_failed_popup(&e, &[&["S"]], "switch cancelled: editor failed");
+    assert_eq!(launches(), 1);
+}
+
+#[test]
+fn tui_runs_its_own_editor_in_a_real_popup() {
+    let e = Env::new();
+    e.spawn("beta", "");
+    // The tmux server has no EDITOR, so only the TUI's `false` can fail here.
+    e.start_tui_in("", "false", " TMUX=\"$TMUX\" TMUX_PANE=\"$TMUX_PANE\"");
+    // A terminal client, which every tmux draws popups on.
+    let attach = "env -u TMUX tmux -L ntest attach-session -t tui";
+    assert!(e.tmux(&["new-session", "-d", "-s", "outer", attach]).status.success());
+    assert!(e.until(Duration::from_secs(5), || {
+        !e.tmux(&["list-clients", "-t", "tui"]).stdout.is_empty()
+    }));
+    fails_in_the_tui(
+        &e,
+        &[&["n"], &["-l", "gamma"], &["Enter"]],
+        "new session cancelled: editor failed",
+    );
+    assert_eq!(e.json(&["sessions"]).as_array().map(Vec::len), Some(1));
+}
+
+#[test]
 fn tui_starts_no_session_when_the_editor_popup_does_not_open() {
     let e = Env::new();
     e.spawn("beta", "");
@@ -4654,7 +4719,8 @@ fn tui_starts_no_session_when_the_editor_popup_does_not_open() {
         );
     };
     shows("beta");
-    // tmux draws no popup on a control-mode client, and reports success.
+    // On a control-mode client tmux 3.8 opens no popup and reports success; 3.6
+    // runs the command there, unseen. Either way nothing may start.
     let mut client = e
         .base("tmux")
         .args(["-L", "ntest", "-C", "attach-session", "-t", "tui"])

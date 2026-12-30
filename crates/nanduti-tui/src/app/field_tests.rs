@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use super::*;
-use crate::app::After;
+use crate::app::{After, POPUP_CLOSED};
 use crate::model::{Row, Session};
 use crate::textbox::SharedRegisters;
 
@@ -747,11 +747,12 @@ fn a_cancel_keeps_a_saved_prompt_and_says_where_in_one_short_line() {
         env: String::new(),
     };
     let switch = |file| After::Switch { id: "s0".into(), file };
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (&spawn, Ok(false)),
         (&spawn, Err("the editor popup did not open".into())),
         (&switch, Ok(false)),
         (&switch, Err("run the editor: no such file or directory".into())),
+        (&switch, Err(POPUP_CLOSED.into())),
     ];
     for (after, ran) in cases {
         let mut r = rig();

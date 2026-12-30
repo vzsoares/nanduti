@@ -208,14 +208,17 @@ pub fn edit(
     }
 }
 
+/// The `env` words that open a popup's command: [`FORWARD`] and `also`, as set here.
+pub fn popup_env(also: &[&str]) -> Vec<String> {
+    let set = |name: &&str| std::env::var(name).ok().map(|v| format!("{name}={v}"));
+    std::iter::once("env".to_owned())
+        .chain(FORWARD.iter().chain(also).filter_map(set))
+        .collect()
+}
+
 /// None when no popup could open, so the editor never ran.
 fn in_popup(client: &str, editor: &str, args: &[String], temp: &Temp, content: &str) -> Option<Edited> {
-    let mut run = vec!["env".to_owned()];
-    for name in FORWARD {
-        if let Ok(v) = std::env::var(name) {
-            run.push(format!("{name}={v}"));
-        }
-    }
+    let mut run = popup_env(&[]);
     let script = format!("s=$1; shift; echo >\"$s\"; {editor} \"$@\"; echo $? >\"$s\"");
     run.extend(["sh".to_owned(), "-c".to_owned(), script, "nanduti-edit".to_owned()]);
     run.push(temp.status.display().to_string());

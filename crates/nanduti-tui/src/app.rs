@@ -90,6 +90,9 @@ pub enum Mode {
     Monitor,
 }
 
+/// A popup that closed before its script wrote an exit code.
+pub const POPUP_CLOSED: &str = "editor closed early";
+
 /// Work the run loop does with the terminal released.
 pub enum External {
     Attach {
@@ -1461,10 +1464,10 @@ impl App {
         match (dropped, ran) {
             (Some((what, file)), ran @ (Ok(false) | Err(_))) => {
                 // One line, whole on an 80-column screen.
-                let why = if ran.is_err() {
-                    "editor did not open"
-                } else {
-                    "editor failed"
+                let why = match &ran {
+                    Err(e) if e == POPUP_CLOSED => POPUP_CLOSED,
+                    Err(_) => "editor did not open",
+                    Ok(_) => "editor failed",
                 };
                 match self.keep_prompt(file) {
                     Some(kept) => {
