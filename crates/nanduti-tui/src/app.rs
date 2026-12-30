@@ -1460,9 +1460,17 @@ impl App {
         };
         match (dropped, ran) {
             (Some((what, file)), ran @ (Ok(false) | Err(_))) => {
-                let why = ran.err().unwrap_or_else(|| "the editor ended with an error".into());
+                // One line, whole on an 80-column screen.
+                let why = if ran.is_err() {
+                    "editor did not open"
+                } else {
+                    "editor failed"
+                };
                 match self.keep_prompt(file) {
-                    Some(kept) => self.say(format!("{what} cancelled: {why}; your prompt is in {}", kept.display())),
+                    Some(kept) => {
+                        let kept = kept.strip_prefix(&self.paths.home).unwrap_or(&kept);
+                        self.say(format!("cancelled: {why}; saved as {}", kept.display()));
+                    }
                     None => self.say(format!("{what} cancelled: {why}")),
                 }
             }
@@ -1484,7 +1492,7 @@ impl App {
             return None;
         }
         let dir = edit_dir(&self.paths);
-        let kept = dir.join(format!("kept-prompt-{}.md", now_ns()));
+        let kept = dir.join(format!("kept-prompt-{}.md", now_ns() / 1_000_000));
         let moved = std::fs::create_dir_all(&dir).and_then(|()| std::fs::rename(file, &kept));
         Some(if moved.is_ok() { kept } else { file.to_path_buf() })
     }

@@ -732,32 +732,41 @@ fn without_vim_the_fields_are_plain() {
     assert!(r.field().is_none(), "one esc leaves");
 }
 
+type Case<'a> = (&'a dyn Fn(PathBuf) -> After, Result<bool, String>);
+
 #[test]
-fn a_cancelled_new_session_keeps_a_saved_prompt() {
-    let mut r = rig();
-    let file = r.dir.join("prompt.md");
-    fs::write(&file, "the work\n#! tool: claude\n").unwrap();
-    let after = After::Spawn {
+fn a_cancel_keeps_a_saved_prompt_and_says_where_in_one_short_line() {
+    let spawn = |file| After::Spawn {
         name: "n".into(),
         group: String::new(),
         directory: String::new(),
-        file: file.clone(),
+        file,
         tool: String::new(),
         yolo: false,
         args: String::new(),
         env: String::new(),
     };
-    r.app.finished(after, Ok(false));
-    assert!(!file.exists());
-    let kept: Vec<_> = fs::read_dir(edit_dir(&r.app.paths)).unwrap().flatten().collect();
-    assert_eq!(kept.len(), 1);
-    assert!(kept[0].file_name().to_string_lossy().starts_with("kept-"));
-    assert!(fs::read_to_string(kept[0].path()).unwrap().starts_with("the work"));
-    assert!(
-        !r.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| format!("{c:?}").contains("spawn"))
-    );
+    let switch = |file| After::Switch { id: "s0".into(), file };
+    let cases: [Case; 4] = [
+        (&spawn, Ok(false)),
+        (&spawn, Err("the editor popup did not open".into())),
+        (&switch, Ok(false)),
+        (&switch, Err("run the editor: no such file or directory".into())),
+    ];
+    for (after, ran) in cases {
+        let mut r = rig();
+        let file = r.dir.join("prompt.md");
+        fs::write(&file, "the work\n#! tool: claude\n").unwrap();
+        r.app.finished(after(file.clone()), ran);
+        assert!(!file.exists());
+        let said = r.app.flash.take().expect("a line").0;
+        // The status line has one space of margin.
+        assert!(said.chars().count() < 80, "{said}");
+        let (_, kept) = said.split_once("saved as ").expect("where");
+        assert!(kept.starts_with("edit/kept-"), "{said}");
+        let text = fs::read_to_string(r.app.paths.home.join(kept)).unwrap();
+        assert!(text.starts_with("the work"));
+        let calls = r.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.0 == "spawn" || c.0 == "switch"));
+    }
 }
