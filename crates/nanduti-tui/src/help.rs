@@ -137,7 +137,7 @@ fn split_wide(f: &mut Frame, r: Rect) {
 pub fn draw(f: &mut Frame, top: usize) -> (usize, usize) {
     let r = place(f.area());
     let pad = u16::from(r.width >= 8);
-    let body = lines(usize::from(r.width.saturating_sub(2 + 2 * pad)));
+    let mut body = lines(usize::from(r.width.saturating_sub(2 + 2 * pad)));
     let shown = usize::from(r.height.saturating_sub(2));
     let max = body.len().saturating_sub(shown);
     let at = top.min(max);
@@ -169,7 +169,8 @@ pub fn draw(f: &mut Frame, top: usize) -> (usize, usize) {
     f.render_widget(Clear, r);
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let rows: Vec<Line> = body.into_iter().skip(at).take(shown).collect();
+    let end = body.len().min(at + shown);
+    let rows: Vec<Line> = body.drain(at..end).collect();
     f.render_widget(Paragraph::new(rows), inner);
     (max, shown)
 }
