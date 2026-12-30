@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -147,27 +150,42 @@ fn q_esc_and_the_question_mark_close() {
     }
 }
 
-/// Moves the guard into the past by `by`.
-fn age(app: &mut App, by: Duration) {
-    if let Some(s) = app.help_shut.as_mut() {
-        s.unseen = s.unseen.map(|at| at - by);
-        s.key = s.key.map(|(k, at)| (k, at - by));
-    }
+/// Replaces the app's clock with one that only the returned call moves.
+fn stand_in(app: &mut App) -> impl Fn(u64) + use<> {
+    let now = Rc::new(Cell::new(Instant::now()));
+    let read = Rc::clone(&now);
+    app.mono = Box::new(move || read.get());
+    move |ms| now.set(now.get() + Duration::from_millis(ms))
+}
+
+/// An open box on a stand-in clock.
+fn open_timed() -> (App, impl Fn(u64)) {
+    let mut app = open();
+    let wait = stand_in(&mut app);
+    (app, wait)
 }
 
 #[test]
-fn a_key_held_after_closing_does_not_act_on_the_list() {
-    let mut app = open();
+fn the_key_that_closed_the_box_is_held_while_its_gaps_are_short() {
+    let (mut app, wait) = open_timed();
     press(&mut app, KeyCode::Char('q'));
-    // The keyboard's initial delay, then its repeats.
-    age(&mut app, Duration::from_millis(660));
-    press(&mut app, KeyCode::Char('q'));
-    for _ in 0..3 {
-        age(&mut app, Duration::from_millis(50));
+    for ms in [600, 400, 650, 699, 30, 30] {
+        wait(ms);
         press(&mut app, KeyCode::Char('q'));
+        assert!(!app.quit, "after {ms} ms");
     }
-    assert!(!app.quit);
-    age(&mut app, REPEAT);
+    wait(700);
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.quit, "a fresh q after a pause");
+}
+
+#[test]
+fn another_key_ends_the_hold() {
+    let (mut app, wait) = open_timed();
+    press(&mut app, KeyCode::Char('q'));
+    wait(100);
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.sel, 41);
     press(&mut app, KeyCode::Char('q'));
     assert!(app.quit);
 }
@@ -274,45 +292,55 @@ fn the_wheel_scrolls_the_box_and_not_the_list() {
 
 /// A box that closed by itself; `a_focus_closes_the_help_and_holds_its_keys`
 /// covers the focus that does it.
-fn closed_by_itself() -> App {
-    let mut app = open();
+fn closed_by_itself() -> (App, impl Fn(u64)) {
+    let (mut app, wait) = open_timed();
     app.mode = Mode::List;
-    app.help_shut = Some(Shut::by_itself());
-    app
+    app.help_shut = Some(Shut::by_itself((app.mono)()));
+    (app, wait)
 }
 
 #[test]
 fn a_key_for_a_box_that_closed_by_itself_does_not_act() {
-    let mut app = closed_by_itself();
+    let (mut app, wait) = closed_by_itself();
     for c in "qjk ?".chars() {
         press(&mut app, KeyCode::Char(c));
     }
     press(&mut app, KeyCode::PageDown);
     assert!(!app.quit && app.sel == 40 && matches!(app.mode, Mode::List));
-    age(&mut app, UNSEEN);
+    wait(1000);
     press(&mut app, KeyCode::Char('j'));
     assert_eq!(app.sel, 41);
-    let mut app = closed_by_itself();
+    let (mut app, _) = closed_by_itself();
     press(&mut app, KeyCode::Char('x'));
     assert!(matches!(app.mode, Mode::Confirm { .. }), "not a key of the box");
 }
 
 #[test]
+fn tapping_after_a_close_by_itself_acts_once_the_second_is_over() {
+    let (mut app, wait) = closed_by_itself();
+    for sel in [40, 40, 41, 42] {
+        wait(400);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.sel, sel);
+    }
+}
+
+#[test]
 fn a_key_held_through_a_close_by_itself_never_acts() {
-    let mut app = closed_by_itself();
+    let (mut app, wait) = closed_by_itself();
     for _ in 0..40 {
         press(&mut app, KeyCode::Char('j'));
-        age(&mut app, Duration::from_millis(50));
+        wait(50);
     }
     assert_eq!(app.sel, 40);
-    age(&mut app, REPEAT);
+    wait(200);
     press(&mut app, KeyCode::Char('j'));
     assert_eq!(app.sel, 41);
 }
 
 #[test]
 fn the_wheel_of_a_box_that_closed_by_itself_does_not_move_the_list() {
-    let mut app = closed_by_itself();
+    let (mut app, wait) = closed_by_itself();
     let at = MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 0,
@@ -321,7 +349,7 @@ fn the_wheel_of_a_box_that_closed_by_itself_does_not_move_the_list() {
     };
     app.mouse_event(at, Rect::new(0, 0, 60, 20));
     assert_eq!(app.sel, 40);
-    age(&mut app, UNSEEN);
+    wait(1000);
     app.mouse_event(at, Rect::new(0, 0, 60, 20));
     assert_eq!(app.sel, 41);
 }

@@ -20,9 +20,10 @@ const TALL: u16 = 10;
 const TITLED: u16 = 8;
 /// How long a box closed from under the user still takes its keys.
 pub const UNSEEN: Duration = Duration::from_secs(1);
-/// The longest wait for a held key's first repeat: the keyboard's initial delay.
-const FIRST_REPEAT: Duration = Duration::from_millis(700);
-/// The longest gap between the repeats that follow.
+/// The longest gap between presses of the key that closed the box while it counts as
+/// held: more than any keyboard's initial delay.
+const HELD: Duration = Duration::from_millis(700);
+/// The same for a key held through a close by itself, once `UNSEEN` is over.
 const REPEAT: Duration = Duration::from_millis(200);
 const WHEEL: isize = 3;
 
@@ -33,28 +34,25 @@ pub struct Shut {
     unseen: Option<Instant>,
     /// The last press taken for the box, and when.
     key: Option<(KeyCode, Instant)>,
-    repeating: bool,
 }
 
 impl Shut {
-    pub fn by_itself() -> Shut {
+    pub fn by_itself(now: Instant) -> Shut {
         Shut {
-            unseen: Some(Instant::now()),
+            unseen: Some(now),
             key: None,
-            repeating: false,
         }
     }
 
-    fn by_key(code: KeyCode) -> Shut {
+    fn by_key(code: KeyCode, now: Instant) -> Shut {
         Shut {
             unseen: None,
-            key: Some((code, Instant::now())),
-            repeating: false,
+            key: Some((code, now)),
         }
     }
 
-    fn still_unseen(&self) -> bool {
-        self.unseen.is_some_and(|at| at.elapsed() < UNSEEN)
+    fn still_unseen(&self, now: Instant) -> bool {
+        self.unseen.is_some_and(|at| now.duration_since(at) < UNSEEN)
     }
 }
 
@@ -199,7 +197,7 @@ impl App {
         let page = shown.max(1);
         let top = match k.code {
             KeyCode::Esc | KeyCode::Char('q' | '?') => {
-                self.help_shut = Some(Shut::by_key(k.code));
+                self.help_shut = Some(Shut::by_key(k.code, (self.mono)()));
                 return Mode::List;
             }
             KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
@@ -225,25 +223,28 @@ impl App {
         let Some(mut shut) = self.help_shut.take() else {
             return false;
         };
+        let now = (self.mono)();
+        let unseen = shut.still_unseen(now);
         if !(k.modifiers - KeyModifiers::SHIFT).is_empty() {
-            self.help_shut = shut.still_unseen().then_some(shut);
+            self.help_shut = unseen.then_some(shut);
             return false;
         }
-        let wait = if shut.repeating { REPEAT } else { FIRST_REPEAT };
-        let held = shut.key.is_some_and(|(code, at)| code == k.code && at.elapsed() < wait);
-        if !held && !(shut.still_unseen() && box_key(k.code)) {
-            self.help_shut = shut.still_unseen().then_some(shut);
+        let wait = if shut.unseen.is_some() { REPEAT } else { HELD };
+        let held = shut
+            .key
+            .is_some_and(|(code, at)| code == k.code && now.duration_since(at) < wait);
+        if !held && !(unseen && box_key(k.code)) {
+            self.help_shut = unseen.then_some(shut);
             return false;
         }
-        shut.key = Some((k.code, Instant::now()));
-        shut.repeating = held;
+        shut.key = Some((k.code, now));
         self.help_shut = Some(shut);
         true
     }
 
     /// Whether the wheel was for a box that closed by itself.
     pub(crate) fn wheel_for_help(&self) -> bool {
-        self.help_shut.is_some_and(|s| s.still_unseen())
+        self.help_shut.is_some_and(|s| s.still_unseen((self.mono)()))
     }
 }
 

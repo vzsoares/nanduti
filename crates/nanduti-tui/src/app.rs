@@ -183,6 +183,8 @@ pub struct App {
     /// The system clipboard; replaced in tests.
     clip: field::ReadClipboard,
     copy: Box<dyn FnMut(&str)>,
+    /// The clock that times keys after the help box; replaced in tests.
+    pub(crate) mono: Box<dyn Fn() -> Instant>,
     /// The key that last sent a field, and when.
     sent: Option<(KeyEvent, Instant)>,
     /// The help box's furthest scroll and shown rows, as last drawn.
@@ -263,6 +265,7 @@ impl App {
                 .then(SharedRegisters::default),
             clip: Arc::new(clipboard::read),
             copy: Box::new(clipboard::copy),
+            mono: Box::new(Instant::now),
             sent: None,
             help_room: std::cell::Cell::new((0, 0)),
             help_shut: None,
@@ -445,7 +448,7 @@ impl App {
             if let Some(i) = self.rows.iter().position(|r| r.key() == format!("s:{id}")) {
                 self.sel = i;
                 if matches!(self.mode, Mode::Help { .. }) {
-                    self.help_shut = Some(help::Shut::by_itself());
+                    self.help_shut = Some(help::Shut::by_itself((self.mono)()));
                 }
                 self.mode = Mode::List;
                 if ev["enter"].as_bool().unwrap_or(false)
