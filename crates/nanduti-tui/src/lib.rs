@@ -4,6 +4,7 @@ mod app;
 mod attach;
 mod clipboard;
 mod editor;
+mod help;
 mod input;
 mod model;
 mod monitor;

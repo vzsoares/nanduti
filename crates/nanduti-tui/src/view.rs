@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use serde_json::Value;
 
 use crate::app::{App, Field, Mode, Purpose, now_ns};
+use crate::help;
 use crate::model::{self, Row, Session};
 
 pub const HELP: &[(&str, &str)] = &[
@@ -568,7 +569,7 @@ fn picker(f: &mut Frame, area: Rect, title: &str, lines: Vec<ListItem>, sel: usi
 }
 
 /// `text` in rows of at most `width` columns, cut anywhere.
-fn chunks(text: &str, width: usize) -> Vec<String> {
+pub fn chunks(text: &str, width: usize) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut used = 0;
     for c in text.chars() {
@@ -733,27 +734,7 @@ fn draw_mode(f: &mut Frame, app: &App, body: Rect, foot: Rect) {
             .collect();
             f.render_widget(Paragraph::new(lines), inner);
         }
-        Mode::Help { top } => {
-            let h = u16::try_from(HELP.len()).unwrap_or(30) + 2;
-            let title = if h > body.height {
-                "keys · j k scroll · esc closes"
-            } else {
-                "keys"
-            };
-            let inner = popup(f, body, 70, h, title);
-            app.help_rows.set(usize::from(inner.height));
-            let lines: Vec<Line> = HELP
-                .iter()
-                .skip(*top)
-                .map(|(k, v)| {
-                    Line::from(vec![
-                        Span::styled(format!(" {k:<16}"), Style::default().fg(Color::Blue)),
-                        Span::raw(*v),
-                    ])
-                })
-                .collect();
-            f.render_widget(Paragraph::new(lines), inner);
-        }
+        Mode::Help { top } => app.help_room.set(help::draw(f, *top)),
         Mode::Settings { rows, sel } => {
             let items: Vec<ListItem> = rows
                 .iter()
@@ -932,24 +913,6 @@ mod tests {
         assert!(
             HELP.iter().all(|(k, _)| k.chars().count() < 16),
             "a key runs into its text"
-        );
-    }
-
-    #[test]
-    fn help_scrolls_where_it_does_not_fit() {
-        let mut app = app();
-        press(&mut app, "?");
-        let last = HELP[HELP.len() - 1].1;
-        let shows = |app: &App| screen(app, 90, 20).iter().any(|r| r.contains(last));
-        assert!(!shows(&app));
-        for _ in 0..HELP.len() {
-            press(&mut app, "j");
-        }
-        assert!(shows(&app));
-        press(&mut app, "x");
-        assert!(
-            !screen(&app, 90, 20).iter().any(|r| r.contains("scroll")),
-            "any other key closes"
         );
     }
 

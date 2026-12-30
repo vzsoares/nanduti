@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 pub use field::{Field, attach_root, edit_dir};
 
 use crate::clipboard;
+use crate::help;
 use crate::model::{self, Filter, Row, Session, Snapshot};
 use crate::monitor::{self as mon, Monitor};
 use crate::textbox::SharedRegisters;
@@ -184,8 +185,9 @@ pub struct App {
     copy: Box<dyn FnMut(&str)>,
     /// The key that last sent a field, and when.
     sent: Option<(KeyEvent, Instant)>,
-    /// Rows the help popup showed last frame.
-    pub help_rows: std::cell::Cell<usize>,
+    /// The help box's furthest scroll and shown rows, as last drawn.
+    pub help_room: std::cell::Cell<(usize, usize)>,
+    pub(crate) help_shut: Option<help::Shut>,
 }
 
 const SPLIT_STEP: u16 = 50;
@@ -262,7 +264,8 @@ impl App {
             clip: Arc::new(clipboard::read),
             copy: Box::new(clipboard::copy),
             sent: None,
-            help_rows: std::cell::Cell::new(0),
+            help_room: std::cell::Cell::new((0, 0)),
+            help_shut: None,
         }
     }
 
@@ -441,6 +444,9 @@ impl App {
             self.rebuild();
             if let Some(i) = self.rows.iter().position(|r| r.key() == format!("s:{id}")) {
                 self.sel = i;
+                if matches!(self.mode, Mode::Help { .. }) {
+                    self.help_shut = Some(help::Shut::by_itself());
+                }
                 self.mode = Mode::List;
                 if ev["enter"].as_bool().unwrap_or(false)
                     && let Some(sess) = self.snap.session(&id).cloned()
@@ -474,6 +480,10 @@ impl App {
     /// A key in any mode; digits before j/k/arrows build a vim-style count.
     pub fn key(&mut self, k: KeyEvent) {
         if self.echoes_send(k) {
+            return;
+        }
+        if self.meant_for_help(k) {
+            self.count = 0;
             return;
         }
         let rows_mode = matches!(
@@ -527,26 +537,7 @@ impl App {
                 self.copy_key(k);
                 Mode::List
             }
-            Mode::Help { top } => {
-                let last = view::HELP.len().saturating_sub(self.help_rows.get());
-                let page = self.help_rows.get().max(1);
-                match k.code {
-                    _ if last == 0 => Mode::List,
-                    KeyCode::Down | KeyCode::Char('j') => Mode::Help {
-                        top: (top + 1).min(last),
-                    },
-                    KeyCode::Up | KeyCode::Char('k') => Mode::Help {
-                        top: top.saturating_sub(1),
-                    },
-                    KeyCode::PageDown | KeyCode::Char(' ') => Mode::Help {
-                        top: (top + page).min(last),
-                    },
-                    KeyCode::PageUp => Mode::Help {
-                        top: top.saturating_sub(page),
-                    },
-                    _ => Mode::List,
-                }
-            }
+            Mode::Help { top } => self.help_key(k, top),
             Mode::Settings { rows, sel } => {
                 self.settings_key(k, rows, sel);
                 return;
@@ -1230,6 +1221,14 @@ impl App {
     pub fn mouse_event(&mut self, m: MouseEvent, area: Rect) -> bool {
         if !matches!(self.mode, Mode::List) {
             self.end_drag();
+            match m.kind {
+                MouseEventKind::ScrollUp => self.help_wheel(false),
+                MouseEventKind::ScrollDown => self.help_wheel(true),
+                _ => return false,
+            }
+            return matches!(self.mode, Mode::Help { .. });
+        }
+        if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) && self.wheel_for_help() {
             return false;
         }
         match m.kind {

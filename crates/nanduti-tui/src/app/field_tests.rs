@@ -645,6 +645,18 @@ fn a_focus_request_leaves_an_open_field_alone() {
 }
 
 #[test]
+fn a_focus_closes_the_help_and_holds_its_keys() {
+    let mut r = rig();
+    r.press("?");
+    // The fake daemon has no sessions; refused, the refresh keeps the rig's.
+    r.refuse.lock().unwrap().push("tui.snapshot");
+    r.app.on_event(&json!({ "event": "focus", "id": "s0" }));
+    assert!(matches!(r.app.mode, Mode::List));
+    r.press("qjk \x1b?");
+    assert!(!r.app.quit && matches!(r.app.mode, Mode::List));
+}
+
+#[test]
 fn the_search_follows_undo_and_the_editor() {
     let mut r = rig();
     r.press("/one\x1b");
