@@ -53,12 +53,24 @@ Everything is under `NANDUTI_HOME`
 Agents run in the tmux server, not in the daemon. `nanduti restart` restarts the
 daemon and leaves live sessions running.
 
-To stop everything, stop the daemon and then the tmux server:
+To stop everything, stop the daemon and then the tmux server. Set `NH` to your
+home first. It is `$NANDUTI_HOME` if you set that, else the default below.
 
 ```sh
-kill "$(cat "$NANDUTI_HOME/daemon.lock")"
-tmux -L agentmgr kill-server   # ends every agent on this socket
+NH="${NANDUTI_HOME:-$HOME/Library/Application Support/nanduti}"   # macOS
+NH="${NANDUTI_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/nanduti}"   # Linux
 ```
 
-`daemon.lock` outlives its daemon. Check that the pid is still a `nanduti`
-process before you kill it.
+Run the one line for your system. `daemon.lock` outlives its daemon, so check
+that the pid in it is still a `nanduti` process:
+
+```sh
+ps -o comm= -p "$(cat "$NH/daemon.lock")"   # must print a nanduti path
+```
+
+Only then stop both:
+
+```sh
+kill "$(cat "$NH/daemon.lock")"
+tmux -L "${NANDUTI_TMUX_SOCKET:-agentmgr}" kill-server   # ends every agent
+```

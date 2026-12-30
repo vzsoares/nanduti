@@ -229,7 +229,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd(
                 "user-terminal",
                 "user-terminal [--json]",
-                "succeed only when called from the cockpit, a built-in startup terminal",
+                "succeed only when called from the configured cockpit startup terminal",
             ),
             cmd("settings", "settings <list|get|set>", "settings"),
             cmd(

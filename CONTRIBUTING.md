@@ -43,6 +43,9 @@ export NANDUTI_TMUX_SOCKET=nanduti-dev
 cargo run
 ```
 
+The daemon and the tmux server keep running after you quit. From the same shell,
+stop them as [Architecture](docs/architecture.md#lifetime) shows.
+
 ## Pull requests
 
 - One change per pull request.

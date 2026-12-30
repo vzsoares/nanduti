@@ -13,7 +13,7 @@ differs. Later agent-manager releases were not compared.
 ## Command line
 
 - `sessions` lists sessions that are not archived; `--all` adds archived ones.
-- Two live sessions cannot share a name.
+- `spawn` refuses a name that a live session in the same group already has.
 - `--json` output has sorted keys.
 - An unknown command is an error. It does not open the TUI.
 

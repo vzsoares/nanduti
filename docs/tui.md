@@ -18,6 +18,8 @@ and sessions. The right side shows the screen of the selected session. Press
 | `▸` `▹` | a terminal, running or not |
 | `zzz` | asleep, see [sleeping sessions](configuration.md#sleeping-sessions) |
 | `✉2` | two messages wait to be typed in |
+| `PERM!` | a Codex session waits for permission; replaces the mark |
+| `⏏archive` `⏏kill` | will be archived or killed after this turn; `c` cancels |
 
 ## Keys
 
@@ -30,7 +32,7 @@ and sessions. The right side shows the screen of the selected session. Press
 | `n` | new session: a name, then the prompt and options in your editor |
 | `T` | new terminal |
 | `g` / `G` | new group / set a group's default agent CLI |
-| `f` | fork the conversation |
+| `f` | fork the conversation (Claude Code and pi) |
 | `space` | quick prompt to the selected session |
 | `ctrl+r` | review the diff in nvim; comments go to the agent |
 | `y` | copy menu |
@@ -38,7 +40,7 @@ and sessions. The right side shows the screen of the selected session. Press
 | `r` / `m` | rename / move to a group |
 | `o` | open `$EDITOR` in the session's directory |
 | `R` | restart with a fresh conversation |
-| `S` | switch CLI, account profile, model or approval mode |
+| `S` | switch CLI, environment profile, model or approval mode |
 | `x` / `X` | kill / kill all in the group |
 | `v` / `V` | revive / revive all in the group |
 | `a` / `d` | archive / delete |
@@ -57,7 +59,8 @@ and sessions. The right side shows the screen of the selected session. Press
 ## Review
 
 `ctrl+r` shows the session's changes in nvim. It uses diffview.nvim when that
-plugin is installed, else `git difftool -t nvimdiff`. It opens in a tmux popup.
+plugin is installed, else `git difftool -t nvimdiff`. It opens in a tmux popup,
+or in place of the TUI outside tmux.
 Write notes as `file:line: comment` lines, then save and quit. The notes are
 sent to the session's agent.
 

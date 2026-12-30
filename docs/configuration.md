@@ -71,6 +71,17 @@ separated by commas. It covers the groups under them too.
 - Codex sessions never sleep. Codex (seen with 0.179.0) runs its work in an app
   server shared between sessions, so nanduti cannot tell whose is running.
 
+## Environment profiles
+
+A profile is a named set of environment variables, for example one per account.
+
+```sh
+nanduti env set work KEY=value
+nanduti env list        # names, without values
+```
+
+Use it with `spawn --env work` or `switch --env work`.
+
 ## Switching a session
 
 ```sh
@@ -81,7 +92,7 @@ Changing only the environment profile resumes the same provider conversation.
 Changing the CLI starts a fresh conversation, with the stored task and latest
 request as handoff context. Pass `--prompt "<handoff>"` to write your own.
 `nanduti options --json` lists the available CLIs, effort settings and profile
-names, without printing profile values. The TUI's `S` editor shows the same
+names, without printing their values. The TUI's `S` editor shows the same
 options.
 
 ## Import and export

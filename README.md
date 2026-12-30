@@ -41,7 +41,9 @@ cd ~/code/shop
 nanduti
 ```
 
-Press `n`, type a name for the session and press enter. Your editor opens. Write
+Press `n`, type a name for the session and press enter. It starts in the
+group's directory if it has one, else the selected session's, else the current
+folder. Your editor opens. Write
 the first prompt at the top; the `#!` lines below it set the tool, group and
 model. Save and quit, and the agent starts. Press `enter` to attach to it,
 `ctrl+q` to come back, `?` for all keys and `q` to quit. Agents keep running
@@ -68,7 +70,8 @@ If agent-manager is running, nanduti refuses to start. See
 ## What it does
 
 - Groups sessions, and shows each one's status and screen.
-- Forks a conversation, or gives a session its own git worktree.
+- Forks a conversation (Claude Code and pi), or gives a session its own git
+  worktree.
 - Lets agents start other sessions and send them messages, through MCP tools
   (Claude Code) or the `nanduti` command (any CLI).
 - Stops idle Claude sessions to free memory, if you turn that on.

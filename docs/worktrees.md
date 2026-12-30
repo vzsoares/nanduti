@@ -11,6 +11,13 @@ nanduti spawn --name fix-login --worktree --directory ~/code/acme/shop \
 The setting `worktree_default` makes this the default. `worktree_fetch` (on by
 default) fetches before the worktree is cut.
 
+## Where it goes, and when it is removed
+
+The worktree is in `<repo>-worktrees/<name>`, beside the repository, on a new
+branch `am/<name>`. Deleting the session removes it only when it is clean: `git
+status` shows nothing, and its commits are merged into the base branch or pushed.
+Else it is kept, and the delete result says so.
+
 ## What a new worktree gets
 
 You configure this per repository, keyed by the main checkout's path (`~` is

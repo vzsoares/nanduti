@@ -33,7 +33,7 @@ hooks until you relaunch them (step 4). Until then:
 
 ## Prepare
 
-[Install nanduti](../README.md#install). Then set these in the shell that runs
+[Install nanduti](../README.md#install). You also need `sqlite3`. Then set these in the shell that runs
 the steps. The paths are for macOS; on Linux use `~/.config` (or
 `$XDG_CONFIG_HOME`) in place of `~/Library/Application Support`.
 
@@ -66,8 +66,18 @@ Check: `cat "$SNAP/last-message"` prints a number, and `tmux-before` has an
 Ask your agents to finish their turn first. Then quit the TUI. From here until
 step 3 is done, nothing delivers messages, so keep it short.
 
-Check: no agent-manager TUI process is left. The `agent-manager mcp` processes
-of running sessions stay; that is expected.
+Check: the TUI's heartbeat stops. This prints the seconds since the last beat;
+it must climb past 15:
+
+```sh
+sqlite3 -readonly "$AM/state.db" "SELECT \
+  (strftime('%s','now') - value / 1000000000) \
+  FROM settings WHERE key = 'poller_heartbeat'"
+```
+
+If `sqlite3` cannot open the database, run it again: agent-manager checkpoints
+it as it exits. The `agent-manager mcp` processes of running sessions stay; that
+is expected.
 
 ### 3. Import
 
@@ -79,6 +89,9 @@ It reads a copy of agent-manager's `state.db`, watches its `hooks` directory,
 and starts the daemon on `-L agentmgr`. `NANDUTI_CUTOVER=1` is needed because
 the `agent-manager mcp` processes still run. You need it again for any command
 that starts the daemon while they do.
+
+If agent-manager's files are elsewhere, name them:
+`nanduti import-state <state.db> --hooks-dir <dir>`.
 
 Check: it prints a count per table. `nanduti sessions` lists your running
 sessions with their real status. `tmux -L agentmgr ls` shows `_nanduti_ctl`
@@ -161,8 +174,8 @@ tmux -L agentmgr kill-session -t _nanduti_ctl
 `_nanduti_ctl` is the daemon's control session. Do not kill the tmux server
 itself: your sessions live there.
 
-Start the agent-manager TUI again. Check: `command -v agent-manager` is the
-real one, and `nanduti sessions` now refuses `-L agentmgr`.
+Start the agent-manager TUI again. Check: the heartbeat from step 2 is under 15 s
+again, `command -v agent-manager` is the real one, and `nanduti sessions` now refuses `-L agentmgr`.
 
 Sessions you relaunched in step 4 run nanduti's MCP server and hooks. Relaunch
 each under agent-manager, at rest, with the same `kill` and `revive`. It resumes

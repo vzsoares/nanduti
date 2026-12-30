@@ -21,5 +21,5 @@ install-alias:
 bench:
     NANDUTI_BENCH=1 cargo test -p nanduti --test live -- --nocapture sessions_json_stays_fast a_status_flip
 
-# Checks and the wall-clock benchmark, before landing a worker branch.
+# Checks and the wall-clock benchmark, before merging.
 merge-gate: check bench
