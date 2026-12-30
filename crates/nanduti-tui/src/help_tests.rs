@@ -355,6 +355,33 @@ fn the_wheel_of_a_box_that_closed_by_itself_does_not_move_the_list() {
 }
 
 #[test]
+fn a_coasting_wheel_after_a_key_close_does_not_move_the_list() {
+    let (mut app, wait) = open_timed();
+    press(&mut app, KeyCode::Esc);
+    let at = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    for _ in 0..40 {
+        wait(50);
+        app.mouse_event(at, Rect::new(0, 0, 60, 20));
+    }
+    assert_eq!(app.sel, 40);
+    wait(200);
+    app.mouse_event(at, Rect::new(0, 0, 60, 20));
+    assert_eq!(app.sel, 41);
+}
+
+#[test]
+fn a_modified_key_is_not_taken_for_the_box() {
+    let (mut app, _wait) = closed_by_itself();
+    app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+    assert_eq!(app.sel, 41);
+}
+
+#[test]
 fn a_small_window_still_shows_a_usable_box() {
     for (w, h) in (1..24).flat_map(|w| (1..14).map(move |h| (w, h))) {
         let app = open();

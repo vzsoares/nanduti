@@ -23,7 +23,8 @@ pub const UNSEEN: Duration = Duration::from_secs(1);
 /// The longest gap between presses of the key that closed the box while it counts as
 /// held: more than any keyboard's initial delay.
 const HELD: Duration = Duration::from_millis(700);
-/// The same for a key held through a close by itself, once `UNSEEN` is over.
+/// The same for a key held through a close by itself, once `UNSEEN` is over, and
+/// between the wheel events of a coasting trackpad.
 const REPEAT: Duration = Duration::from_millis(200);
 const WHEEL: isize = 3;
 
@@ -34,6 +35,8 @@ pub struct Shut {
     unseen: Option<Instant>,
     /// The last press taken for the box, and when.
     key: Option<(KeyCode, Instant)>,
+    /// A key close, or the last wheel event taken since.
+    wheel: Option<Instant>,
 }
 
 impl Shut {
@@ -41,6 +44,7 @@ impl Shut {
         Shut {
             unseen: Some(now),
             key: None,
+            wheel: None,
         }
     }
 
@@ -48,6 +52,7 @@ impl Shut {
         Shut {
             unseen: None,
             key: Some((code, now)),
+            wheel: Some(now),
         }
     }
 
@@ -243,9 +248,18 @@ impl App {
         true
     }
 
-    /// Whether the wheel was for a box that closed by itself.
-    pub(crate) fn wheel_for_help(&self) -> bool {
-        self.help_shut.is_some_and(|s| s.still_unseen((self.mono)()))
+    /// Whether the wheel was for a box that has gone: one that closed by itself,
+    /// or a trackpad still coasting after a key closed it.
+    pub(crate) fn wheel_for_help(&mut self) -> bool {
+        let now = (self.mono)();
+        let Some(shut) = self.help_shut.as_mut() else {
+            return false;
+        };
+        let coasting = shut.wheel.is_some_and(|at| now.duration_since(at) < REPEAT);
+        if coasting {
+            shut.wheel = Some(now);
+        }
+        coasting || shut.still_unseen(now)
     }
 }
 

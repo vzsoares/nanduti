@@ -485,7 +485,10 @@ impl App {
         if self.echoes_send(k) {
             return;
         }
-        if self.meant_for_help(k) {
+        // A field or prompt opened since the box went takes every key.
+        if !matches!(self.mode, Mode::List) {
+            self.help_shut = None;
+        } else if self.meant_for_help(k) {
             self.count = 0;
             return;
         }

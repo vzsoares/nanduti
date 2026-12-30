@@ -657,6 +657,30 @@ fn a_focus_closes_the_help_and_holds_its_keys() {
 }
 
 #[test]
+fn a_field_or_prompt_opened_after_a_focus_closed_the_help_gets_its_keys() {
+    let mut r = rig();
+    // A clock that stands still: every key is inside the first second.
+    let now = Instant::now();
+    r.app.mono = Box::new(move || now);
+    r.refuse.lock().unwrap().push("tui.snapshot");
+    let focus = |r: &mut Rig| {
+        r.press("?");
+        r.app.on_event(&json!({ "event": "focus", "id": "s0" }));
+    };
+    focus(&mut r);
+    r.press("/quick");
+    assert_eq!(r.text(), "quick");
+    r.press("\n");
+    for cancel in ["\x1b", "q"] {
+        focus(&mut r);
+        r.press("x");
+        assert!(matches!(r.app.mode, Mode::Confirm { .. }));
+        r.press(cancel);
+        assert!(matches!(r.app.mode, Mode::List), "{cancel:?}");
+    }
+}
+
+#[test]
 fn the_search_follows_undo_and_the_editor() {
     let mut r = rig();
     r.press("/one\x1b");
