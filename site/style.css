@@ -1,0 +1,122 @@
+/* The page is ink on paper. Colour appears only where it means a status. */
+:root {
+  color-scheme: light dark;
+  --paper: #fff; --ink: #16171a; --soft: #55585f; --line: #d3d5d9; --code: #f2f3f4;
+  --work: #8a5a00; --need: #b3261e; --done: #1a6b2e;
+  --serif: Charter, "Bitstream Charter", "Sitka Text", Cambria, "Noto Serif", serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --edge: 1.25rem;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #131416; --ink: #e9eaec; --soft: #a3a7ae; --line: #383b41; --code: #1e2023;
+    --work: #e0a030; --need: #ff7b72; --done: #4cc265;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; text-size-adjust: 100%; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; padding: 0 var(--edge) 3rem;
+  background: var(--paper); color: var(--ink); font: 1.0625rem/1.55 var(--serif);
+}
+h1, h2, h3, p, dl, dd, ol, ul, figure, pre { margin: 0; padding: 0; }
+p { max-width: 38em; }
+p + p, p + pre, pre + p, p + table, table + p { margin-top: 1rem; }
+a { color: inherit; text-decoration: underline 1px; text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: 3px; }
+a:active { color: var(--soft); }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.skip { position: absolute; left: var(--edge); top: -5rem; z-index: 1; padding: .7rem 1rem; background: var(--ink); color: var(--paper); }
+.skip:focus { top: .5rem; }
+
+/* Header: the web and the name */
+header { position: relative; overflow: hidden; margin: 0 calc(-1 * var(--edge)); padding: 1.5rem var(--edge) .5rem; }
+.web { position: absolute; top: -5.75rem; right: -5.75rem; width: 14rem; height: 14rem; fill: none; stroke: var(--ink); stroke-linejoin: round; stroke-linecap: round; }
+.thread { stroke-width: .35; }
+.weave { stroke-width: .6; }
+.knot { stroke-width: 4; }
+.web .work { fill: var(--work); stroke: var(--work); }
+.web .need { fill: var(--need); stroke: var(--need); }
+.web .done { stroke: var(--done); stroke-width: 3; }
+.web .live { stroke-width: 1.4; }
+.brand { font-size: 2rem; font-weight: 700; line-height: 1; letter-spacing: -.02em; }
+nav { display: flex; flex-wrap: wrap; gap: 0 1.5rem; margin-top: 3.25rem; }
+nav a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+nav .near { display: none; }
+
+/* Sections hang from a thick rule */
+.intro, section { border-top: 4px solid var(--ink); padding-top: 1.25rem; }
+section + section, figure + section { margin-top: 3.5rem; }
+h1 { font-size: clamp(2.25rem, 1.35rem + 3.6vw, 4rem); line-height: 1.03; letter-spacing: -.025em; text-wrap: balance; }
+h2 { margin-bottom: 1.25rem; text-wrap: balance; font-size: 1.75rem; line-height: 1.15; letter-spacing: -.015em; }
+h3, dt { font-size: 1.0625rem; font-weight: 700; line-height: 1.55; }
+.lead { margin-top: 1.25rem; font-size: 1.1875rem; line-height: 1.5; }
+
+code, kbd { font-family: var(--mono); font-size: .86em; }
+kbd { padding: .1em .4em; border: 1px solid var(--soft); border-radius: 3px; white-space: nowrap; }
+pre { padding: .8rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--code); line-height: 1.6; }
+.install { margin-top: 1.75rem; padding: 1rem .7rem; background: var(--ink); color: var(--paper); white-space: normal; }
+.install code { font-size: .875rem; user-select: all; -webkit-user-select: all; }
+pre span { white-space: nowrap; }
+@media (max-width: 22rem) { pre span { white-space: normal; } }
+.note { margin-top: .75rem; color: var(--soft); font-size: 1rem; }
+
+/* The capture: a phone gets the list at a readable size, cut from the same file */
+figure { margin-top: 2.5rem; }
+.shot { display: block; overflow: hidden; aspect-ratio: 820 / 424; background: #0d1117; box-shadow: 0 0 0 1px var(--line); }
+.shot img { display: block; width: 220.5%; max-width: none; height: auto; }
+figcaption { margin-top: .75rem; color: var(--soft); font-size: 1rem; }
+.marks { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin-bottom: .25rem; list-style: none; color: var(--ink); }
+.marks span { font-family: var(--mono); }
+.marks .work { color: var(--work); }
+.marks .need { color: var(--need); }
+.marks .done { color: var(--done); }
+.full { display: table; color: var(--ink); }
+.tap { padding: .6rem 0; }
+main .tap:not(.full) { display: inline-block; }
+
+/* Named rows, one hairline between them */
+.rows { list-style: none; counter-reset: step; }
+.rows > * { padding: 1rem 0; border-top: 1px solid var(--line); }
+.rows > :first-child { padding-top: 0; border-top: 0; }
+.rows > li { counter-increment: step; }
+.rows h3::before { content: counter(step) ". "; }
+.rows h3 + div { margin-top: .25rem; }
+.after { margin-top: .5rem; }
+#bugs h2 { margin-bottom: .5rem; }
+#bugs p + p { margin-top: .75rem; }
+
+table { width: 100%; max-width: 38em; border-collapse: collapse; }
+caption { padding-bottom: .5rem; color: var(--soft); font-size: 1rem; text-align: left; }
+th, td { padding: .6rem 0; border-top: 1px solid var(--line); text-align: left; vertical-align: baseline; }
+td { text-align: right; font-variant-numeric: tabular-nums lining-nums; white-space: nowrap; }
+tr:last-child > * { border-bottom: 1px solid var(--line); }
+
+footer { margin-top: 3.5rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--soft); font-size: 1rem; }
+
+@media (min-width: 40rem) {
+  .shot { aspect-ratio: 1808 / 892; }
+  .shot img { width: 100%; }
+  .rows > * { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 0 2rem; }
+  .rows h3 + div { margin-top: 0; }
+}
+@media (min-width: 64rem) {
+  body { display: grid; grid-template-columns: 15rem minmax(0, 54rem); justify-content: center; gap: 0 4.5rem; padding-top: 3rem; font-size: 1.125rem; }
+  header { grid-row: 1 / span 2; align-self: start; overflow: visible; margin: 0; padding: 0; }
+  main, footer { grid-column: 2; }
+  .web { position: static; display: block; width: 15rem; height: 15rem; }
+  .brand { margin-top: 1.5rem; padding-bottom: 1rem; border-bottom: 4px solid var(--ink); font-size: 2.75rem; }
+  nav { flex-direction: column; margin-top: .5rem; }
+  nav .near { display: inline-flex; }
+  nav a { align-self: flex-start; }
+  .lead { font-size: 1.375rem; line-height: 1.45; }
+  .install { padding: 1.1rem 1.25rem; }
+  h3, dt { font-size: 1.125rem; }
+  h2 { font-size: 2rem; }
+}
+@media (min-width: 75rem) { .install code { font-size: .9375rem; } }
+@media (min-width: 64rem) and (min-height: 38rem) {
+  header { position: sticky; top: 3rem; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+@media (forced-colors: active) { .install { border: 1px solid; } }

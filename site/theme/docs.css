@@ -1,0 +1,74 @@
+/* Same ink, paper and type as ../style.css. "navy" is the book's dark theme. */
+:root {
+  --content-max-width: 74rem;
+  --mono-font: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --code-font-size: .86em;
+}
+html.light, html.navy {
+  --bg: #fff; --fg: #16171a; --soft: #55585f; --line: #d3d5d9; --code: #f2f3f4; --color-scheme: light;
+}
+html.navy {
+  --bg: #131416; --fg: #e9eaec; --soft: #a3a7ae; --line: #383b41; --code: #1e2023; --color-scheme: dark;
+}
+@media (prefers-color-scheme: dark) {
+  html.light:not(.js) {
+    --bg: #131416; --fg: #e9eaec; --soft: #a3a7ae; --line: #383b41; --code: #1e2023; --color-scheme: dark;
+  }
+}
+html.light, html.navy {
+  --links: var(--fg); --inline-code-color: var(--fg);
+  --sidebar-bg: var(--bg); --sidebar-fg: var(--fg); --sidebar-active: var(--fg);
+  --sidebar-non-existant: var(--soft); --sidebar-spacer: var(--line); --sidebar-header-border-color: var(--fg);
+  --icons: var(--soft); --icons-hover: var(--fg); --scrollbar: var(--soft);
+  --theme-popup-bg: var(--bg); --theme-popup-border: var(--soft); --theme-hover: var(--code);
+  --quote-bg: var(--code); --quote-border: var(--line);
+  --table-border-color: var(--line); --table-header-bg: transparent; --table-alternate-bg: transparent;
+  --searchbar-border-color: var(--soft); --searchbar-bg: var(--bg); --searchbar-fg: var(--fg);
+  --searchbar-shadow-color: transparent; --searchresults-header-fg: var(--soft);
+  --searchresults-border-color: var(--line); --searchresults-li-bg: var(--code);
+}
+html { font-family: Charter, "Bitstream Charter", "Sitka Text", Cambria, "Noto Serif", serif; }
+body { font-size: 1.7rem; }
+/* The other built-in themes do not match the site. */
+#mdbook-theme-rust, #mdbook-theme-coal, #mdbook-theme-ayu { display: none; }
+
+/* The book pulls .page up by the bar's height; pull only the bar's placeholder. */
+.page { margin-block-start: 0; }
+#mdbook-menu-bar-hover-placeholder { margin-block-start: calc(0px - var(--menu-bar-height)); }
+.site-home { margin: 0; padding: .4rem .7rem 0; }
+.site-home a { display: inline-flex; align-items: center; min-height: 4.4rem; color: var(--fg); text-underline-offset: .2em; }
+.site-home a:hover { text-decoration-thickness: 3px; }
+.menu-title { color: var(--fg); font-weight: 700; letter-spacing: -.01em; }
+
+.content main { padding-top: 1rem; }
+.content p, .content ul, .content ol { line-height: 1.55; }
+.content main a:not(.header) { text-decoration: underline 1px; text-underline-offset: .2em; }
+.content main a:not(.header):hover { text-decoration-thickness: 3px; }
+.content h1, .content h2, .content h3 { line-height: 1.12; letter-spacing: -.015em; }
+.content main > h1 { margin: 1rem 0 2.4rem; font-size: clamp(3.4rem, 2.4rem + 2.4vw, 4.8rem); letter-spacing: -.025em; }
+.content h2 { margin-block-start: 5rem; padding-top: 1.6rem; border-top: 4px solid var(--fg); font-size: 2.6rem; }
+.content h3 { margin-block-start: 3.2rem; font-size: 2rem; }
+
+.content pre > code { padding: 1.2rem 1.6rem; line-height: 1.6; }
+.hljs, .content pre > code { background: var(--code); color: var(--fg); }
+.hljs span { color: inherit; }
+.hljs .hljs-comment { color: var(--soft); }
+.content :not(pre) > code { padding: .1em .3em; background: var(--code); color: var(--fg); }
+.content kbd { font-family: var(--mono-font); }
+
+.content table { margin: 0; font-size: 1.6rem; font-variant-numeric: tabular-nums lining-nums; }
+.content table th, .content table td { padding: .9rem 2rem .9rem 0; border: 0; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
+.content table thead:not(:has(th:not(:empty))) { display: none; }
+.content table thead tr { border: 0; border-bottom: 2px solid var(--fg); }
+
+.sidebar { border-inline-end: 1px solid var(--line); }
+.chapter li a, .chapter li.chapter-item { line-height: 1.5; }
+.chapter li a.active { font-weight: 700; }
+.chapter a.current-header { text-decoration: underline 1px; text-underline-offset: .25em; }
+.on-this-page { border-inline-start: 1px solid var(--soft); }
+.chapter li.part-title { color: var(--soft); font-weight: 400; }
+
+@media (max-width: 40em) {
+  .content pre > code.language-sh { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+:focus-visible { outline: 3px solid var(--links); outline-offset: 2px; }

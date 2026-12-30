@@ -10,6 +10,11 @@ fmt:
 build:
     cargo build --release
 
+# The website into target/site, links checked. Needs mdBook (version in pages.yml).
+site:
+    python3 site/build.py
+    python3 site/check_links.py
+
 install:
     cargo install --path crates/nanduti-cli --locked
 

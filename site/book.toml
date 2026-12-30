@@ -1,0 +1,15 @@
+[book]
+title = "nanduti docs"
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/vzsoares/nanduti"
+site-url = "/nanduti/docs/"
+additional-css = ["theme/docs.css"]
+no-section-label = true
+
+[output.html.print]
+enable = false

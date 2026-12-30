@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<style>path{fill:none;stroke:#16171a;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}circle{fill:#16171a}@media(prefers-color-scheme:dark){path{stroke:#e9eaec}circle{fill:#e9eaec}}</style>
+<path d="M16 16V2M16 16V30M16 16H2M16 16H30M16 16L6.1 6.1M16 16L25.9 25.9M16 16L6.1 25.9M16 16L25.9 6.1"/>
+<path d="M16 7Q19 10.500 22.400 9.600Q21.500 13 25 16Q21.500 19 22.400 22.400Q19 21.500 16 25Q13 21.500 9.600 22.400Q10.500 19 7 16Q10.500 13 9.600 9.600Q13 10.500 16 7Z"/>
+<circle cx="16" cy="16" r="3.500"/>
+</svg>

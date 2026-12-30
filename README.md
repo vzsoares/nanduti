@@ -5,6 +5,8 @@ One list shows which are working, which wait for your answer and which are done.
 It runs Claude Code, Codex, pi, OpenCode and agy (Antigravity), on macOS and
 Linux.
 
+[Website](https://vzsoares.github.io/nanduti/) · [Documentation](#documentation)
+
 ![The nanduti session list on the left, with groups and status marks, and the screen of the selected agent on the right](docs/images/tui.png)
 
 *A real capture of the interface, with stand-in agents and made-up projects.*
