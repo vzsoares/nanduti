@@ -41,7 +41,7 @@
     <p class="lead">For when you run several at once. Each agent runs in its own tmux session, and one list shows which are working, which wait for your answer and which are done.</p>
     <div id="install">
       <pre class="install"><code>cargo install <span>--git</span> <span>https://github.com/vzsoares/nanduti</span> <span>--locked</span> nanduti</code></pre>
-      <p class="note">macOS and Linux. Runs Claude Code, Codex, pi, OpenCode and agy (Antigravity). You need Rust 1.88 or newer, <code>tmux</code>, <code>git</code> and at least one of those agents, signed in. Reviewing a diff needs <code>nvim</code>.</p>
+      <p class="note">macOS and Linux. Runs Claude Code, Codex, pi, OpenCode and agy (Antigravity). You need Rust 1.88 or newer, <code>tmux</code>, <code>git</code> and at least one of those agents, signed in. Reviewing a diff needs <code>nvim</code>. After installing, run <a href="#first-session">one more command</a>.</p>
     </div>
   </section>
 
@@ -74,7 +74,7 @@
     <ol class="rows">
       <li><h3>Install it</h3>
         <div><pre><code>cargo install <span>--git</span> <span>https://github.com/vzsoares/nanduti</span> <span>--locked</span> nanduti</code></pre>
-        <p>nanduti is a rewrite of a tool called agent-manager, and agents still call it by that name. If you do not have agent-manager installed, add the name:</p>
+        <p>Then run one more command. Agents are asked to call nanduti <code>agent-manager</code>, the name of the program it is a rewrite of. Unless you already have agent-manager installed, you need this:</p>
         <pre><code>ln -s nanduti ~/.cargo/bin/agent-manager</code></pre></div>
       </li>
       <li><h3>Open it in your project</h3>
