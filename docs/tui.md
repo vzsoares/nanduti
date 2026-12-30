@@ -64,6 +64,14 @@ or in place of the TUI outside tmux.
 Write notes as `file:line: comment` lines, then save and quit. The notes are
 sent to the session's agent.
 
+## When the editor fails
+
+`n` and `S` open your editor. If it exits with an error (`:cq`) or does not
+open, no session starts and nothing is switched. A prompt you had saved is kept,
+and the status line names it, such as `edit/kept-prompt-<n>.md`. That path is
+inside the nanduti home, `NANDUTI_HOME` or its
+[default](configuration.md#environment-variables).
+
 ## Text fields
 
 The quick prompt (`space`), the search, a new session's name, fork, rename,
