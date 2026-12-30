@@ -3,7 +3,7 @@
 mod field;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1460,9 +1460,11 @@ impl App {
         };
         match (dropped, ran) {
             (Some((what, file)), ran @ (Ok(false) | Err(_))) => {
-                let _ = std::fs::remove_file(file);
                 let why = ran.err().unwrap_or_else(|| "the editor ended with an error".into());
-                self.say(format!("{what} cancelled: {why}"));
+                match self.keep_prompt(file) {
+                    Some(kept) => self.say(format!("{what} cancelled: {why}; your prompt is in {}", kept.display())),
+                    None => self.say(format!("{what} cancelled: {why}")),
+                }
             }
             (_, ran) => {
                 if let Err(e) = ran {
@@ -1471,6 +1473,20 @@ impl App {
                 self.after(after);
             }
         }
+    }
+
+    /// Removes a cancelled editor file, unless a prompt was saved in it: that
+    /// is moved aside, and where it is now is returned.
+    fn keep_prompt(&self, file: &Path) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if model::parse_prompt_file(&text).prompt.is_empty() {
+            let _ = std::fs::remove_file(file);
+            return None;
+        }
+        let dir = edit_dir(&self.paths);
+        let kept = dir.join(format!("kept-prompt-{}.md", now_ns()));
+        let moved = std::fs::create_dir_all(&dir).and_then(|()| std::fs::rename(file, &kept));
+        Some(if moved.is_ok() { kept } else { file.to_path_buf() })
     }
 
     /// Runs what follows an external command once the terminal is back.

@@ -29,7 +29,7 @@ use rustix::termios::{self, OptionalActions, QueueSelector};
 use serde_json::{Value, json};
 use signal_hook::consts::{SIGINT, SIGQUIT};
 
-use app::{App, External, attach_root, edit_dir};
+use app::{After, App, External, attach_root, edit_dir, sh_quote};
 
 /// Forwards daemon events, reconnecting when the daemon restarts.
 fn subscribe(paths: Paths, tx: Sender<Value>) {
@@ -71,22 +71,37 @@ fn external(ext: &External, paths: &Paths) -> Result<bool, String> {
                 return Err(format!("tmux could not attach to {target}"));
             }
         }
-        External::Script { script, dir, .. } => {
+        External::Script { script, dir, after } => {
             let dir = if dir.is_dir() {
                 dir.clone()
             } else {
                 std::env::temp_dir()
             };
+            // A popup that never opens exits 0, so the script leaves a mark.
+            let mark = (inside_tmux() && matches!(after, After::Spawn { .. } | After::Switch { .. }))
+                .then(|| paths.home.join(format!("popup-{}.ran", std::process::id())));
+            let script = match &mark {
+                Some(m) => {
+                    let _ = std::fs::remove_file(m);
+                    format!(": >{}\n{script}", sh_quote(&m.to_string_lossy()))
+                }
+                None => script.clone(),
+            };
             let st = if inside_tmux() {
                 Command::new("tmux")
                     .args(["display-popup", "-E", "-w", "90%", "-h", "90%", "-d"])
                     .arg(&dir)
-                    .args(["sh", "-c", script])
+                    .args(["sh", "-c", &script])
                     .status()
             } else {
-                Command::new("sh").args(["-c", script]).current_dir(&dir).status()
+                Command::new("sh").args(["-c", &script]).current_dir(&dir).status()
             };
-            return st.map(|st| st.success()).map_err(|e| format!("run the editor: {e}"));
+            let ran = mark.is_none_or(|m| std::fs::remove_file(m).is_ok());
+            let st = st.map_err(|e| format!("run the editor: {e}"))?;
+            if st.success() && !ran {
+                return Err("the editor popup did not open".into());
+            }
+            return Ok(st.success());
         }
         External::Edit { .. } => {}
     }

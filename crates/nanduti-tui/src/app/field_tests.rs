@@ -731,3 +731,33 @@ fn without_vim_the_fields_are_plain() {
     r.press("k x\x1b");
     assert!(r.field().is_none(), "one esc leaves");
 }
+
+#[test]
+fn a_cancelled_new_session_keeps_a_saved_prompt() {
+    let mut r = rig();
+    let file = r.dir.join("prompt.md");
+    fs::write(&file, "the work\n#! tool: claude\n").unwrap();
+    let after = After::Spawn {
+        name: "n".into(),
+        group: String::new(),
+        directory: String::new(),
+        file: file.clone(),
+        tool: String::new(),
+        yolo: false,
+        args: String::new(),
+        env: String::new(),
+    };
+    r.app.finished(after, Ok(false));
+    assert!(!file.exists());
+    let kept: Vec<_> = fs::read_dir(edit_dir(&r.app.paths)).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].file_name().to_string_lossy().starts_with("kept-"));
+    assert!(fs::read_to_string(kept[0].path()).unwrap().starts_with("the work"));
+    assert!(
+        !r.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| format!("{c:?}").contains("spawn"))
+    );
+}

@@ -354,6 +354,11 @@ impl Env {
 
     /// `before` is shell text the pane runs ahead of the TUI.
     fn start_tui_with(&self, before: &str, editor: &str) {
+        self.start_tui_in(before, editor, "");
+    }
+
+    /// `keep` is further `env` words, taken from the pane's shell.
+    fn start_tui_in(&self, before: &str, editor: &str, keep: &str) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let path = format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap_or_default());
         let vars = [
@@ -369,7 +374,7 @@ impl Env {
             ("FAKE_NVIM_REVIEW", "src.txt:2: use three".into()),
             ("FAKE_CLAUDE_LOG", self.log().display().to_string()),
         ];
-        let mut cmd = format!("{before}env -i");
+        let mut cmd = format!("{before}env -i{keep}");
         for (k, v) in &vars {
             cmd.push_str(&format!(" {k}='{v}'"));
         }
@@ -4633,6 +4638,42 @@ fn tui_switches_nothing_when_the_editor_fails() {
     assert!(e.until(Duration::from_secs(5), || launches() == 1));
     after_a_failed_editor(&e, &[&["S"]], "switch cancelled");
     assert_eq!(launches(), 1);
+}
+
+#[test]
+fn tui_starts_no_session_when_the_editor_popup_does_not_open() {
+    let e = Env::new();
+    e.spawn("beta", "");
+    e.start_tui_in("", "false", " TMUX=\"$TMUX\" TMUX_PANE=\"$TMUX_PANE\"");
+    let screen = || String::from_utf8_lossy(&e.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout).into_owned();
+    let shows = |what: &str| {
+        assert!(
+            e.until(Duration::from_secs(5), || screen().contains(what)),
+            "no {what:?} on screen\n{}",
+            screen()
+        );
+    };
+    shows("beta");
+    // tmux draws no popup on a control-mode client, and reports success.
+    let mut client = e
+        .base("tmux")
+        .args(["-L", "ntest", "-C", "attach-session", "-t", "tui"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("tmux");
+    assert!(e.until(Duration::from_secs(5), || {
+        !e.tmux(&["list-clients", "-t", "tui"]).stdout.is_empty()
+    }));
+    for k in [&["n"][..], &["-l", "gamma"], &["Enter"]] {
+        let mut a = vec!["send-keys", "-t", "tui"];
+        a.extend_from_slice(k);
+        e.tmux(&a);
+    }
+    shows("new session cancelled");
+    drop(client.stdin.take());
+    let _ = client.wait();
+    assert_eq!(e.json(&["sessions"]).as_array().map(Vec::len), Some(1));
 }
 
 #[test]
