@@ -35,7 +35,8 @@ body { font-size: 1.7rem; }
 /* The book pulls .page up by the bar's height; pull only the bar's placeholder. */
 .page { margin-block-start: 0; }
 #mdbook-menu-bar-hover-placeholder { margin-block-start: calc(0px - var(--menu-bar-height)); }
-.site-home { margin: 0; padding: .4rem .7rem 0; }
+/* Above the menu bar's hover placeholder, which overlaps it. */
+.site-home { position: relative; z-index: 102; margin: 0; padding: .4rem .7rem 0; }
 .site-home a { display: inline-flex; align-items: center; min-height: 4.4rem; color: var(--fg); text-underline-offset: .2em; }
 .site-home a:hover { text-decoration-thickness: 3px; }
 .menu-title { color: var(--fg); font-weight: 700; letter-spacing: -.01em; }

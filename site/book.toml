@@ -9,6 +9,7 @@ preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/vzsoares/nanduti"
 site-url = "/nanduti/docs/"
 additional-css = ["theme/docs.css"]
+additional-js = ["theme/menu.js"]
 no-section-label = true
 
 [output.html.print]

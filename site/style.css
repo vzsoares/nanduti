@@ -58,7 +58,7 @@ pre { padding: .8rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere; backg
 .install { margin-top: 1.75rem; padding: 1rem .7rem; background: var(--ink); color: var(--paper); white-space: normal; }
 .install code { font-size: .875rem; user-select: all; -webkit-user-select: all; }
 pre span { white-space: nowrap; }
-@media (max-width: 22rem) { pre span { white-space: normal; } }
+@media (max-width: 30rem) { pre span { white-space: normal; } }
 .note { margin-top: .75rem; color: var(--soft); font-size: 1rem; }
 
 /* The capture: a phone gets the list at a readable size, cut from the same file */
