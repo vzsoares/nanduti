@@ -4636,6 +4636,16 @@ fn tui_switches_nothing_when_the_editor_fails() {
 }
 
 #[test]
+fn a_send_with_no_session_and_no_from_names_the_flag() {
+    let e = Env::new();
+    let id = e.spawn("beta", "");
+    let o = e.run(&["send", &id, "hi"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("not inside an Agent Manager session or terminal"), "{err}");
+    assert!(err.contains("--from <name>"), "{err}");
+}
+
+#[test]
 fn tui_takes_a_paste_as_text_and_never_as_keys() {
     let e = Env::new();
     let beta = e.spawn("beta", "");

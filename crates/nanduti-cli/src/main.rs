@@ -614,7 +614,12 @@ fn dispatch(paths: &Paths, args: &[String]) -> Res {
                 ("from", opt(p.opt_str("from"))),
                 ("replaces", json!(replaces)),
             ]);
-            run(paths, &p, "send", params)
+            run(paths, &p, "send", params).map_err(|e| match e {
+                Fail::Msg(m) if !p.given("from") && m.starts_with("not inside an Agent Manager session") => {
+                    Fail::Msg(format!("{m}; from your own shell, add --from <name>"))
+                }
+                e => e,
+            })
         }
         "message-status" | "cancel-message" => {
             let flags: &[(&str, Kind)] = if name == "message-status" {
