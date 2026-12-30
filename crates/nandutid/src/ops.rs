@@ -425,13 +425,13 @@ fn verify_cockpit(d: &Daemon, peer: Option<i32>) -> RpcResult<()> {
     Ok(())
 }
 
-/// 1321.2: only the user changes YOLO, from a shell outside every managed
+/// Only the user changes YOLO, from a shell outside every managed
 /// pane or from the verified cockpit. A process that leaves its pane's
 /// ancestry and tty session on purpose (setsid) is not caught.
 fn require_user(d: &Daemon, peer: Option<i32>) -> RpcResult<()> {
     let refused = || {
         RpcError::new(
-            "only the user can change YOLO: run agent-manager switch from a plain shell outside Agent Manager, or from the zen-inbox cockpit; agent sessions cannot",
+            "only the user can change YOLO: run agent-manager switch from a plain shell outside Agent Manager, or from the cockpit terminal; agent sessions cannot",
         )
     };
     let peer = peer.ok_or_else(refused)?;
@@ -1172,7 +1172,7 @@ fn own_message(d: &Daemon, id: i64, me: Option<&str>, from: Option<&str>) -> Rpc
 fn cancel_message(d: &Daemon, ctx: &Ctx, p: &Value) -> RpcResult {
     let id = message_id(p)?;
     let caller = ctx.optional(d)?;
-    // 1431.8: the desk cockpit is the user, though it runs in a terminal session.
+    // The cockpit is the user, though it runs in a terminal session.
     let user = match &caller {
         // verify_cockpit also passes a terminal an agent opened under that name.
         Some(s) => s.is_terminal() && s.created_by.is_empty() && verify_cockpit(d, ctx.peer).is_ok(),

@@ -1,4 +1,4 @@
-//! SQLite store. The schema is agent-manager v0.50.0's, so zen-inbox reads it
+//! SQLite store. The schema is agent-manager v0.50.0's, so tools that read it
 //! unchanged and the one-time import is a row copy.
 
 use std::collections::BTreeMap;
@@ -311,7 +311,7 @@ pub struct InboxMessage {
     /// first line is the daemon's, the rest is that session's output.
     pub auto: bool,
     /// Cancelled by a caller with no session, so not by its sender. Set in the
-    /// same write as `cancelled_at`; the zen-inbox cockpit reads it.
+    /// same write as `cancelled_at`; the cockpit reads it.
     pub taken_back: bool,
 }
 

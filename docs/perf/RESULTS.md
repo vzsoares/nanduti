@@ -1,7 +1,7 @@
-# nanduti performance — phase 2 results (board task #1266)
+# nanduti performance — phase 2 results
 
 Measured 2026-12-18 on macOS (Apple Silicon, 8 cores, tmux 3.8). The host was
-in normal desktop use; Spotify and Chrome renderers took 1–2 cores throughout.
+in normal desktop use; other desktop apps took 1–2 cores throughout.
 Raw runs are in `docs/perf/runs/*.jsonl`. Reproduce the tables with
 `scripts/perf/summarize.py docs/perf/runs/<file>.jsonl`.
 
@@ -118,7 +118,7 @@ These come from PLAN §4.
 - **Status-flip latency** was not measured. Pushed events now reach the
   screen within the 50 ms input tick.
 - **Linux.** The harness reads `/proc/<pid>/stat` for CPU time there, but no
-  Linux numbers were taken: the Manjaro machine was not used.
+  Linux numbers were taken: no Linux machine was used.
 
 ## Harness fixes found while measuring
 

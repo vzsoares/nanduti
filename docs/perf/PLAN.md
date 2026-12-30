@@ -1,11 +1,11 @@
 # nanduti performance plan
 
-Task #1266 (perf), built on the #1263 lag findings. Phase 1: measure the Go
+Built on an earlier study of interface lag. Phase 1: measure the Go
 agent-manager, set budgets and build the harness. Phase 2 applies this plan
 to nanduti `main` in order of measured gain, and records before/after numbers
 in `docs/perf/RESULTS.md`.
 
-## 1. What #1263 found (summary)
+## 1. What the lag study found (summary)
 
 The lag is host load. At load averages of 70–149 on 8 cores, with about 30%
 `sys` time from fork/exec churn, every process waits for CPU. agent-manager
@@ -58,7 +58,7 @@ and 2× `ps`.
 One idle pass costs about 6.5 + 6.4 + 27 + ~8 ≈ 48 ms of CPU, or about 2.4%
 of a core every 2 s. That matches the measured 3.1%: **about three quarters
 of the TUI's idle CPU is spent forking**. The client-side CPU grows with
-host load (#1263: 0.17 s wall for one `list-panes` at load 70+).
+host load (lag study: 0.17 s wall for one `list-panes` at load 70+).
 
 ### Startup cost of the binary (load 5–6)
 
@@ -228,7 +228,7 @@ change that does not pay off.
   from the peer PID (`getsockopt LOCAL_PEERPID` on macOS, `SO_PEERCRED` on
   Linux) and an ancestry walk with libproc. Target ≤ 5 MB RSS and ≤ 20 ms
   to `tools/list`.
-- CLI subcommands called by hooks (`track-conversation`) and the zen
+- CLI subcommands called by hooks (`track-conversation`) and by user
   scripts (`sessions`, `send`, `wait`, `read`) take the same path: parse
   args, send one request, print, exit. Dispatch these before any heavy
   init, and do not build a tokio runtime on these paths.
@@ -342,5 +342,5 @@ Phase 2 results: [RESULTS.md](RESULTS.md).
   socket and load, not as an absolute terminal latency.
 - The priority runs used `less` as the UI and synthetic load. Phase 2
   repeats them with the nanduti TUI and with an agent-like TUI at nice 10.
-- Measured at load 4–40. #1263's load of 70–149 was not reproduced on
+- Measured at load 4–40. The lag study's load of 70–149 was not reproduced on
   purpose: the host is shared.

@@ -1,6 +1,6 @@
 //! How an agent is launched in its pane: hook settings, MCP config, the
 //! launch script and the agent command line. Same files and env names as
-//! agent-manager v0.50.0, so the dotfiles shim and role.py keep working.
+//! agent-manager v0.50.0, so scripts written for it keep working.
 
 use std::collections::BTreeMap;
 use std::fs;

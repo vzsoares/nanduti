@@ -107,7 +107,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd(
                 "switch",
                 "switch <session-id> [--expect-conversation <id>] [--tool <cli>] [--env <name>] [--model <model>] [--effort <level>] [--yolo[=true|false]] [--prompt <handoff>] [--json]",
-                "switch a session's CLI, account profile, or launch options; --expect-conversation resumes that same conversation and refuses a busy session or --tool; --yolo only from the user's own shell or the zen-inbox cockpit",
+                "switch a session's CLI, account profile, or launch options; --expect-conversation resumes that same conversation and refuses a busy session or --tool; --yolo only from the user's own shell or the cockpit terminal",
             ),
             cmd(
                 "delete",
@@ -229,7 +229,7 @@ const SECTIONS: &[(&str, &[Cmd])] = &[
             cmd(
                 "user-terminal",
                 "user-terminal [--json]",
-                "succeed only when called from the zen-inbox watch cockpit, the unowned startup terminal in group chief",
+                "succeed only when called from the cockpit, a built-in startup terminal",
             ),
             cmd("settings", "settings <list|get|set>", "settings"),
             cmd(

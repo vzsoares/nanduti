@@ -30,7 +30,7 @@ const PASTE_SETTLE: Duration = Duration::from_millis(100);
 const STUCK_WINDOW: Duration = Duration::from_secs(5);
 const STUCK_POLL: Duration = Duration::from_millis(500);
 const REST_BEFORE_NOTICE: Duration = Duration::from_secs(60);
-/// How long a pending background run excuses a rest; `zen-await` uses the same.
+/// How long a pending background run excuses a rest.
 const RUN_LIMIT: Duration = Duration::from_secs(45 * 60);
 /// How long text typed at a sleeping session waits for its agent.
 /// How long after its first sign of rest a woken agent can take to draw its prompt.

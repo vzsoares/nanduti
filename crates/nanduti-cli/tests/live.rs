@@ -3859,7 +3859,7 @@ fn tui_sizes_the_cockpit_to_the_preview_and_hands_it_back_on_attach() {
     );
 }
 
-// ---- worktree setup (task 1402) ----
+// ---- worktree setup ----
 
 fn git_in(e: &Env, dir: &Path, args: &[&str]) {
     let o = e.base("git").arg("-C").arg(dir).args(args).output().expect("git");
